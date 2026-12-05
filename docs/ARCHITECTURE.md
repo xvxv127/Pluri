@@ -1,0 +1,153 @@
+# Pluri architecture
+
+This is the condensed master plan. Cursor reads it at the start of work; Claude reviews changes against it. When a decision changes, update this file and `docs/DECISIONS.md` in the same commit.
+
+## 1. Product
+
+A SaaS terminal for managing and trading perpetual futures across many exchange accounts. The core feature is multi-account execution: one action sends orders to several accounts on several exchanges at once and shows the result of every individual order.
+
+Launch exchanges: Hyperliquid, then MEXC (conditional, see `docs/EXCHANGE_MATRIX.md`). More exchanges are added later through adapters only.
+
+## 2. Principles
+
+1. Correctness and security come before features and speed.
+2. Frontend and backend are separate. The browser never holds secrets and never talks to an exchange.
+3. Exchanges differ. Never assume the same features, order types, account models or regions. Use capabilities.
+4. Never invent exchange behavior. Anything not confirmed in official documentation is marked VERIFY.
+5. Never show simulated data as real. Test doubles are labelled and enabled only in dev and test.
+6. Simultaneous orders are never guaranteed to fill. Every outcome is tracked.
+
+## 3. Stack
+
+| Layer | Choice |
+|---|---|
+| Frontend | Next.js, React, TypeScript (strict), Tailwind, shadcn/ui, TanStack Query, Zustand, Lightweight Charts |
+| Backend | Python, FastAPI, asyncio, Pydantic v2, SQLAlchemy 2 async, Alembic, Ruff, pytest |
+| Database and auth | PostgreSQL and Auth on Supabase; backend is the only writer of trading tables; RLS as a second wall |
+| Cache and jobs | Redis (cache, pub/sub, locks, rate-limit counters); ARQ or Dramatiq for background jobs |
+| Realtime | Backend holds exchange WebSockets; browser connects only to our own WebSocket gateway |
+| Secrets | Envelope encryption with a cloud KMS; decryption only inside the execution and stream processes |
+| Hosting | Frontend on Vercel; backend on Fly.io with static egress IPs |
+| Billing | Stripe with Stripe Tax; flat monthly tiers; 1-month trial, card required |
+| Monitoring | Sentry, structured JSON logs, request IDs carried through every order leg |
+
+## 4. Repository layout
+
+```
+apps/web         Next.js frontend
+apps/api         FastAPI backend (api, execution engine, adapters, workers)
+packages/shared  types generated from the backend OpenAPI schema
+docs/            ARCHITECTURE.md, DECISIONS.md, EXCHANGE_MATRIX.md, adr/
+```
+
+## 5. Backend processes
+
+Start as one codebase, separate processes:
+
+- **api**: authentication, REST, validation, plan limits, creates execution requests, serves reads.
+- **execution engine**: the only code that signs and sends orders.
+- **market-data**: public exchange streams, normalized, published to Redis.
+- **account-stream**: private streams per connected account (orders, fills, positions, balances).
+- **workers**: reconciliation, equity snapshots, funding and PnL ingestion, billing webhooks, notifications.
+- **ws-gateway**: authenticates browser sockets and sends each user only their own channels.
+
+## 6. Exchange adapters
+
+One internal interface, one adapter per exchange, plus a `capabilities` object. Adapters translate only; they contain no business logic.
+
+Interface:
+
+- Connection: validate credentials, read permissions, ping.
+- Reference data: list instruments (tick, lot, minimum notional, maximum leverage, contract multiplier).
+- Account: balances, positions, open orders, order by client order ID, fills since, funding payments since.
+- Trading: place order, cancel, cancel all, close position (reduce-only), set leverage, set margin mode, set TP/SL.
+- Streams: public and private subscriptions with reconnect and gap recovery.
+- Meta: capabilities, rate-limit policy, error mapper.
+
+Error taxonomy: ValidationError, InsufficientMargin, RateLimited, AuthFailed, ExchangeRejected(code), UnknownOutcome, ExchangeDown.
+
+Every adapter passes one shared contract test suite. A clearly labelled fake exchange adapter with injectable failures (latency, timeouts, partial fills, rejections) is used in tests.
+
+## 7. Multi-account execution engine
+
+Concepts: **ExecutionRequest** (one user action) has many **ExecutionLegs** (one per account). A leg has **Orders**, immutable **OrderEvents** and **Fills**.
+
+Leg states: PENDING, VALIDATED, SUBMITTING, then ACCEPTED, REJECTED or UNKNOWN, then OPEN, PARTIALLY_FILLED, FILLED, CANCELLED, EXPIRED or FAILED. UNKNOWN always resolves by querying the exchange by client order ID. The parent status is derived from its legs.
+
+Submission flow:
+
+1. **Preview** (no side effects): rounded quantity per leg, margin check, fee and liquidation estimate, warnings; returns a preview token that expires in about 30 seconds.
+2. **Submit** with preview token and idempotency key: verify ownership of every account, plan limits, risk limits and kill switch. A repeated idempotency key returns the existing request.
+3. **Persist first**: write the request and all legs in one transaction before contacting any exchange.
+4. **Fan out**: one asyncio task per leg, each with a timeout and a per-exchange rate-limit token. Each leg has a deterministic client order ID.
+5. **Record** every outcome as an event; on timeout mark UNKNOWN and query before any retry.
+6. **Track fills** from private streams, with REST polling as a fallback; deduplicate by exchange trade ID.
+7. **Notify** the UI per leg state change.
+8. **Reconcile** until every leg is terminal.
+
+Closing a position is a new request of type CLOSE with reduce-only orders, using the exchange's current position size fetched at submission time.
+
+Leg-failure policy: leave filled legs untouched by default; unwinding is an explicit opt-in per request.
+
+Size input: notional in USD by default; the preview shows margin and base quantity after exchange rounding.
+
+Invariants that tests must prove:
+
+- The same idempotency key never creates two sets of orders.
+- A leg never submits twice with different client order IDs.
+- No leg stays non-terminal and unreconciled.
+- Fills sum to the exchange position change within rounding.
+- A user can never reach another user's account (API, engine and database levels).
+- Rounding never exceeds the requested notional by more than a defined tolerance.
+- The kill switch stops new submissions within one request cycle.
+
+## 8. Data model (summary)
+
+Conventions: UUID keys, UTC timestamps, `numeric` for money and quantities, RLS on user-owned tables.
+
+- Identity and billing: profiles, user_settings, plans, subscriptions, billing_events (unique event ID), trial_claims (keyed hashes, survives account deletion).
+- Accounts: exchanges, exchange_accounts, exchange_credentials (ciphertext only, never readable by the browser role), account_snapshots.
+- Instruments: instruments, exchange_instruments.
+- Execution: execution_requests, execution_legs, orders, order_events (append-only), fills.
+- Positions and PnL: positions_current, position_cycles, funding_payments, equity_snapshots_user.
+- Platform: notifications, audit_log (append-only), risk_events, system_flags (kill switches).
+
+A given exchange account can be connected to only one platform user at a time.
+
+## 9. Security
+
+- Trade-only credentials; never request or store withdrawal permission; refuse keys that have it where detectable.
+- Secrets never logged, never returned by an API, never sent to the frontend, never committed.
+- Envelope encryption with KMS and key versions for rotation.
+- Every query scoped by user; account ownership verified on every trading call; cross-tenant tests are automated.
+- Short-lived JWTs; step-up 2FA for connecting accounts and for close-all.
+- Rate limiting, strict CORS and CSP, dependency and secret scanning, separate dev, staging and production environments.
+- Country gating from day one; blocklist is configuration decided with a lawyer.
+- Independent security and engine review before any real money.
+
+## 10. Roadmap
+
+0. Foundations and research (repo, docs, exchange capability matrix)
+1. Auth, app shell and design system
+2. Core domain models and adapter framework with fake exchange
+3. Hyperliquid read-only adapter (testnet)
+4. Secure account connection and credential encryption
+5. Market data and terminal UI without trading
+6. Single-account execution on testnet
+7. Multi-account execution engine
+8. Positions and orders management, reconciliation
+9. Portfolio dashboard and analytics
+10. Second exchange adapter
+11. SaaS layer: plans, Stripe, trial rules, notifications
+12. Hardening and independent review
+13. Closed beta with real money and tiny limits
+14. Public launch, then one exchange at a time
+
+Each phase ends with a demo, passing automated tests and a written decision to proceed.
+
+## 11. Conventions
+
+- Small changes, one feature per branch, CI must pass.
+- Trading-critical modules (engine, adapters, credential encryption, auth, billing webhooks) need tests before they count as done.
+- Real exchange API responses captured from testnet or documentation become fixtures.
+- Decisions that change the plan go into `docs/DECISIONS.md` or `docs/adr/`.

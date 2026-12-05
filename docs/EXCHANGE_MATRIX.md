@@ -1,0 +1,60 @@
+# Exchange capability matrix
+
+Status as of 2026-12-05. Status values: **CONFIRMED** (read in official documentation), **THIRD-PARTY** (seen only in a non-official source), **VERIFY** (not yet confirmed). Nothing marked VERIFY may be built on until it is confirmed from official documentation or a testnet or low-limit real call.
+
+## Hyperliquid
+
+Official docs: https://hyperliquid.gitbook.io/hyperliquid-docs
+
+| Topic | Finding | Status |
+|---|---|---|
+| Authentication | No API key and secret. The user's main wallet approves an API (agent) wallet that signs requests. We store only the agent key. | CONFIRMED |
+| Reading account data | Queries must use the real account address, not the agent address. | CONFIRMED |
+| Nonces | Tracked per signer (the agent wallet). The 100 highest are stored; each new nonce must exceed the smallest stored one, be unused, and lie within 2 days before to 1 day after block time. Use an atomic counter per agent wallet. | CONFIRMED |
+| Sub-accounts | One agent wallet signing for several sub-accounts shares one nonce set. Use one agent wallet per account or sub-account. | CONFIRMED |
+| Agent lifecycle | Agent wallets can be deregistered, can expire, and are pruned if the registering account has no funds. Never reuse an agent address. We need an agent_expired state and a renewal flow. | CONFIRMED |
+| Agent cannot withdraw | Required for our no-withdrawal promise. | VERIFY |
+| Client order ID | Optional 128-bit hex string on orders. | CONFIRMED |
+| Order lookup by client order ID | Info endpoint orderStatus accepts an order ID or a client order ID; an unknown order returns unknownOid. | THIRD-PARTY, VERIFY on official page |
+| Order features | ALO, IOC and GTC limit orders; trigger orders for TP/SL (market or limit); reduce-only; optional builder fee argument. | CONFIRMED |
+| Market orders | Expression of a market order (likely an IOC limit with slippage price). | VERIFY |
+| Builder fee terms | Fee mechanics and terms for revenue sharing. | VERIFY |
+| Testnet | REST https://api.hyperliquid-testnet.xyz, WebSocket wss://api.hyperliquid-testnet.xyz/ws | THIRD-PARTY (community docs), VERIFY |
+| Mainnet endpoints | REST https://api.hyperliquid.xyz, WebSocket wss://api.hyperliquid.xyz/ws | CONFIRMED |
+| IP rate limits | REST weight 1,200 per minute; most info requests weigh 20; exchange requests weigh 1 plus floor(batch length / 40); 100 WebSocket connections; 1,000 subscriptions; 2,000 messages per minute; 100 simultaneous in-flight post messages. | CONFIRMED |
+| WebSocket private streams | Maximum 10 unique users across user-specific subscriptions. Whether this is per IP is not confirmed. | CONFIRMED limit, VERIFY scope |
+| Address rate limits | 10,000 initial requests, plus 1 request per USDC traded cumulatively; when exhausted, 1 request per 10 seconds; a batch of n orders counts as n; cancels have a higher allowance; sub-accounts count as separate users. | CONFIRMED |
+| Open order limit | 1,000 per user plus 1 per 5M USDC volume, capped at 5,000. | CONFIRMED |
+| Tick and lot sizes | Rules for price and size rounding. | VERIFY |
+| Regional restrictions | Which jurisdictions are restricted for users. | VERIFY with lawyer |
+
+Design consequences: atomic nonce counter per agent wallet; one agent wallet per account; plan for several egress IPs because private streaming and info reads look IP-limited; small or new accounts have small address budgets, so batching and cancel handling must be careful.
+
+## MEXC (futures)
+
+Official docs: https://www.mexc.com/api-docs/futures/integration-guide and https://www.mexc.com/api-docs/futures/update-log
+
+| Topic | Finding | Status |
+|---|---|---|
+| Availability | Official futures API is maintained; change log has entries through 2026-12-01. | CONFIRMED |
+| Outages | Order and cancel endpoints were unavailable in 2022; futures trading API maintenance ended and access reopened on 2026-03-31. Adapter needs a degraded state. | CONFIRMED |
+| Base URL | https://api.mexc.com (changed on 2026-01-19). Older tutorials and wrappers may be outdated. | CONFIRMED |
+| KYC | Enabling futures order-placement permission on an API key requires completed KYC on the user's account. | CONFIRMED |
+| Contract flag | Contract info includes apiAllowed, indicating whether API trading is supported for that contract. | CONFIRMED |
+| Futures WebSocket | wss://contract.mexc.com/edge; JSON and Protobuf supported. | CONFIRMED |
+| Batch orders and STP | Added 2026-01-19. | CONFIRMED |
+| Client order ID support | Needed for safe retry after timeouts. Decides whether MEXC can be the second launch exchange. | VERIFY |
+| Testnet | No testnet seen in official docs. A third-party library claims one. | VERIFY |
+| Rate limits | Per-endpoint limits exist (for example, 20 per 2 seconds on several endpoints). Full table not yet reviewed. | VERIFY |
+| Signing scheme | Requests must be signed per the futures signing rules. Exact scheme not yet reviewed. | VERIFY |
+| Permissions model | API key permissions (view, order placing) and what can be restricted. | VERIFY |
+| Withdrawal permission detectable | Whether the key's permissions can be read to reject withdrawal rights. | VERIFY |
+| Regional restrictions | Which jurisdictions are restricted for users. | VERIFY with lawyer |
+
+Decision rule: if client order IDs are not supported, MEXC moves to a later phase and Bybit, OKX or Bitget (each to be verified from official documentation) becomes the second exchange.
+
+## How to use this file
+
+- Before building any adapter feature, find its row. If it says VERIFY, confirm it first and update the row with the date and source.
+- Add a fixture of the real response for every endpoint we use.
+- New exchanges get their own section with the same rows.
