@@ -1,0 +1,31 @@
+---
+description: Pluri project rules
+alwaysApply: true
+---
+# Pluri project rules
+
+## What this is
+A SaaS terminal for managing and trading perpetual futures across multiple exchange accounts. It will handle real customer trading accounts, so correctness and security come before speed and features.
+
+## Stack
+- Frontend: Next.js, React, TypeScript (strict), Tailwind CSS, shadcn/ui, TanStack Query.
+- Backend: Python, FastAPI, async everywhere, Pydantic v2, SQLAlchemy 2 (async), Alembic migrations, Ruff for linting.
+- Database and auth: PostgreSQL on Supabase. Redis for cache, pub/sub and jobs.
+- Frontend and backend are separate. The frontend never holds secrets and never talks to exchanges.
+
+## Non-negotiable rules
+1. Money and quantities use Decimal in Python and numeric in Postgres. Never float. Send amounts as strings in JSON.
+2. Never request or store exchange withdrawal permissions.
+3. Secrets (API keys, agent keys, tokens) are never logged, never returned by any API, never sent to the frontend, never committed to git. Use environment variables; keep a .env.example with placeholder values only.
+4. Every database query and API call is scoped to the authenticated user. Verify account ownership on every trading action.
+5. Persist the intended order or request to the database BEFORE sending anything to an exchange. Every order has an idempotency key and a client order ID.
+6. A timeout or unclear exchange response is the state UNKNOWN. Resolve it by querying the exchange by client order ID. Never blindly retry an order.
+7. Exchange adapters only translate between our internal interface and the exchange API. They contain no business logic. Retries, risk checks and state machines live in the execution engine.
+8. Never invent exchange endpoints, parameters or behaviors. If it is not in the official documentation or provided in the conversation, say so and mark it VERIFY. Never present simulated data as real data. Test doubles must be clearly labelled and enabled only in dev and test.
+9. Trading-critical code (execution engine, adapters, credential encryption, auth, billing webhooks) must have automated tests before it is considered done.
+
+## Working style
+- Make small, focused changes. One feature per branch.
+- Do not modify files unrelated to the current task. Ask before adding any new dependency.
+- After each change, explain in plain English what you did and how to test it. The project owner is not a programmer.
+- If a request conflicts with these rules, stop and say so instead of complying.
