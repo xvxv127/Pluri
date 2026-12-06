@@ -1,7 +1,12 @@
 import { createServerClient } from "@supabase/ssr";
+import { io } from "next/cache";
 import { cookies } from "next/headers";
 
 export async function createClient() {
+  // Supabase checks the session clock with Date.now(). That read has to happen
+  // on the request, after this await, inside the caller's <Suspense> boundary.
+  // https://nextjs.org/docs/messages/blocking-prerender-current-time
+  await io();
   const cookieStore = await cookies();
 
   return createServerClient(
