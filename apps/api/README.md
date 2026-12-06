@@ -16,7 +16,7 @@ py -3.13 -m venv .venv
 3. Install the libraries this project is allowed to use:
 
 ```
-.venv\Scripts\python.exe -m pip install fastapi uvicorn pydantic-settings httpx pytest pytest-asyncio ruff
+.venv\Scripts\python.exe -m pip install fastapi uvicorn pydantic-settings httpx pytest pytest-asyncio ruff hypothesis
 ```
 
 On macOS or Linux, use `.venv/bin/python` instead of `.venv\Scripts\python.exe`.
