@@ -15,6 +15,7 @@ dev = [
     "pytest",
     "pytest-asyncio",
     "ruff",
+    "hypothesis",
 ]
 
 [tool.pytest.ini_options]
