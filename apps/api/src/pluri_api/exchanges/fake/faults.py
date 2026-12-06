@@ -232,6 +232,18 @@ class FaultPlan:
             return
         self._faults = {key: fault for key, fault in self._faults.items() if key[0] != operation}
 
+    def count(self, operation: str, account_ref: str | None = None) -> int:
+        """Attempts counted so far. account_ref selects that account; otherwise global."""
+        if account_ref is None:
+            return self._global_counts.get(operation, 0)
+        return self._account_counts.get((operation, account_ref), 0)
+
+    def supported_kinds(self, operation: str | None = None) -> frozenset[FaultKind]:
+        """Kinds from the support table. All of them when operation is omitted."""
+        if operation is None:
+            return frozenset(kind for kinds in SUPPORTED_KINDS.values() for kind in kinds)
+        return SUPPORTED_KINDS.get(operation, frozenset())
+
     def remaining(self) -> list[Fault]:
         """Faults that can still fire, including ones with times=None."""
         return [self._faults[key] for key in _sorted_keys(self._faults)]

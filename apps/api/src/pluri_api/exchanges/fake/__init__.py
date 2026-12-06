@@ -13,7 +13,7 @@ NOT SIMULATED
 """
 
 from pluri_api.config import Settings
-from pluri_api.exchanges.fake.adapter import FakeExchangeAdapter
+from pluri_api.exchanges.fake.adapter import FakeExchangeAdapter, default_instruments
 from pluri_api.exchanges.fake.faults import Fault, FaultKind, FaultPlan
 from pluri_api.exchanges.registry import register_adapter
 
@@ -23,6 +23,7 @@ __all__ = [
     "FaultKind",
     "FaultPlan",
     "build_fake_exchange",
+    "default_instruments",
     "register_fake_for_development",
 ]
 
