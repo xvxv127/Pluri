@@ -1,0 +1,53 @@
+{
+  "captures": [
+    {
+      "name": "meta",
+      "request_body": {
+        "type": "meta"
+      },
+      "url": "https://api.hyperliquid-testnet.xyz/info",
+      "http_status": 200,
+      "captured_at": "2026-12-06T10:44:29.879854+00:00",
+      "byte_size": 16829,
+      "note": "recorded real response from the Hyperliquid testnet, captured on 2026-12-06",
+      "file": "meta.json"
+    },
+    {
+      "name": "meta_and_asset_ctxs",
+      "request_body": {
+        "type": "metaAndAssetCtxs"
+      },
+      "url": "https://api.hyperliquid-testnet.xyz/info",
+      "http_status": 200,
+      "captured_at": "2026-12-06T10:44:32.400074+00:00",
+      "byte_size": 63166,
+      "note": "recorded real response from the Hyperliquid testnet, captured on 2026-12-06",
+      "file": "meta_and_asset_ctxs.json"
+    },
+    {
+      "name": "all_mids",
+      "request_body": {
+        "type": "allMids"
+      },
+      "url": "https://api.hyperliquid-testnet.xyz/info",
+      "http_status": 200,
+      "captured_at": "2026-12-06T10:44:35.074946+00:00",
+      "byte_size": 58587,
+      "note": "recorded real response from the Hyperliquid testnet, captured on 2026-12-06",
+      "file": "all_mids.json"
+    },
+    {
+      "name": "l2_book_btc",
+      "request_body": {
+        "type": "l2Book",
+        "coin": "BTC"
+      },
+      "url": "https://api.hyperliquid-testnet.xyz/info",
+      "http_status": 200,
+      "captured_at": "2026-12-06T10:44:37.741397+00:00",
+      "byte_size": 1565,
+      "note": "recorded real response from the Hyperliquid testnet, captured on 2026-12-06",
+      "file": "l2_book_btc.json"
+    }
+  ]
+}
