@@ -8,6 +8,7 @@ venue client.
 from decimal import Decimal
 from typing import Protocol
 
+from pluri_api.domain.enums import PositionMode
 from pluri_api.domain.models import Instrument
 from pluri_api.exchanges.base import ExchangeAdapter
 from pluri_api.exchanges.session import AdapterSession
@@ -22,6 +23,9 @@ class FaultInjector(Protocol):
 
     def supported_kinds(self) -> frozenset[str]:
         """Fault kind names this injector can arm."""
+
+    def supports(self, operation: str, kind: str) -> bool:
+        """Whether this operation accepts that fault kind."""
 
     def arm_timeout_after_send(self, operation: str, account_ref: str | None = None) -> None:
         """The next call does the work, then the outcome is unknown."""
@@ -55,11 +59,20 @@ class FaultInjector(Protocol):
     def arm_delay(self, operation: str, seconds: Decimal, account_ref: str | None = None) -> None:
         """The next call waits the simulated seconds before continuing."""
 
-    def disconnect_with_gap(self) -> None:
-        """The next private stream reports a reconnect that missed messages."""
+    def disconnect_with_gap(self, drop_events: bool = False) -> None:
+        """The next private stream reports a reconnect that missed messages.
 
-    def call_count(self, operation: str) -> int:
-        """How many attempts of this operation have been counted."""
+        drop_events discards events already waiting, then yields only the gap.
+        """
+
+    async def wait_until_delay_started(self, operation: str) -> None:
+        """Wait until a delayed call of this operation is inside its wait."""
+
+    def release_delays(self) -> None:
+        """Let every delayed call continue."""
+
+    def call_count(self, operation: str, account_ref: str | None = None) -> int:
+        """Attempts of this operation. account_ref limits the count to one account."""
 
 
 class ContractHarness(Protocol):
@@ -74,6 +87,18 @@ class ContractHarness(Protocol):
 
     def make_session(self, account_ref: str) -> AdapterSession:
         """A testnet session for one account. Secrets stay inside the session."""
+
+    def secret_values(self) -> list[str]:
+        """Secret strings planted in sessions. Tests assert they never appear."""
+
+    def account_position_mode(self, account_ref: str) -> PositionMode:
+        """The position mode that account is actually using."""
+
+    def seed_account(self, account_ref: str, balance: Decimal) -> None:
+        """Set that account's margin balance before an order is sent."""
+
+    def make_session_with_withdrawal_permission(self) -> AdapterSession | None:
+        """A session whose key is marked as allowed to withdraw, or None."""
 
     def instruments(self) -> list[Instrument]:
         """At least one instrument the adapter can trade."""

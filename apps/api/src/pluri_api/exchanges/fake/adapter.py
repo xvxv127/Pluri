@@ -274,6 +274,14 @@ class FakeExchangeAdapter(ExchangeAdapter):
         self._require_session(session)
         await self._immediate(self._plan.take("validate_credentials", session.account_ref))
         ref = f"fake-{session.account_ref}"[:128]
+        if "withdrawal_permission" in session.secrets:
+            return CredentialCheck(
+                ok=False,
+                withdrawal_permission_detected=True,
+                permissions=["trade", "withdraw"],
+                external_account_ref=ref,
+                message="SIMULATED withdrawal permission detected",
+            )
         return CredentialCheck(
             ok=True,
             withdrawal_permission_detected=False,
@@ -536,19 +544,18 @@ class FakeExchangeAdapter(ExchangeAdapter):
     ) -> ExchangeOrder:
         self._require_session(session)
         account = self._account(session)
-        existing = account.orders.get(intent.client_order_id)
-        if existing is not None:
-            if self._same_order(existing, intent):
-                return self._order_view(existing)
-            raise ExchangeRejected(
-                "duplicate client order id with different parameters",
-                "SIMULATED",
-                "duplicate client order id with different parameters",
-            )
+        replay = self._replay(account, intent)
+        if replay is not None:
+            return replay
         fault = self._plan.take(operation, session.account_ref)
         await self._immediate(fault)
         if fault is not None and fault.kind is FaultKind.TIMEOUT_BEFORE_SEND:
             raise self.map_error(_SimulatedTimeout())
+        # A second call can pass the first check, wait on a delay, and resume
+        # after the other call has already stored this client order id.
+        replay = self._replay(account, intent)
+        if replay is not None:
+            return replay
         order = self._prepare(account, intent)
         fraction = None
         if fault is not None and fault.kind is FaultKind.PARTIAL_FILL:
@@ -605,6 +612,18 @@ class FakeExchangeAdapter(ExchangeAdapter):
             leverage=leverage,
             margin_mode=mode,
             exchange_order_id="",
+        )
+
+    def _replay(self, account: _Account, intent: OrderIntent) -> ExchangeOrder | None:
+        existing = account.orders.get(intent.client_order_id)
+        if existing is None:
+            return None
+        if self._same_order(existing, intent):
+            return self._order_view(existing)
+        raise ExchangeRejected(
+            "duplicate client order id with different parameters",
+            "SIMULATED",
+            "duplicate client order id with different parameters",
         )
 
     def _same_order(self, order: _Order, intent: OrderIntent) -> bool:
