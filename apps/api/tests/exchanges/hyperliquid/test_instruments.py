@@ -250,3 +250,214 @@ def test_round_size_never_goes_up(size: Decimal, sz_decimals: int) -> None:
     assert result <= size
     assert result > 0
     assert is_valid_size(result, sz_decimals) is True
+    if is_valid_size(size, sz_decimals):
+        assert result == size
+
+
+_wide_prices = st.decimals(
+    min_value=Decimal("0.00000001"),
+    max_value=Decimal("2000000"),
+    allow_nan=False,
+    allow_infinity=False,
+    places=8,
+)
+_PROBE = Decimal("1E-12")
+
+
+def _round_or_none(price: Decimal, sz_decimals: int, direction: PriceDirection) -> Decimal | None:
+    try:
+        return round_price(price, sz_decimals, direction)
+    except ValidationFailed:
+        return None
+
+
+def _nothing_valid_between(low: Decimal, high: Decimal, sz_decimals: int) -> None:
+    """No valid price sits strictly between low and high.
+
+    One probe just inside each end is enough: a valid price has at most six
+    decimal places, so a 1e-12 probe cannot skip over one.
+    """
+    if high == low:
+        return
+    assert high > low
+    below = high - _PROBE
+    if below > low:
+        snapped = _round_or_none(below, sz_decimals, PriceDirection.DOWN)
+        if snapped is not None:
+            assert snapped <= low or snapped >= high
+    above = low + _PROBE
+    if above < high:
+        snapped_up = round_price(above, sz_decimals, PriceDirection.UP)
+        assert snapped_up <= low or snapped_up >= high
+
+
+@given(price=_wide_prices, sz_decimals=_scales)
+@settings(max_examples=80)
+def test_round_price_direction_stays_adjacent(price: Decimal, sz_decimals: int) -> None:
+    down = _round_or_none(price, sz_decimals, PriceDirection.DOWN)
+    up = round_price(price, sz_decimals, PriceDirection.UP)
+    nearest = round_price(price, sz_decimals, PriceDirection.NEAREST)
+    if down is not None:
+        assert down <= price
+        assert is_valid_price(down, sz_decimals) is True
+        _nothing_valid_between(down, price, sz_decimals)
+    assert up >= price
+    assert is_valid_price(up, sz_decimals) is True
+    _nothing_valid_between(price, up, sz_decimals)
+    choices = [item for item in (down, up) if item is not None]
+    assert nearest in choices
+    assert is_valid_price(nearest, sz_decimals) is True
+    assert all(abs(nearest - price) <= abs(choice - price) for choice in choices)
+
+
+def test_nearest_tie_returns_the_lower_price() -> None:
+    assert round_price(Decimal("1234.55"), 0, PriceDirection.NEAREST) == Decimal("1234.5")
+    assert round_price(Decimal("100000.5"), 0, PriceDirection.NEAREST) == Decimal("100000")
+    assert round_price(Decimal("97000.5"), 5, PriceDirection.NEAREST) == Decimal("97000")
+
+
+def test_valid_price_is_unchanged_for_every_direction() -> None:
+    samples = (
+        (Decimal("1234.5"), 0),
+        (Decimal("97001"), 5),
+        (Decimal("123456"), 0),
+        (Decimal("0.001234"), 0),
+    )
+    for price, sz_decimals in samples:
+        assert is_valid_price(price, sz_decimals) is True
+        for direction in PriceDirection:
+            assert round_price(price, sz_decimals, direction) == price
+
+
+@given(price=_wide_prices, sz_decimals=_scales)
+@settings(max_examples=60)
+def test_rounded_valid_price_is_unchanged(price: Decimal, sz_decimals: int) -> None:
+    try:
+        valid = round_price(price, sz_decimals, PriceDirection.DOWN)
+    except ValidationFailed:
+        return
+    for direction in PriceDirection:
+        assert round_price(valid, sz_decimals, direction) == valid
+
+
+def test_round_size_rules() -> None:
+    assert round_size(Decimal("1.001"), 3) == Decimal("1.001")
+    assert round_size(Decimal("1.0009"), 3) == Decimal("1")
+    assert round_size(Decimal("1.0009"), 3) <= Decimal("1.0009")
+    with pytest.raises(ValidationFailed, match="zero"):
+        round_size(Decimal("0.0001"), 3)
+    with pytest.raises(ValidationFailed, match="positive"):
+        round_size(Decimal("0"), 3)
+    with pytest.raises(ValidationFailed, match="positive"):
+        round_size(Decimal("-1"), 3)
+
+
+def _valid_entry(name: str = "SOL") -> dict[str, object]:
+    return {"name": name, "szDecimals": 2, "maxLeverage": 10}
+
+
+def _assert_entry_rejected(universe: list[object], position: int, hidden: str) -> None:
+    with pytest.raises(ValidationFailed) as caught:
+        parse_universe({"universe": universe})
+    message = str(caught.value)
+    assert f"universe entry {position}" in message
+    assert hidden not in message
+    assert len(message) < 200
+
+
+def test_duplicate_names_are_rejected() -> None:
+    _assert_entry_rejected([_valid_entry(), _valid_entry()], 1, "SOL")
+
+
+def test_non_object_entry_is_rejected() -> None:
+    _assert_entry_rejected([_valid_entry(), "PAYLOAD-NOT-AN-OBJECT"], 1, "PAYLOAD-NOT-AN-OBJECT")
+
+
+def test_missing_sz_decimals_is_rejected() -> None:
+    _assert_entry_rejected([{"name": "SOL", "maxLeverage": 10}], 0, "maxLeverage")
+
+
+def test_sz_decimals_above_six_is_rejected() -> None:
+    entry = _valid_entry()
+    entry["szDecimals"] = 7
+    _assert_entry_rejected([entry], 0, "7")
+
+
+@pytest.mark.parametrize("max_leverage", ["TEN-LEVERAGE", 1.5, True])
+def test_max_leverage_must_be_a_whole_number(max_leverage: object) -> None:
+    entry = _valid_entry()
+    entry["maxLeverage"] = max_leverage
+    _assert_entry_rejected([entry], 0, "TEN-LEVERAGE")
+
+
+@pytest.mark.parametrize("name", [" SOL", "SOL ", "SOL\t"])
+def test_name_with_spaces_is_rejected(name: str) -> None:
+    _assert_entry_rejected([_valid_entry(name)], 0, name)
+
+
+def test_empty_name_is_rejected() -> None:
+    _assert_entry_rejected([_valid_entry("")], 0, "szDecimals")
+    _assert_entry_rejected([_valid_entry("   ")], 0, "szDecimals")
+
+
+def test_name_longer_than_128_is_rejected() -> None:
+    long_name = "N" * 129
+    _assert_entry_rejected([_valid_entry(long_name)], 0, long_name)
+    parsed = parse_universe({"universe": [_valid_entry("N" * 128)]})
+    assert parsed[0].instrument.venue_symbol == "N" * 128
+
+
+@pytest.mark.parametrize("bad", [1.5, float("nan"), float("inf")])
+def test_float_prices_and_sizes_are_rejected(bad: float) -> None:
+    with pytest.raises(TypeError):
+        is_valid_price(bad, 0)
+    with pytest.raises(TypeError):
+        is_valid_size(bad, 2)
+    with pytest.raises(TypeError):
+        round_price(bad, 0, PriceDirection.DOWN)
+    with pytest.raises(TypeError):
+        round_size(bad, 2)
+
+
+@pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity"])
+def test_non_finite_decimal_strings_are_rejected(text: str) -> None:
+    with pytest.raises(ValueError):
+        is_valid_price(text, 0)
+    with pytest.raises(ValueError):
+        is_valid_size(text, 2)
+    with pytest.raises(ValueError):
+        round_price(text, 0, PriceDirection.DOWN)
+    with pytest.raises(ValueError):
+        round_size(text, 2)
+
+
+@pytest.mark.parametrize("sz_decimals", [True, -1, 7, "0"])
+def test_bad_sz_decimals_is_rejected(sz_decimals: object) -> None:
+    with pytest.raises(ValidationFailed):
+        is_valid_price(Decimal("1"), sz_decimals)
+    with pytest.raises(ValidationFailed):
+        is_valid_size(Decimal("1"), sz_decimals)
+    with pytest.raises(ValidationFailed):
+        round_price(Decimal("1"), sz_decimals, PriceDirection.DOWN)
+    with pytest.raises(ValidationFailed):
+        round_size(Decimal("1"), sz_decimals)
+
+
+def test_invalid_direction_is_rejected() -> None:
+    with pytest.raises(ValidationFailed, match="direction"):
+        round_price(Decimal("1"), 0, "down")  # type: ignore[arg-type]
+
+
+def test_zero_and_negative_prices_and_sizes_follow_the_rules() -> None:
+    assert is_valid_price(Decimal("0"), 0) is False
+    assert is_valid_price(Decimal("-2"), 0) is False
+    assert is_valid_size(Decimal("0"), 2) is False
+    assert is_valid_size(Decimal("-2"), 2) is False
+    with pytest.raises(ValidationFailed, match="positive"):
+        round_price(Decimal("0"), 0, PriceDirection.DOWN)
+    with pytest.raises(ValidationFailed, match="positive"):
+        round_price(Decimal("-1"), 0, PriceDirection.UP)
+    with pytest.raises(ValidationFailed, match="positive"):
+        round_size(Decimal("0"), 2)
+    with pytest.raises(ValidationFailed, match="positive"):
+        round_size(Decimal("-1"), 2)
