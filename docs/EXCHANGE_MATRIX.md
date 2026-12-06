@@ -28,7 +28,7 @@ Official docs: https://hyperliquid.gitbook.io/hyperliquid-docs
 | Tick and lot sizes | A perp price is valid when it is positive and either an integer, or it has at most 5 significant figures and at most (6 − szDecimals) decimal places. When the integer part has 5 or more digits, only a whole number is valid. Size: at most szDecimals decimal places. Source: https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size | CONFIRMED |
 | Price 97000.5 with szDecimals 5 | A third-party guide says 97000.5 is valid. The official text says it is invalid, because it is not an integer and it has more than 5 significant figures. Test with a real testnet order later. | VERIFY |
 | k-prefixed coins | Names such as kPEPE start with a lowercase k and an uppercase letter. The multiple of the base unit is unconfirmed officially. | VERIFY |
-| Collateral token 0 | The recorded meta sets collateralToken to 0 and does not name it. Treated as USDC until confirmed. | VERIFY |
+| Collateral token 0 | Recorded spotMeta on the testnet and on mainnet both name token index 0 USDC. Recorded meta on both networks sets collateralToken to 0. | Recorded on testnet and mainnet |
 | Minimum order value | $10 appears in third-party guides. It is not stated on the official tick-and-lot page. | VERIFY |
 | Asset index | The perp asset index is the coin's position in the meta universe list. | VERIFY |
 | Regional restrictions | Which jurisdictions are restricted for users. | VERIFY with lawyer |

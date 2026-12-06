@@ -7,7 +7,7 @@
       },
       "url": "https://api.hyperliquid-testnet.xyz/info",
       "http_status": 200,
-      "captured_at": "2026-12-06T10:44:29.879854+00:00",
+      "captured_at": "2026-12-06T11:50:14.792683+00:00",
       "byte_size": 16829,
       "note": "recorded real response from the Hyperliquid testnet, captured on 2026-12-06",
       "file": "meta.json"
@@ -19,8 +19,8 @@
       },
       "url": "https://api.hyperliquid-testnet.xyz/info",
       "http_status": 200,
-      "captured_at": "2026-12-06T10:44:32.400074+00:00",
-      "byte_size": 63166,
+      "captured_at": "2026-12-06T11:50:17.151217+00:00",
+      "byte_size": 63221,
       "note": "recorded real response from the Hyperliquid testnet, captured on 2026-12-06",
       "file": "meta_and_asset_ctxs.json"
     },
@@ -31,8 +31,8 @@
       },
       "url": "https://api.hyperliquid-testnet.xyz/info",
       "http_status": 200,
-      "captured_at": "2026-12-06T10:44:35.074946+00:00",
-      "byte_size": 58587,
+      "captured_at": "2026-12-06T11:50:19.830242+00:00",
+      "byte_size": 58576,
       "note": "recorded real response from the Hyperliquid testnet, captured on 2026-12-06",
       "file": "all_mids.json"
     },
@@ -44,10 +44,22 @@
       },
       "url": "https://api.hyperliquid-testnet.xyz/info",
       "http_status": 200,
-      "captured_at": "2026-12-06T10:44:37.741397+00:00",
-      "byte_size": 1565,
+      "captured_at": "2026-12-06T11:50:22.280456+00:00",
+      "byte_size": 1566,
       "note": "recorded real response from the Hyperliquid testnet, captured on 2026-12-06",
       "file": "l2_book_btc.json"
+    },
+    {
+      "name": "spot_meta",
+      "request_body": {
+        "type": "spotMeta"
+      },
+      "url": "https://api.hyperliquid-testnet.xyz/info",
+      "http_status": 200,
+      "captured_at": "2026-12-06T11:50:24.515093+00:00",
+      "byte_size": 442218,
+      "note": "recorded real response from the Hyperliquid testnet, captured on 2026-12-06",
+      "file": "spot_meta.json"
     }
   ]
 }
