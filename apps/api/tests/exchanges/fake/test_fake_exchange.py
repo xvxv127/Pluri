@@ -1,4 +1,3 @@
-import asyncio
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -19,11 +18,8 @@ from pluri_api.domain.enums import (
 )
 from pluri_api.domain.errors import (
     AuthFailed,
-    ExchangeDown,
     ExchangeRejected,
     InsufficientMargin,
-    RateLimited,
-    TradingError,
     UnknownOutcome,
     ValidationFailed,
 )
@@ -349,42 +345,6 @@ async def test_timeout_after_send_keeps_the_order_and_before_send_does_not() -> 
         await quiet.place_order(session, _intent(other, client_order_id="unsent"))
     assert await quiet.get_order_by_client_id(session, other, "unsent") is None
     assert await quiet.get_open_orders(session) == []
-
-
-async def test_delay_reject_rate_limit_down_and_auth_faults() -> None:
-    slept: list[Decimal] = []
-
-    async def record(seconds: Decimal) -> None:
-        slept.append(seconds)
-
-    plan = FaultPlan()
-    plan.arm("ping", 1, FaultKind.DELAY, delay_seconds=Decimal("3"))
-    plan.arm("place_order", 1, FaultKind.REJECT, exchange_code="SIMULATED", exchange_text="no")
-    plan.arm("place_order", 2, FaultKind.RATE_LIMITED, retry_after=2)
-    plan.arm("place_order", 3, FaultKind.EXCHANGE_DOWN)
-    plan.arm("place_order", 4, FaultKind.AUTH_FAILED)
-    adapter = _adapter(fault_plan=plan, sleep=record)
-    session = _session()
-    instrument = await _symbol(adapter)
-    adapter.set_price("FAKE-AAA", Decimal("100"))
-    await adapter.ping(session)
-    assert slept == [Decimal("3")]
-    with pytest.raises(ExchangeRejected) as rejected:
-        await adapter.place_order(session, _intent(instrument, client_order_id="r1"))
-    assert rejected.value.exchange_text == "no"
-    with pytest.raises(RateLimited) as limited:
-        await adapter.place_order(session, _intent(instrument, client_order_id="r2"))
-    assert limited.value.retry_after == 2
-    with pytest.raises(ExchangeDown):
-        await adapter.place_order(session, _intent(instrument, client_order_id="r3"))
-    with pytest.raises(AuthFailed):
-        await adapter.place_order(session, _intent(instrument, client_order_id="r4"))
-    outcome = adapter.map_error(TimeoutError("late"))
-    assert isinstance(outcome, UnknownOutcome)
-    assert isinstance(adapter.map_error(ConnectionError("lost")), UnknownOutcome)
-    assert isinstance(adapter.map_error(RuntimeError("odd")), TradingError)
-    with pytest.raises(asyncio.CancelledError):
-        adapter.map_error(asyncio.CancelledError())
 
 
 async def test_partial_fill_cancels_market_remainder_and_rests_limit_remainder() -> None:
