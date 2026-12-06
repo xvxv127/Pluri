@@ -55,6 +55,16 @@ From `apps/api`:
 
 No errors means the code follows the project style.
 
+## Record Hyperliquid testnet responses
+
+From `apps/api`, using this project's virtual environment:
+
+```
+.venv\Scripts\python.exe scripts\capture_hyperliquid_public.py
+```
+
+This asks the public Hyperliquid testnet for market data and saves the answers as test files. It does not send keys or account data. CI never runs it.
+
 ## Settings
 
 `.env.example` lists setting names only. Secrets are never committed. You do not need a `.env` file to run the health check. The browser is allowed to call this API from `http://localhost:3000` unless you change `CORS_ORIGINS`.
