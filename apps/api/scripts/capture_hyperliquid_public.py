@@ -1,7 +1,8 @@
-"""Record public Hyperliquid testnet responses. The application never imports this.
+"""Record public Hyperliquid info responses. The application never imports this.
 
 Sends no keys, signatures, wallet addresses, or account data. Needs no
-environment variables. The only URL it will call is the testnet info endpoint.
+environment variables. The only URLs it will call are the two info endpoints
+below.
 """
 
 import json
@@ -13,20 +14,28 @@ from pathlib import Path
 import httpx
 
 TESTNET_INFO_URL = "https://api.hyperliquid-testnet.xyz/info"
-ALLOWED_URLS = frozenset({TESTNET_INFO_URL})
+MAINNET_INFO_URL = "https://api.hyperliquid.xyz/info"
+ALLOWED_URLS = frozenset({TESTNET_INFO_URL, MAINNET_INFO_URL})
 TIMEOUT_SECONDS = 10.0
 PAUSE_SECONDS = 2
 
-# One request at a time, in this order. Bodies are public market data only.
-REQUESTS: tuple[tuple[str, dict[str, str]], ...] = (
+# One request at a time. Bodies are public market data only.
+TESTNET_REQUESTS: tuple[tuple[str, dict[str, str]], ...] = (
     ("meta", {"type": "meta"}),
     ("meta_and_asset_ctxs", {"type": "metaAndAssetCtxs"}),
     ("all_mids", {"type": "allMids"}),
     ("l2_book_btc", {"type": "l2Book", "coin": "BTC"}),
+    ("spot_meta", {"type": "spotMeta"}),
+)
+MAINNET_REQUESTS: tuple[tuple[str, dict[str, str]], ...] = (
+    ("meta", {"type": "meta"}),
+    ("spot_meta", {"type": "spotMeta"}),
 )
 
-OUTPUT_DIR = (
-    Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "hyperliquid" / "testnet"
+FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "hyperliquid"
+NETWORKS: tuple[tuple[str, str, tuple[tuple[str, dict[str, str]], ...]], ...] = (
+    ("testnet", TESTNET_INFO_URL, TESTNET_REQUESTS),
+    ("mainnet", MAINNET_INFO_URL, MAINNET_REQUESTS),
 )
 
 
@@ -38,13 +47,15 @@ def _require_allowed(url: str) -> None:
 def _capture_one(
     client: httpx.Client,
     url: str,
+    output_dir: Path,
+    network: str,
     name: str,
     body: dict[str, str],
 ) -> dict[str, object]:
     _require_allowed(url)
     captured_at = datetime.now(UTC)
     note = (
-        "recorded real response from the Hyperliquid testnet, captured on "
+        f"recorded real response from the Hyperliquid {network}, captured on "
         f"{captured_at.date().isoformat()}"
     )
     entry: dict[str, object] = {
@@ -56,9 +67,7 @@ def _capture_one(
         "byte_size": 0,
         "note": note,
     }
-    target = OUTPUT_DIR / f"{name}.json"
-    if target.exists():
-        target.unlink()
+    target = output_dir / f"{name}.json"
     try:
         response = client.post(url, json=body)
     except httpx.HTTPError as exc:
@@ -80,22 +89,29 @@ def _capture_one(
 def main() -> None:
     if len(sys.argv) > 1:
         raise SystemExit("this script takes no arguments")
-    url = TESTNET_INFO_URL
-    _require_allowed(url)
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    captures: list[dict[str, object]] = []
+    for _, url, _ in NETWORKS:
+        _require_allowed(url)
+    captures_by_network: dict[str, list[dict[str, object]]] = {}
+    request_index = 0
     with httpx.Client(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
-        for index, (name, body) in enumerate(REQUESTS):
-            if index > 0:
-                time.sleep(PAUSE_SECONDS)
-            entry = _capture_one(client, url, name, body)
-            captures.append(entry)
-            print(f"{name}: HTTP {entry['http_status']} ({entry['byte_size']} bytes)")
-    manifest = {"captures": captures}
-    (OUTPUT_DIR / "manifest.json").write_text(
-        json.dumps(manifest, indent=2) + "\n",
-        encoding="utf-8",
-    )
+        for network, url, requests in NETWORKS:
+            output_dir = FIXTURE_ROOT / network
+            output_dir.mkdir(parents=True, exist_ok=True)
+            captures: list[dict[str, object]] = []
+            for name, body in requests:
+                if request_index > 0:
+                    time.sleep(PAUSE_SECONDS)
+                request_index += 1
+                entry = _capture_one(client, url, output_dir, network, name, body)
+                captures.append(entry)
+                print(
+                    f"{network}/{name}: HTTP {entry['http_status']} ({entry['byte_size']} bytes)"
+                )
+            captures_by_network[network] = captures
+            (output_dir / "manifest.json").write_text(
+                json.dumps({"captures": captures}, indent=2) + "\n",
+                encoding="utf-8",
+            )
 
 
 if __name__ == "__main__":

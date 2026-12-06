@@ -55,7 +55,7 @@ From `apps/api`:
 
 No errors means the code follows the project style.
 
-## Record Hyperliquid testnet responses
+## Record Hyperliquid public responses
 
 From `apps/api`, using this project's virtual environment:
 
@@ -63,7 +63,7 @@ From `apps/api`, using this project's virtual environment:
 .venv\Scripts\python.exe scripts\capture_hyperliquid_public.py
 ```
 
-This asks the public Hyperliquid testnet for market data and saves the answers as test files. It does not send keys or account data. CI never runs it.
+This asks the public Hyperliquid testnet and mainnet info endpoints for market data and saves the answers as test files. It does not send keys or account data. CI never runs it.
 
 ## Settings
 

@@ -20,8 +20,21 @@ from pluri_api.exchanges.hyperliquid.instruments import (
 )
 
 FIXTURE_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "hyperliquid" / "testnet"
+MAINNET_FIXTURE_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "hyperliquid" / "mainnet"
 # Keys present in the recorded testnet universe on 2026-12-06. A new key should be noticed.
 RECORDED_UNIVERSE_KEYS = frozenset(
+    {
+        "name",
+        "szDecimals",
+        "maxLeverage",
+        "marginTableId",
+        "isDelisted",
+        "onlyIsolated",
+        "marginMode",
+    }
+)
+# Keys present in the recorded mainnet universe on 2026-12-06. A new key should be noticed.
+RECORDED_MAINNET_UNIVERSE_KEYS = frozenset(
     {
         "name",
         "szDecimals",
@@ -130,6 +143,62 @@ def test_recorded_flags_match_the_meta() -> None:
     assert all(isinstance(item.margin_table_id, int) for item in parsed)
     flagged = [item.instrument.venue_symbol for item in parsed if item.unit_scale_unverified]
     assert flagged == ["kPEPE", "kSHIB", "kBONK", "kLUNC", "kDOGS", "kNEIRO"]
+
+
+def _mainnet_meta() -> dict[str, object]:
+    return json.loads((MAINNET_FIXTURE_DIR / "meta.json").read_text(encoding="utf-8"))
+
+
+def test_recorded_mainnet_universe_keys_are_unchanged() -> None:
+    universe = _mainnet_meta()["universe"]
+    assert isinstance(universe, list)
+    seen: set[str] = set()
+    for entry in universe:
+        assert isinstance(entry, dict)
+        seen.update(entry)
+    assert seen == RECORDED_MAINNET_UNIVERSE_KEYS
+
+
+def test_parse_recorded_mainnet_meta() -> None:
+    raw = _mainnet_meta()
+    universe = raw["universe"]
+    assert isinstance(universe, list)
+    parsed = parse_universe(raw)
+    assert len(parsed) == len(universe)
+    assert [item.asset_index for item in parsed] == list(range(len(universe)))
+    assert [item.instrument.venue_symbol for item in parsed] == [
+        entry["name"] for entry in universe
+    ]
+
+
+def _token_at_index_zero(spot: dict[str, object]) -> dict[str, object]:
+    tokens = spot["tokens"]
+    assert isinstance(tokens, list)
+    matches = [token for token in tokens if isinstance(token, dict) and token.get("index") == 0]
+    assert len(matches) == 1
+    token = matches[0]
+    assert isinstance(token, dict)
+    return token
+
+
+@pytest.mark.parametrize(
+    ("folder", "recorded_name"),
+    [
+        (FIXTURE_DIR, "USDC"),
+        (MAINNET_FIXTURE_DIR, "USDC"),
+    ],
+)
+def test_recorded_spot_token_index_zero_names_the_collateral_token(
+    folder: Path,
+    recorded_name: str,
+) -> None:
+    spot = json.loads((folder / "spot_meta.json").read_text(encoding="utf-8"))
+    meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+    assert isinstance(spot, dict)
+    assert isinstance(meta, dict)
+    token = _token_at_index_zero(spot)
+    assert token["name"] == recorded_name
+    assert token["index"] == meta["collateralToken"]
 
 
 def test_format_wire_decimal_is_plain() -> None:

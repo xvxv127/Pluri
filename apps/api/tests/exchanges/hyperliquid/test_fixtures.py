@@ -1,10 +1,13 @@
-"""Saved Hyperliquid testnet responses. This test never opens a network connection."""
+"""Saved Hyperliquid public responses. This test never opens a network connection."""
 
 import json
 import re
 from pathlib import Path
 
-FIXTURE_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "hyperliquid" / "testnet"
+import pytest
+
+FIXTURE_ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "hyperliquid"
+NETWORKS = ("testnet", "mainnet")
 REQUIRED_FIELDS = (
     "request_body",
     "url",
@@ -17,8 +20,10 @@ REQUIRED_FIELDS = (
 _KEY_LIKE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
 
 
-def test_recorded_fixtures_are_json_and_contain_no_key_like_values() -> None:
-    manifest = json.loads((FIXTURE_DIR / "manifest.json").read_text(encoding="utf-8"))
+@pytest.mark.parametrize("network", NETWORKS)
+def test_recorded_fixtures_are_json_and_contain_no_key_like_values(network: str) -> None:
+    folder = FIXTURE_ROOT / network
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     captures = manifest["captures"]
     assert captures
     for entry in captures:
@@ -27,7 +32,7 @@ def test_recorded_fixtures_are_json_and_contain_no_key_like_values() -> None:
         filename = entry.get("file")
         if not filename:
             continue
-        path = FIXTURE_DIR / filename
+        path = folder / filename
         assert path.is_file()
         text = path.read_text(encoding="utf-8")
         json.loads(text)

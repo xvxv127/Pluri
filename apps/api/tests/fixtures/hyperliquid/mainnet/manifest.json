@@ -1,0 +1,28 @@
+{
+  "captures": [
+    {
+      "name": "meta",
+      "request_body": {
+        "type": "meta"
+      },
+      "url": "https://api.hyperliquid.xyz/info",
+      "http_status": 200,
+      "captured_at": "2026-12-06T11:50:27.788507+00:00",
+      "byte_size": 17693,
+      "note": "recorded real response from the Hyperliquid mainnet, captured on 2026-12-06",
+      "file": "meta.json"
+    },
+    {
+      "name": "spot_meta",
+      "request_body": {
+        "type": "spotMeta"
+      },
+      "url": "https://api.hyperliquid.xyz/info",
+      "http_status": 200,
+      "captured_at": "2026-12-06T11:50:30.309798+00:00",
+      "byte_size": 145606,
+      "note": "recorded real response from the Hyperliquid mainnet, captured on 2026-12-06",
+      "file": "spot_meta.json"
+    }
+  ]
+}
