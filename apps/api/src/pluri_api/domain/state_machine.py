@@ -1,6 +1,11 @@
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
+from types import MappingProxyType
 
 from pluri_api.domain.errors import TradingError
+from pluri_api.domain.money import parse_decimal
 
 
 class LegStatus(StrEnum):
@@ -34,58 +39,64 @@ class InvalidTransition(TradingError):
         super().__init__(f"cannot move from {current.value} to {new.value}")
 
 
-_ALLOWED: dict[LegStatus, frozenset[LegStatus]] = {
-    LegStatus.PENDING: frozenset({LegStatus.VALIDATED, LegStatus.FAILED}),
-    LegStatus.VALIDATED: frozenset({LegStatus.SUBMITTING, LegStatus.FAILED}),
-    LegStatus.SUBMITTING: frozenset(
-        {LegStatus.ACCEPTED, LegStatus.REJECTED, LegStatus.UNKNOWN, LegStatus.FAILED}
-    ),
-    LegStatus.ACCEPTED: frozenset(
-        {
-            LegStatus.OPEN,
-            LegStatus.PARTIALLY_FILLED,
-            LegStatus.FILLED,
-            LegStatus.CANCELLED,
-            LegStatus.EXPIRED,
-            LegStatus.REJECTED,
-        }
-    ),
-    LegStatus.UNKNOWN: frozenset(
-        {
-            LegStatus.ACCEPTED,
-            LegStatus.OPEN,
-            LegStatus.PARTIALLY_FILLED,
-            LegStatus.FILLED,
-            LegStatus.REJECTED,
-            LegStatus.CANCELLED,
-            LegStatus.EXPIRED,
-            LegStatus.FAILED,
-        }
-    ),
-    LegStatus.OPEN: frozenset(
-        {
-            LegStatus.PARTIALLY_FILLED,
-            LegStatus.FILLED,
-            LegStatus.CANCELLED,
-            LegStatus.EXPIRED,
-        }
-    ),
-    LegStatus.PARTIALLY_FILLED: frozenset(
-        {
-            LegStatus.PARTIALLY_FILLED,
-            LegStatus.FILLED,
-            LegStatus.CANCELLED,
-            LegStatus.EXPIRED,
-        }
-    ),
-    LegStatus.REJECTED: frozenset(),
-    LegStatus.FILLED: frozenset(),
-    LegStatus.CANCELLED: frozenset(),
-    LegStatus.EXPIRED: frozenset(),
-    LegStatus.FAILED: frozenset(),
-}
+ALLOWED_TRANSITIONS: Mapping[LegStatus, frozenset[LegStatus]] = MappingProxyType(
+    {
+        LegStatus.PENDING: frozenset(
+            {LegStatus.VALIDATED, LegStatus.CANCELLED, LegStatus.FAILED}
+        ),
+        LegStatus.VALIDATED: frozenset(
+            {LegStatus.SUBMITTING, LegStatus.CANCELLED, LegStatus.FAILED}
+        ),
+        LegStatus.SUBMITTING: frozenset(
+            {LegStatus.ACCEPTED, LegStatus.REJECTED, LegStatus.UNKNOWN, LegStatus.FAILED}
+        ),
+        LegStatus.ACCEPTED: frozenset(
+            {
+                LegStatus.OPEN,
+                LegStatus.PARTIALLY_FILLED,
+                LegStatus.FILLED,
+                LegStatus.CANCELLED,
+                LegStatus.EXPIRED,
+                LegStatus.REJECTED,
+            }
+        ),
+        LegStatus.UNKNOWN: frozenset(
+            {
+                LegStatus.ACCEPTED,
+                LegStatus.OPEN,
+                LegStatus.PARTIALLY_FILLED,
+                LegStatus.FILLED,
+                LegStatus.REJECTED,
+                LegStatus.CANCELLED,
+                LegStatus.EXPIRED,
+                LegStatus.FAILED,
+            }
+        ),
+        LegStatus.OPEN: frozenset(
+            {
+                LegStatus.PARTIALLY_FILLED,
+                LegStatus.FILLED,
+                LegStatus.CANCELLED,
+                LegStatus.EXPIRED,
+            }
+        ),
+        LegStatus.PARTIALLY_FILLED: frozenset(
+            {
+                LegStatus.PARTIALLY_FILLED,
+                LegStatus.FILLED,
+                LegStatus.CANCELLED,
+                LegStatus.EXPIRED,
+            }
+        ),
+        LegStatus.REJECTED: frozenset(),
+        LegStatus.FILLED: frozenset(),
+        LegStatus.CANCELLED: frozenset(),
+        LegStatus.EXPIRED: frozenset(),
+        LegStatus.FAILED: frozenset(),
+    }
+)
 
-_TERMINAL = frozenset(
+TERMINAL_STATUSES = frozenset(
     {
         LegStatus.REJECTED,
         LegStatus.FILLED,
@@ -94,45 +105,76 @@ _TERMINAL = frozenset(
         LegStatus.FAILED,
     }
 )
-_FAILURES = frozenset(
+
+_ATTENTION_STATUSES = frozenset(
     {
-        LegStatus.FAILED,
         LegStatus.REJECTED,
+        LegStatus.FAILED,
         LegStatus.CANCELLED,
         LegStatus.EXPIRED,
     }
 )
-_FILL_PROGRESS = frozenset({LegStatus.FILLED, LegStatus.PARTIALLY_FILLED})
+
+
+@dataclass(frozen=True, slots=True)
+class LegOutcome:
+    """One leg after an attempt, including any quantity already filled."""
+
+    status: LegStatus
+    filled_quantity: Decimal
+
+    def __post_init__(self) -> None:
+        quantity = parse_decimal(self.filled_quantity)
+        if quantity < 0:
+            raise ValueError("filled_quantity must not be negative")
+        if self.status is LegStatus.FILLED and quantity <= 0:
+            raise ValueError("FILLED requires filled_quantity greater than zero")
+        if quantity == 0:
+            quantity = Decimal(0)
+        object.__setattr__(self, "filled_quantity", quantity)
+
+
+@dataclass(frozen=True, slots=True)
+class RequestDerivation:
+    status: RequestStatus
+    is_final: bool
 
 
 def transition(current: LegStatus, new: LegStatus) -> LegStatus:
-    if new not in _ALLOWED[current]:
+    """Move a leg from one status to the next allowed status.
+
+    UNKNOWN may be resolved to FAILED or REJECTED only after the exchange has
+    confirmed by order lookup that no such order exists, with a re-check after
+    a grace period. An immediate fill response must be recorded by passing
+    through ACCEPTED first.
+    """
+    if new not in ALLOWED_TRANSITIONS[current]:
         raise InvalidTransition(current, new)
     return new
 
 
 def is_terminal(status: LegStatus) -> bool:
-    return status in _TERMINAL
+    return status in TERMINAL_STATUSES
 
 
-def derive_request_status(leg_statuses: list[LegStatus] | tuple[LegStatus, ...]) -> RequestStatus:
-    """Summarise every leg. A non-terminal leg still in flight means in progress.
+def fill_needs_attention(status: LegStatus) -> bool:
+    """Whether a fill on this leg must raise an operator alert.
 
-    A mix of fills (filled or partially filled) and failures
-    (failed, rejected, cancelled, or expired), with nothing still in flight
-    except a partial fill, is partial.
+    The engine must always record fills regardless of leg status. A fill that
+    arrives for REJECTED, FAILED, CANCELLED, or EXPIRED is still recorded, and
+    it must also raise an operator alert.
     """
-    if len(leg_statuses) == 0:
-        raise ValueError("at least one leg status is required")
-    if all(status is LegStatus.FILLED for status in leg_statuses):
-        return RequestStatus.ALL_FILLED
-    if all(status in _FAILURES for status in leg_statuses):
-        return RequestStatus.ALL_FAILED
-    has_fill = any(status in _FILL_PROGRESS for status in leg_statuses)
-    has_failure = any(status in _FAILURES for status in leg_statuses)
-    only_fill_or_failure = all(
-        status in _FILL_PROGRESS or status in _FAILURES for status in leg_statuses
-    )
-    if has_fill and has_failure and only_fill_or_failure:
-        return RequestStatus.PARTIAL
-    return RequestStatus.IN_PROGRESS
+    return status in _ATTENTION_STATUSES
+
+
+def derive_request_status(legs: Sequence[LegOutcome]) -> RequestDerivation:
+    """Summarise every leg. is_final is true only when every leg is terminal."""
+    if len(legs) == 0:
+        raise ValueError("at least one leg is required")
+    if any(not is_terminal(leg.status) for leg in legs):
+        return RequestDerivation(RequestStatus.IN_PROGRESS, False)
+    if all(leg.status is LegStatus.FILLED for leg in legs):
+        return RequestDerivation(RequestStatus.ALL_FILLED, True)
+    if not any(leg.filled_quantity > 0 for leg in legs):
+        return RequestDerivation(RequestStatus.ALL_FAILED, True)
+    return RequestDerivation(RequestStatus.PARTIAL, True)
