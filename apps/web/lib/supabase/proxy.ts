@@ -73,11 +73,22 @@ export async function updateSession(request: NextRequest) {
   return supabaseResponse;
 }
 
+const PROTECTED_PREFIXES = [
+  "/dashboard",
+  "/terminal",
+  "/positions",
+  "/orders",
+  "/analytics",
+  "/accounts",
+  "/settings",
+];
+
 function isProtectedPath(pathname: string): boolean {
   return (
-    pathname === "/dashboard" ||
-    pathname.startsWith("/dashboard/") ||
-    pathname === "/reset-password"
+    pathname === "/reset-password" ||
+    PROTECTED_PREFIXES.some(
+      (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+    )
   );
 }
 

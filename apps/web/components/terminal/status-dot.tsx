@@ -9,10 +9,11 @@ const states = {
 
 type StatusDotProps = {
   status: keyof typeof states;
+  label?: string;
   className?: string;
 };
 
-export function StatusDot({ status, className }: StatusDotProps) {
+export function StatusDot({ status, label, className }: StatusDotProps) {
   const state = states[status];
 
   return (
@@ -23,7 +24,7 @@ export function StatusDot({ status, className }: StatusDotProps) {
       )}
     >
       <span className={cn("size-1.5 shrink-0 rounded-full", state.dot)} />
-      {state.label}
+      <span data-status-label>{label ?? state.label}</span>
     </span>
   );
 }
