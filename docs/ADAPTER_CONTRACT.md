@@ -27,6 +27,8 @@ A test marked `needs_faults` is skipped only when that harness has no fault inje
 
 A single fault pair can also skip when that operation does not support that fault kind. The skip reason names the operation and the kind. That is the only skip a real adapter may have inside `needs_faults`, and only for a kind that venue cannot produce.
 
+The skips for `TIMEOUT_AFTER_SEND` on read operations are specific to the fake. A real adapter must test a lost response on a read and get a `TradingError`.
+
 The fake harness must provide a fault injector. A skip of a whole `needs_faults` test on the fake harness means coverage was lost, and that is a failure to fix.
 
 `make_session_with_withdrawal_permission()` may skip only when the harness returns `None`.
