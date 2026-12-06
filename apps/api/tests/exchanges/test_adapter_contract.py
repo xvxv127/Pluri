@@ -1,3 +1,4 @@
+import inspect
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -12,11 +13,12 @@ from pluri_api.domain.enums import (
     MarketOrderStyle,
     OrderType,
     PositionMode,
+    PositionSide,
     RateLimitScope,
     TimeInForce,
     TpSlStyle,
 )
-from pluri_api.domain.errors import TradingError
+from pluri_api.domain.errors import TradingError, ValidationFailed
 from pluri_api.domain.models import (
     Balance,
     ExchangeOrder,
@@ -162,7 +164,10 @@ class TestStubAdapter(ExchangeAdapter):
         instrument: Instrument,
         quantity: Decimal | None,
         client_order_id: str,
+        position_side: PositionSide | None = None,
     ) -> ExchangeOrder:
+        if PositionMode.HEDGE in self.capabilities.position_modes and position_side is None:
+            raise ValidationFailed("position_side is required in HEDGE mode")
         raise NotImplementedError
 
     async def set_leverage(
@@ -180,14 +185,19 @@ class TestStubAdapter(ExchangeAdapter):
         instrument: Instrument,
         take_profit: Decimal | None,
         stop_loss: Decimal | None,
-    ) -> None:
-        return None
+        tp_client_order_id: str | None = None,
+        sl_client_order_id: str | None = None,
+    ) -> list[ExchangeOrder]:
+        return []
 
     async def subscribe_private(self, session: AdapterSession) -> AsyncIterator[AccountEvent]:
         if False:
             yield  # pragma: no cover
 
-    async def map_error(self, exc: Exception) -> TradingError:
+    async def aclose(self) -> None:
+        return None
+
+    def map_error(self, exc: Exception) -> TradingError:
         raise NotImplementedError
 
 
@@ -205,6 +215,65 @@ def test_exchange_adapter_requires_every_abstract_member() -> None:
     assert adapter.exchange_code == "stub"
     assert "place_order" in ExchangeAdapter.__abstractmethods__
     assert "map_error" in ExchangeAdapter.__abstractmethods__
+    assert "aclose" in ExchangeAdapter.__abstractmethods__
+
+
+def test_adapter_cannot_be_instantiated_without_aclose() -> None:
+    namespace = {
+        name: getattr(TestStubAdapter, name)
+        for name in ExchangeAdapter.__abstractmethods__
+        if name != "aclose"
+    }
+    partial = type("PartialAdapter", (ExchangeAdapter,), namespace)
+    with pytest.raises(TypeError):
+        partial()
+
+
+def test_map_error_is_synchronous() -> None:
+    assert not inspect.iscoroutinefunction(ExchangeAdapter.map_error)
+    assert not inspect.iscoroutinefunction(TestStubAdapter.map_error)
+    with pytest.raises(NotImplementedError):
+        TestStubAdapter().map_error(RuntimeError("venue"))
+
+
+def test_credential_check_requires_external_account_ref() -> None:
+    with pytest.raises(ValidationError):
+        CredentialCheck.model_validate(
+            {
+                "ok": True,
+                "withdrawal_permission_detected": None,
+                "permissions": [],
+                "message": "key can trade",
+            }
+        )
+    check = CredentialCheck.model_validate(
+        {
+            "ok": True,
+            "withdrawal_permission_detected": None,
+            "permissions": ["trade"],
+            "external_account_ref": "0xabc",
+            "message": "key can trade",
+        }
+    )
+    assert check.external_account_ref == "0xabc"
+
+
+async def test_close_position_in_hedge_mode_requires_a_side() -> None:
+    class HedgeStub(TestStubAdapter):
+        @property
+        def capabilities(self) -> ExchangeCapabilities:
+            payload = {**_CAPABILITIES, "position_modes": [PositionMode.HEDGE]}
+            return ExchangeCapabilities.model_validate(payload)
+
+    session = AdapterSession(
+        account_ref="acct-1",
+        exchange_code="stub",
+        environment=ExchangeEnvironment.LIVE,
+        secrets={},
+    )
+    instrument = Instrument.model_validate(_INSTRUMENT)
+    with pytest.raises(ValidationFailed, match="HEDGE"):
+        await HedgeStub().close_position(session, instrument, None, "abc123", None)
 
 
 def test_registry_starts_empty_and_rejects_bad_registration() -> None:
