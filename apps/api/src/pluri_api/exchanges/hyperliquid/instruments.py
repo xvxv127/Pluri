@@ -130,10 +130,15 @@ def round_price(price: object, sz_decimals: int, direction: PriceDirection) -> D
 def format_wire_decimal(value: Decimal) -> str:
     """Plain decimal text: no exponent and no trailing zeros.
 
-    100000 stays 100000, not 1E+5. 1.500 becomes 1.5. Zero is 0.
+    100000 stays 100000, not 1E+5. 1.500 becomes 1.5. Zero and negative zero are 0.
+    Only a finite Decimal is accepted.
     VERIFY: the exact wire format rules against the official signing docs
     when we build order placement.
     """
+    if not isinstance(value, Decimal):
+        raise ValidationFailed("wire decimal must be a Decimal")
+    if not value.is_finite():
+        raise ValidationFailed("wire decimal must be finite")
     plain = format(value, "f")
     if "." in plain:
         plain = plain.rstrip("0").rstrip(".")

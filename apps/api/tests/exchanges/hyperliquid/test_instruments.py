@@ -137,10 +137,29 @@ def test_recorded_flags_match_the_meta() -> None:
 def test_format_wire_decimal_is_plain() -> None:
     assert format_wire_decimal(Decimal("1E+5")) == "100000"
     assert format_wire_decimal(Decimal("1E-7")) == "0.0000001"
-    assert format_wire_decimal(Decimal("100")) == "100"
     assert format_wire_decimal(Decimal("1.500")) == "1.5"
     assert format_wire_decimal(Decimal("0.0010")) == "0.001"
     assert format_wire_decimal(Decimal("0")) == "0"
+    assert format_wire_decimal(Decimal("-0")) == "0"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        1.5,
+        100,
+        "1",
+        True,
+        False,
+        Decimal("NaN"),
+        Decimal("sNaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+    ],
+)
+def test_format_wire_decimal_rejects_non_finite_decimals(bad: object) -> None:
+    with pytest.raises(ValidationFailed, match="wire decimal"):
+        format_wire_decimal(bad)
 
 
 def test_universe_must_be_a_non_empty_list() -> None:
