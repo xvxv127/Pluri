@@ -8,12 +8,18 @@ from pydantic import SecretStr
 from pluri_api.config import Settings
 from pluri_api.domain.enums import ExchangeEnvironment, PositionMode
 from pluri_api.domain.models import Instrument
-from pluri_api.exchanges.base import ExchangeAdapter
-from pluri_api.exchanges.fake import FaultKind, FaultPlan, build_fake_exchange
+from pluri_api.exchanges.fake import (
+    FakeExchangeAdapter,
+    FaultKind,
+    FaultPlan,
+    build_fake_exchange,
+)
 from pluri_api.exchanges.fake.adapter import _default_instruments
+from pluri_api.exchanges.fake.faults import SUPPORTED_KINDS
 from pluri_api.exchanges.session import AdapterSession
 
 _SECRET = "contract-secret-do-not-leak"
+_WITHDRAWAL_SECRET = "contract-withdrawal-secret-do-not-leak"
 
 
 class FakeFaultInjector:
@@ -23,19 +29,13 @@ class FakeFaultInjector:
         self._harness = harness
 
     def supported_kinds(self) -> frozenset[str]:
-        return frozenset(
-            {
-                FaultKind.DELAY.value,
-                FaultKind.TIMEOUT_BEFORE_SEND.value,
-                FaultKind.TIMEOUT_AFTER_SEND.value,
-                FaultKind.REJECT.value,
-                FaultKind.RATE_LIMITED.value,
-                FaultKind.EXCHANGE_DOWN.value,
-                FaultKind.AUTH_FAILED.value,
-                FaultKind.PARTIAL_FILL.value,
-                FaultKind.STALE_LOOKUP.value,
-            }
-        )
+        return frozenset(kind.value for kinds in SUPPORTED_KINDS.values() for kind in kinds)
+
+    def supports(self, operation: str, kind: str) -> bool:
+        allowed = SUPPORTED_KINDS.get(operation)
+        if allowed is None:
+            return False
+        return any(item.value == kind for item in allowed)
 
     def arm_timeout_after_send(self, operation: str, account_ref: str | None = None) -> None:
         self._arm(operation, FaultKind.TIMEOUT_AFTER_SEND, account_ref)
@@ -72,14 +72,23 @@ class FakeFaultInjector:
         self._arm(operation, FaultKind.EXCHANGE_DOWN, account_ref)
 
     def arm_delay(self, operation: str, seconds: Decimal, account_ref: str | None = None) -> None:
+        self._harness.expect_delay(operation)
         self._arm(operation, FaultKind.DELAY, account_ref, delay_seconds=seconds)
 
-    def disconnect_with_gap(self) -> None:
-        adapter = self._harness.adapter
-        adapter.inject_disconnect(drop_events=False)
+    def disconnect_with_gap(self, drop_events: bool = False) -> None:
+        self._harness.adapter.inject_disconnect(drop_events=drop_events)
 
-    def call_count(self, operation: str) -> int:
-        return self._harness.plan._global_counts.get(operation, 0)
+    async def wait_until_delay_started(self, operation: str) -> None:
+        await self._harness.delay_event(operation).wait()
+
+    def release_delays(self) -> None:
+        self._harness.release_delays()
+
+    def call_count(self, operation: str, account_ref: str | None = None) -> int:
+        plan = self._harness.plan
+        if account_ref is None:
+            return plan._global_counts.get(operation, 0)
+        return plan._account_counts.get((operation, account_ref), 0)
 
     def _arm(
         self,
@@ -102,10 +111,11 @@ class FakeHarness:
     def __init__(self, position_mode: PositionMode = PositionMode.ONE_WAY) -> None:
         self._mode = position_mode
         self._plan = FaultPlan()
-        self._adapter: ExchangeAdapter | None = None
+        self._adapter: FakeExchangeAdapter | None = None
         self._paused = asyncio.Event()
+        self._delay_started: dict[str, asyncio.Event] = {}
+        self._delay_queue: list[str] = []
         self._injector = FakeFaultInjector(self)
-        self.delay_started = False
 
     @property
     def name(self) -> str:
@@ -118,15 +128,30 @@ class FakeHarness:
         return self._plan
 
     @property
-    def adapter(self) -> ExchangeAdapter:
+    def adapter(self) -> FakeExchangeAdapter:
         if self._adapter is None:
             raise RuntimeError("make_adapter before using the fake harness")
         return self._adapter
 
-    def make_adapter(self) -> ExchangeAdapter:
+    def expect_delay(self, operation: str) -> None:
+        self._delay_queue.append(operation)
+        self.delay_event(operation)
+
+    def delay_event(self, operation: str) -> asyncio.Event:
+        event = self._delay_started.get(operation)
+        if event is None:
+            event = asyncio.Event()
+            self._delay_started[operation] = event
+        return event
+
+    def release_delays(self) -> None:
+        self._paused.set()
+
+    def make_adapter(self) -> FakeExchangeAdapter:
         self._plan = FaultPlan()
-        self.delay_started = False
         self._paused = asyncio.Event()
+        self._delay_started = {}
+        self._delay_queue = []
         self._adapter = build_fake_exchange(
             True,
             settings=Settings(environment="test"),
@@ -145,23 +170,44 @@ class FakeHarness:
             secrets={"api_key": secret, "api_secret": secret},
         )
 
+    def secret_values(self) -> list[str]:
+        return [_SECRET, _WITHDRAWAL_SECRET]
+
+    def account_position_mode(self, account_ref: str) -> PositionMode:
+        if account_ref == "":
+            raise ValueError("account_ref is required")
+        return self._mode
+
+    def seed_account(self, account_ref: str, balance: Decimal) -> None:
+        account = self.adapter._account(self.make_session(account_ref))
+        asset = self.instruments()[0].margin_asset
+        account.wallet[asset] = balance
+
+    def make_session_with_withdrawal_permission(self) -> AdapterSession | None:
+        secret = SecretStr(_SECRET)
+        marked = SecretStr(_WITHDRAWAL_SECRET)
+        return AdapterSession(
+            account_ref="acct-withdraw",
+            exchange_code="fake",
+            environment=ExchangeEnvironment.TESTNET,
+            secrets={
+                "api_key": secret,
+                "api_secret": secret,
+                "withdrawal_permission": marked,
+            },
+        )
+
     def instruments(self) -> list[Instrument]:
         return [item for item in _default_instruments() if item.api_tradable]
 
     def set_market(self, symbol: str, mid_price: Decimal, spread: Decimal) -> None:
-        adapter = self.adapter
-        set_price = getattr(adapter, "set_price")
-        set_price(symbol, mid_price, spread)
+        self.adapter.set_price(symbol, mid_price, spread)
 
     @property
     def fault_injector(self) -> FakeFaultInjector:
         return self._injector
 
-    async def _sleep(self, seconds: Decimal) -> None:
-        self.delay_started = True
+    async def _sleep(self, _seconds: Decimal) -> None:
+        operation = self._delay_queue.pop(0) if self._delay_queue else ""
+        self.delay_event(operation).set()
         await self._paused.wait()
-
-
-def secret_text() -> str:
-    """The secret planted in fake sessions. Contract tests assert it never leaks."""
-    return _SECRET
