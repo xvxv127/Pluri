@@ -85,6 +85,8 @@ class OrderIntent(DomainModel):
     leverage: PositiveInt | None = None
     take_profit: PositiveDecimal | None = None
     stop_loss: PositiveDecimal | None = None
+    # Basis points of protective slippage. 1000 is 10 percent. Market orders only.
+    max_slippage_bps: PositiveInt | None = None
 
     @model_validator(mode="after")
     def limit_price_matches_order_type(self) -> "OrderIntent":
@@ -94,6 +96,10 @@ class OrderIntent(DomainModel):
             raise ValueError("a MARKET order must not have limit_price")
         if self.order_type is OrderType.MARKET and self.time_in_force is TimeInForce.ALO:
             raise ValueError("a MARKET order cannot use ALO")
+        if self.max_slippage_bps is not None and self.order_type is not OrderType.MARKET:
+            raise ValueError("max_slippage_bps is only allowed on a MARKET order")
+        if self.max_slippage_bps is not None and self.max_slippage_bps > 1000:
+            raise ValueError("max_slippage_bps cannot exceed 1000")
         return self
 
 

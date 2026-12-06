@@ -2,6 +2,7 @@ from decimal import Decimal
 
 import pytest
 
+from pluri_api.domain.enums import MarketOrderStyle
 from pluri_api.domain.errors import ValidationFailed
 from pluri_api.domain.models import Instrument, OrderIntent
 from pluri_api.domain.validation import validate_order_against_instrument
@@ -75,6 +76,28 @@ def test_validate_order_against_instrument(
         )
     assert caught.value.code == "validation_failed"
     assert caught.value.message == code
+
+
+def test_ioc_slippage_venue_requires_max_slippage_on_market_orders() -> None:
+    market = _intent(order_type="MARKET", limit_price=None)
+    slipped = _intent(order_type="MARKET", limit_price=None, max_slippage_bps=25)
+    validate_order_against_instrument(
+        market,
+        reference_price=Decimal("100"),
+        market_order_style=MarketOrderStyle.NATIVE_MARKET,
+    )
+    validate_order_against_instrument(
+        slipped,
+        reference_price=Decimal("100"),
+        market_order_style=MarketOrderStyle.IOC_LIMIT_WITH_SLIPPAGE,
+    )
+    with pytest.raises(ValidationFailed, match="missing_max_slippage") as caught:
+        validate_order_against_instrument(
+            market,
+            reference_price=Decimal("100"),
+            market_order_style=MarketOrderStyle.IOC_LIMIT_WITH_SLIPPAGE,
+        )
+    assert caught.value.message == "missing_max_slippage"
 
 
 def test_notional_uses_contract_multiplier() -> None:
