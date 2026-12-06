@@ -21,8 +21,8 @@ class FaultInjector(Protocol):
     only that account. call_count is how many times the operation was attempted.
     """
 
-    def supported_kinds(self) -> frozenset[str]:
-        """Fault kind names this injector can arm."""
+    def supported_kinds(self, operation: str | None = None) -> frozenset[str]:
+        """Fault kind names. Pass an operation to limit the set to that call."""
 
     def supports(self, operation: str, kind: str) -> bool:
         """Whether this operation accepts that fault kind."""
@@ -66,10 +66,18 @@ class FaultInjector(Protocol):
         """
 
     async def wait_until_delay_started(self, operation: str) -> None:
-        """Wait until a delayed call of this operation is inside its wait."""
+        """Wait until a delayed call is inside its simulated sleep.
+
+        The sleep callable receives only a duration, so it cannot name the
+        operation that is waiting. This returns when any delay is waiting.
+        """
 
     def release_delays(self) -> None:
-        """Let every delayed call continue."""
+        """Let every delayed call continue.
+
+        After this, later delays on the same adapter do not block.
+        make_adapter() resets that so the next adapter waits again.
+        """
 
     def call_count(self, operation: str, account_ref: str | None = None) -> int:
         """Attempts of this operation. account_ref limits the count to one account."""

@@ -3,6 +3,7 @@ from decimal import Decimal
 
 import pytest
 from pydantic import SecretStr
+from tests.exchanges.contract.fake_harness import FakeHarness
 
 from pluri_api.config import Settings
 from pluri_api.domain.enums import (
@@ -208,3 +209,52 @@ def test_remaining_and_assert_all_consumed_ignore_persistent_faults() -> None:
     plan.clear("ping")
     assert plan.remaining() == []
     plan.assert_all_consumed()
+
+
+def test_count_tracks_global_and_account_attempts() -> None:
+    plan = FaultPlan()
+    assert plan.count("ping") == 0
+    assert plan.count("ping", "A") == 0
+    plan.take("ping", "A")
+    assert plan.count("ping") == 1
+    assert plan.count("ping", "A") == 1
+    assert plan.count("ping", "B") == 0
+    plan.take("ping", "B")
+    assert plan.count("ping") == 2
+    assert plan.count("ping", "A") == 1
+    assert plan.count("ping", "B") == 1
+
+
+def test_supported_kinds_follows_the_table() -> None:
+    plan = FaultPlan()
+    every = frozenset(kind for kinds in SUPPORTED_KINDS.values() for kind in kinds)
+    assert plan.supported_kinds() == every
+    assert plan.supported_kinds("ping") == SUPPORTED_KINDS["ping"]
+    assert FaultKind.STALE_LOOKUP in plan.supported_kinds("get_order_by_client_id")
+    assert FaultKind.STALE_LOOKUP not in plan.supported_kinds("ping")
+    assert plan.supported_kinds("not-an-operation") == frozenset()
+
+
+async def test_delay_blocks_until_release_and_cancel_clears_the_wait() -> None:
+    harness = FakeHarness()
+    adapter = harness.make_adapter()
+    session = _session("acct-1")
+    injector = harness.fault_injector
+    injector.arm_delay("ping", Decimal("5"))
+    task = asyncio.create_task(adapter.ping(session))
+    await injector.wait_until_delay_started("ping")
+    assert harness.delays_waiting == 1
+    await asyncio.sleep(0)
+    assert task.done() is False
+    injector.release_delays()
+    await task
+    assert harness.delays_waiting == 0
+
+    adapter = harness.make_adapter()
+    injector.arm_delay("ping", Decimal("5"))
+    waiting = asyncio.create_task(adapter.ping(session))
+    await injector.wait_until_delay_started("ping")
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    assert harness.delays_waiting == 0

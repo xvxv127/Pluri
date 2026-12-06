@@ -153,7 +153,8 @@ async def _default_sleep(_seconds: Decimal) -> None:
     return None
 
 
-def _default_instruments() -> list[Instrument]:
+def default_instruments() -> list[Instrument]:
+    """The labelled instruments the fake offers when a test does not pass its own."""
     symbols = ("FAKE-AAA", "FAKE-BBB", "FAKE-CCC")
     return [
         Instrument.model_validate(
@@ -205,7 +206,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
         self._closed = False
         balances = initial_balances or {"USDC": Decimal("100000")}
         self._initial_balances = dict(balances)
-        self._instruments = list(instruments) if instruments is not None else _default_instruments()
+        self._instruments = list(instruments) if instruments is not None else default_instruments()
         if not self._instruments:
             raise ValidationFailed("the simulated venue needs at least one instrument")
         for instrument in self._instruments:

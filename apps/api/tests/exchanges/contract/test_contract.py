@@ -347,7 +347,7 @@ async def test_public_methods_raise_only_trading_errors(
     kind that the harness supports and check the exception type).
     """
     injector = _faults(harness)
-    if not injector.supports(operation, kind):
+    if kind not in injector.supported_kinds(operation):
         pytest.skip(f"{operation} does not support fault kind {kind}")
     adapter, session, instrument = _ready(harness)
     _arm(injector, operation, kind)
@@ -989,6 +989,23 @@ async def test_a_fault_for_one_account_does_not_affect_the_other(
     fills_other = {fill.client_order_id for fill in other_fills}
     assert fills_other == {f"{other}-ok"}
     assert await adapter.get_fills(faulted_session, _since()) == []
+
+
+async def test_harness_instruments_match_the_adapter(harness: ContractHarness) -> None:
+    """Every instrument the harness offers is listed by the adapter with the same rules."""
+    adapter, session, _instrument_row = _ready(harness)
+    listed = {
+        item.canonical_symbol: item for item in await adapter.list_instruments(session)
+    }
+    offered = harness.instruments()
+    assert offered
+    for instrument in offered:
+        found = listed[instrument.canonical_symbol]
+        assert found.tick_size == instrument.tick_size
+        assert found.lot_size == instrument.lot_size
+        assert found.min_notional == instrument.min_notional
+        assert found.max_leverage == instrument.max_leverage
+        assert found.contract_multiplier == instrument.contract_multiplier
 
 
 def test_fake_harness_provides_a_fault_injector(harness: ContractHarness) -> None:
