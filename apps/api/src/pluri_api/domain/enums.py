@@ -49,3 +49,13 @@ class RequestType(StrEnum):
 class LegPolicy(StrEnum):
     LEAVE_FILLED = "LEAVE_FILLED"
     UNWIND_ON_FAILURE = "UNWIND_ON_FAILURE"
+
+
+class OrderStatus(StrEnum):
+    OPEN = "OPEN"
+    PARTIALLY_FILLED = "PARTIALLY_FILLED"
+    FILLED = "FILLED"
+    CANCELLED = "CANCELLED"
+    REJECTED = "REJECTED"
+    EXPIRED = "EXPIRED"
+    UNKNOWN = "UNKNOWN"

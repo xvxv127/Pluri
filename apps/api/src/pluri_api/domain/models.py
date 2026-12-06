@@ -3,13 +3,20 @@ from typing import Annotated
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
-from pluri_api.domain.enums import MarginMode, OrderSide, OrderType, PositionSide, TimeInForce
+from pluri_api.domain.enums import (
+    MarginMode,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    PositionSide,
+    TimeInForce,
+)
 from pluri_api.domain.money import DecimalValue, NonNegativeDecimal, PositiveDecimal
 
 
 def _plain_int(value: object) -> object:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError("a whole number is required")
+        raise ValueError("a whole number is required")
     return value
 
 
@@ -23,12 +30,13 @@ def _utc_timestamp(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
-Text = Annotated[str, Field(min_length=1)]
+Text = Annotated[str, Field(min_length=1, max_length=128)]
+ShortId = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")]
 PositiveInt = Annotated[int, BeforeValidator(_plain_int), Field(gt=0)]
 
 
 class DomainModel(BaseModel):
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
 
 class Instrument(DomainModel):
@@ -48,7 +56,8 @@ class Balance(DomainModel):
     account_ref: Text
     asset: Text
     equity: DecimalValue
-    available_margin: NonNegativeDecimal
+    # Available margin may be negative when the account is in deficit.
+    available_margin: DecimalValue
     used_margin: NonNegativeDecimal
 
 
@@ -65,7 +74,7 @@ class Position(DomainModel):
 
 
 class OrderIntent(DomainModel):
-    client_order_id: Text
+    client_order_id: ShortId
     instrument: Instrument
     order_side: OrderSide
     order_type: OrderType
@@ -83,24 +92,36 @@ class OrderIntent(DomainModel):
             raise ValueError("a LIMIT order requires limit_price")
         if self.order_type is OrderType.MARKET and self.limit_price is not None:
             raise ValueError("a MARKET order must not have limit_price")
+        if self.order_type is OrderType.MARKET and self.time_in_force is TimeInForce.ALO:
+            raise ValueError("a MARKET order cannot use ALO")
         return self
 
 
 class ExchangeOrder(DomainModel):
     exchange_order_id: Text | None = None
-    client_order_id: Text
-    status: Text
+    client_order_id: ShortId
+    status: OrderStatus
+    quantity: PositiveDecimal
     filled_quantity: NonNegativeDecimal
     average_price: PositiveDecimal | None = None
-    raw_status: str
+    raw_status: Annotated[str, Field(max_length=128)]
+
+    @model_validator(mode="after")
+    def filled_quantity_matches_status(self) -> "ExchangeOrder":
+        if self.filled_quantity > self.quantity:
+            raise ValueError("filled_quantity cannot exceed quantity")
+        if self.status is OrderStatus.FILLED and self.filled_quantity != self.quantity:
+            raise ValueError("FILLED requires filled_quantity equal to quantity")
+        return self
 
 
 class Fill(DomainModel):
-    exchange_trade_id: Text
-    client_order_id: Text
+    exchange_trade_id: ShortId
+    client_order_id: ShortId
     price: PositiveDecimal
     quantity: PositiveDecimal
-    fee: NonNegativeDecimal
+    # Fee may be negative when the venue pays a maker rebate.
+    fee: DecimalValue
     fee_asset: Text
     is_maker: bool
     timestamp: datetime
