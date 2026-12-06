@@ -11,6 +11,7 @@ from hypothesis import strategies as st
 from pluri_api.domain.errors import ValidationFailed
 from pluri_api.exchanges.hyperliquid.instruments import (
     PriceDirection,
+    format_wire_decimal,
     is_valid_price,
     is_valid_size,
     parse_universe,
@@ -96,6 +97,52 @@ def test_max_leverage_zero_is_rejected() -> None:
         parse_universe({"universe": [{"name": "SOL", "szDecimals": 2, "maxLeverage": 0}]})
 
 
+def test_delisted_and_isolated_flags_must_be_booleans() -> None:
+    base = {"name": "SOL", "szDecimals": 2, "maxLeverage": 10}
+    with pytest.raises(ValidationFailed, match="universe entry 1 has isDelisted"):
+        parse_universe(
+            {"universe": [base, {**base, "name": "APT", "isDelisted": "yes"}]}
+        )
+    with pytest.raises(ValidationFailed, match="universe entry 0 has onlyIsolated"):
+        parse_universe({"universe": [{**base, "onlyIsolated": 1}]})
+
+
+def test_recorded_flags_match_the_meta() -> None:
+    universe = _meta()["universe"]
+    assert isinstance(universe, list)
+    parsed = parse_universe(_meta())
+    isolated = [entry["name"] for entry in universe if entry.get("onlyIsolated") is True]
+    assert len(isolated) == 18
+    assert [item.instrument.venue_symbol for item in parsed if item.isolated_only] == isolated
+    delisted = [
+        index for index, entry in enumerate(universe) if entry.get("isDelisted") is True
+    ]
+    assert len(delisted) == 54
+    delisted_set = set(delisted)
+    for index in delisted:
+        assert parsed[index].asset_index == index
+        assert parsed[index].instrument.api_tradable is False
+    assert all(
+        item.instrument.api_tradable is True
+        for index, item in enumerate(parsed)
+        if index not in delisted_set
+    )
+    assert all(isinstance(item.margin_table_id, int) for item in parsed)
+    for item in parsed:
+        name = item.instrument.venue_symbol
+        flagged = len(name) >= 2 and name[0] == "k" and name[1].isupper()
+        assert item.unit_scale_unverified is flagged
+
+
+def test_format_wire_decimal_is_plain() -> None:
+    assert format_wire_decimal(Decimal("1E+5")) == "100000"
+    assert format_wire_decimal(Decimal("1E-7")) == "0.0000001"
+    assert format_wire_decimal(Decimal("100")) == "100"
+    assert format_wire_decimal(Decimal("1.500")) == "1.5"
+    assert format_wire_decimal(Decimal("0.0010")) == "0.001"
+    assert format_wire_decimal(Decimal("0")) == "0"
+
+
 def test_universe_must_be_a_non_empty_list() -> None:
     with pytest.raises(ValidationFailed, match="universe must be a list"):
         parse_universe({"universe": {"name": "SOL"}})
@@ -104,13 +151,14 @@ def test_universe_must_be_a_non_empty_list() -> None:
 
 
 def test_official_price_and_size_examples() -> None:
-    assert is_valid_price(Decimal("97000.5"), 5) is True
+    assert is_valid_price(Decimal("97000.5"), 5) is False
     assert is_valid_price(Decimal("97000.55"), 5) is False
+    assert is_valid_price(Decimal("97001"), 5) is True
+    assert is_valid_price(Decimal("123456"), 0) is True
     assert is_valid_price(Decimal("1234.5"), 0) is True
     assert is_valid_price(Decimal("1234.56"), 0) is False
     assert is_valid_price(Decimal("0.001234"), 0) is True
     assert is_valid_price(Decimal("0.0012345"), 0) is False
-    assert is_valid_price(Decimal("123456"), 0) is True
     assert is_valid_size(Decimal("1.001"), 3) is True
     assert is_valid_size(Decimal("1.0001"), 3) is False
 
@@ -134,7 +182,11 @@ def test_round_price_and_size_do_not_change_valid_values() -> None:
     assert round_price(Decimal("1234.56"), 0, PriceDirection.UP) == Decimal("1234.6")
     assert round_price(Decimal("1234.56"), 0, PriceDirection.NEAREST) == Decimal("1234.6")
     assert round_price(Decimal("1234.55"), 0, PriceDirection.NEAREST) == Decimal("1234.5")
-    assert round_price(Decimal("97000.55"), 5, PriceDirection.DOWN) == Decimal("97000.5")
+    assert round_price(Decimal("97000.55"), 5, PriceDirection.DOWN) == Decimal("97000")
+    assert round_price(Decimal("97000.55"), 5, PriceDirection.UP) == Decimal("97001")
+    assert round_price(Decimal("97000.55"), 5, PriceDirection.NEAREST) == Decimal("97001")
+    assert round_price(Decimal("99999.5"), 5, PriceDirection.UP) == Decimal("100000")
+    assert round_price(Decimal("123456.7"), 0, PriceDirection.DOWN) == Decimal("123456")
     assert round_price(Decimal("0.0012345"), 0, PriceDirection.DOWN) == Decimal("0.001234")
     assert round_size(Decimal("1.001"), 3) == Decimal("1.001")
     assert round_size(Decimal("1.0001"), 3) == Decimal("1")
@@ -174,7 +226,8 @@ def test_round_price_stays_on_a_valid_price(
     assert is_valid_price(result, sz_decimals) is True
     if direction is PriceDirection.DOWN:
         assert result <= price
-    elif direction is PriceDirection.UP:
+        return
+    if direction is PriceDirection.UP:
         assert result >= price
         return
     upper = round_price(price, sz_decimals, PriceDirection.UP)

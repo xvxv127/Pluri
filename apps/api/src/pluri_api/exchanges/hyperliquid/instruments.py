@@ -37,12 +37,16 @@ class HyperliquidPerpetual(DomainModel):
     """One perp from the meta universe, in that list's order.
 
     asset_index is the entry's position. sz_decimals is the venue size scale.
-    Neither fits on Instrument, so they stay here.
+    Neither fits on Instrument, so they stay here, with the isolated-only flag,
+    the margin table id, and the unverified k-prefix unit scale.
     """
 
     instrument: Instrument
     asset_index: int = Field(ge=0)
     sz_decimals: int = Field(ge=0, le=_PERP_MAX_DECIMALS)
+    isolated_only: bool
+    margin_table_id: int | None
+    unit_scale_unverified: bool
 
 
 def parse_universe(raw: dict[str, object]) -> list[HyperliquidPerpetual]:
@@ -71,11 +75,10 @@ def parse_universe(raw: dict[str, object]) -> list[HyperliquidPerpetual]:
 def is_valid_price(price: object, sz_decimals: int) -> bool:
     """Whether a perp price meets the official tick rule.
 
-    A positive integer is always valid. Any other positive price must have
-    at most (6 - szDecimals) decimal places and at most 5 significant figures.
-    Leading zeros do not count. A price whose integer part already has 5 or
-    more digits may still use those decimal places: 97000.5 is valid when
-    szDecimals is 5, and 97000.55 is not.
+    A positive price is valid when it is an integer, or when it has at most
+    5 significant figures and at most (6 - szDecimals) decimal places.
+    Leading zeros do not count. When the integer part already has 5 or more
+    digits, only a whole number is valid.
     """
     _check_sz_decimals(sz_decimals)
     number = _finite(price)
@@ -124,6 +127,21 @@ def round_price(price: object, sz_decimals: int, direction: PriceDirection) -> D
     return _move(number, step, rounding, sz_decimals)
 
 
+def format_wire_decimal(value: Decimal) -> str:
+    """Plain decimal text: no exponent and no trailing zeros.
+
+    100000 stays 100000, not 1E+5. 1.500 becomes 1.5. Zero is 0.
+    VERIFY: the exact wire format rules against the official signing docs
+    when we build order placement.
+    """
+    plain = format(value, "f")
+    if "." in plain:
+        plain = plain.rstrip("0").rstrip(".")
+    if plain in {"", "-0"}:
+        return "0"
+    return plain
+
+
 def round_size(size: object, sz_decimals: int) -> Decimal:
     """Largest valid size at or below the input. Raises when that size is zero."""
     _check_sz_decimals(sz_decimals)
@@ -150,11 +168,13 @@ def _parse_entry(position: int, entry: object) -> HyperliquidPerpetual:
         )
     max_leverage = _whole_number(position, "maxLeverage", entry.get("maxLeverage"), minimum=1)
     # isDelisted is the only tradability flag in the recorded meta.
-    tradable = entry.get("isDelisted") is not True
+    tradable = not _optional_bool(position, "isDelisted", entry)
+    isolated_only = _optional_bool(position, "onlyIsolated", entry)
     # TODO VERIFY: third-party guides mention a $10 minimum order value.
     # That figure is not in the official tick-and-lot documentation, so it is not applied.
     # tick_size is the finest decimal place (10 to the power of szDecimals - 6).
-    # Significant figures can make the real step coarser. Use is_valid_price for that.
+    # Significant figures can make the real step coarser. When the integer part
+    # has 5 or more digits, the step is 1. Use is_valid_price for the real rule.
     instrument = Instrument(
         canonical_symbol=name,
         exchange_code=EXCHANGE_CODE,
@@ -171,6 +191,9 @@ def _parse_entry(position: int, entry: object) -> HyperliquidPerpetual:
         instrument=instrument,
         asset_index=position,
         sz_decimals=sz_decimals,
+        isolated_only=isolated_only,
+        margin_table_id=_margin_table_id(position, entry),
+        unit_scale_unverified=_unit_scale_unverified(name),
     )
 
 
@@ -190,6 +213,31 @@ def _whole_number(position: int, field: str, value: object, minimum: int) -> int
     if value < minimum:
         raise ValidationFailed(f"universe entry {position} has {field} {value}")
     return value
+
+
+def _optional_bool(position: int, field: str, entry: dict[str, object]) -> bool:
+    if field not in entry:
+        return False
+    value = entry[field]
+    if not isinstance(value, bool):
+        raise ValidationFailed(f"universe entry {position} has {field} that is not a boolean")
+    return value
+
+
+def _margin_table_id(position: int, entry: dict[str, object]) -> int | None:
+    if "marginTableId" not in entry:
+        return None
+    value = entry["marginTableId"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationFailed(
+            f"universe entry {position} has marginTableId that is not a whole number"
+        )
+    return value
+
+
+def _unit_scale_unverified(name: str) -> bool:
+    # kPEPE-style names. The multiple of the base unit is not in the official docs.
+    return len(name) >= 2 and name[0] == "k" and name[1].isupper()
 
 
 def _check_sz_decimals(sz_decimals: int) -> None:
@@ -229,21 +277,18 @@ def _integer_digits(number: Decimal) -> int:
 
 
 def _price_ok(number: Decimal, sz_decimals: int) -> bool:
-    if _decimal_places(number) > _PERP_MAX_DECIMALS - sz_decimals:
-        return False
     if _decimal_places(number) == 0:
         return True
-    if _sig_figs(number) <= _MAX_SIG_FIGS:
-        return True
-    # 97000.5 with szDecimals 5: the integer part already has 5 digits,
-    # and one decimal place is still inside 6 - szDecimals.
-    return _integer_digits(number) >= _MAX_SIG_FIGS
+    if _decimal_places(number) > _PERP_MAX_DECIMALS - sz_decimals:
+        return False
+    return _sig_figs(number) <= _MAX_SIG_FIGS
 
 
 def _price_step(number: Decimal, sz_decimals: int) -> Decimal:
-    decimal_step = Decimal(1).scaleb(-(_PERP_MAX_DECIMALS - sz_decimals))
+    # Five or more digits before the decimal point: only a whole number is valid.
     if _integer_digits(number) >= _MAX_SIG_FIGS:
-        return decimal_step
+        return Decimal(1)
+    decimal_step = Decimal(1).scaleb(-(_PERP_MAX_DECIMALS - sz_decimals))
     sig_step = Decimal(1).scaleb(number.copy_abs().adjusted() - (_MAX_SIG_FIGS - 1))
     if sig_step > decimal_step:
         return sig_step
