@@ -272,7 +272,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
     @_translate
     async def validate_credentials(self, session: AdapterSession) -> CredentialCheck:
         self._require_session(session)
-        await self._immediate(self._plan.take("validate_credentials"))
+        await self._immediate(self._plan.take("validate_credentials", session.account_ref))
         ref = f"fake-{session.account_ref}"[:128]
         return CredentialCheck(
             ok=True,
@@ -285,31 +285,31 @@ class FakeExchangeAdapter(ExchangeAdapter):
     @_translate
     async def ping(self, session: AdapterSession) -> None:
         self._require_session(session)
-        await self._immediate(self._plan.take("ping"))
+        await self._immediate(self._plan.take("ping", session.account_ref))
 
     @_translate
     async def list_instruments(self, session: AdapterSession) -> list[Instrument]:
         self._require_session(session)
-        await self._immediate(self._plan.take("list_instruments"))
+        await self._immediate(self._plan.take("list_instruments", session.account_ref))
         return list(self._instruments)
 
     @_translate
     async def get_balances(self, session: AdapterSession) -> list[Balance]:
         self._require_session(session)
-        await self._immediate(self._plan.take("get_balances"))
+        await self._immediate(self._plan.take("get_balances", session.account_ref))
         return self._balances(self._account(session))
 
     @_translate
     async def get_positions(self, session: AdapterSession) -> list[Position]:
         self._require_session(session)
-        await self._immediate(self._plan.take("get_positions"))
+        await self._immediate(self._plan.take("get_positions", session.account_ref))
         account = self._account(session)
         return [self._position_view(account, pos) for pos in account.positions.values()]
 
     @_translate
     async def get_open_orders(self, session: AdapterSession) -> list[ExchangeOrder]:
         self._require_session(session)
-        await self._immediate(self._plan.take("get_open_orders"))
+        await self._immediate(self._plan.take("get_open_orders", session.account_ref))
         account = self._account(session)
         return [
             self._order_view(order)
@@ -326,7 +326,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
     ) -> ExchangeOrder | None:
         self._require_session(session)
         account = self._account(session)
-        fault = self._plan.take("get_order_by_client_id")
+        fault = self._plan.take("get_order_by_client_id", session.account_ref)
         await self._immediate(fault)
         order = account.orders.get(client_order_id)
         if order is not None and instrument.canonical_symbol != order.instrument.canonical_symbol:
@@ -343,7 +343,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
     @_translate
     async def get_fills(self, session: AdapterSession, since: datetime) -> list[Fill]:
         self._require_session(session)
-        await self._immediate(self._plan.take("get_fills"))
+        await self._immediate(self._plan.take("get_fills", session.account_ref))
         start = self._utc(since)
         return [fill for fill in self._account(session).fills if fill.timestamp >= start]
 
@@ -354,7 +354,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
         since: datetime,
     ) -> list[FundingPayment]:
         self._require_session(session)
-        await self._immediate(self._plan.take("get_funding_payments"))
+        await self._immediate(self._plan.take("get_funding_payments", session.account_ref))
         self._utc(since)
         return []
 
@@ -371,7 +371,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
     ) -> ExchangeOrder:
         self._require_session(session)
         account = self._account(session)
-        fault = self._plan.take("cancel_order")
+        fault = self._plan.take("cancel_order", session.account_ref)
         await self._immediate(fault)
         order = account.orders.get(client_order_id)
         if order is None or order.instrument.canonical_symbol != instrument.canonical_symbol:
@@ -396,7 +396,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
     ) -> list[ExchangeOrder]:
         self._require_session(session)
         account = self._account(session)
-        fault = self._plan.take("cancel_all")
+        fault = self._plan.take("cancel_all", session.account_ref)
         await self._immediate(fault)
         if fault is not None and fault.kind is FaultKind.TIMEOUT_BEFORE_SEND:
             raise self.map_error(_SimulatedTimeout())
@@ -471,7 +471,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
         margin_mode: MarginMode,
     ) -> None:
         self._require_session(session)
-        fault = self._plan.take("set_leverage")
+        fault = self._plan.take("set_leverage", session.account_ref)
         await self._immediate(fault)
         if fault is not None and fault.kind is FaultKind.TIMEOUT_BEFORE_SEND:
             raise self.map_error(_SimulatedTimeout())
@@ -498,7 +498,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
     ) -> list[ExchangeOrder]:
         """Record attached SIMULATED triggers. No separate orders are created."""
         self._require_session(session)
-        fault = self._plan.take("set_tp_sl")
+        fault = self._plan.take("set_tp_sl", session.account_ref)
         await self._immediate(fault)
         if fault is not None and fault.kind is FaultKind.TIMEOUT_BEFORE_SEND:
             raise self.map_error(_SimulatedTimeout())
@@ -545,7 +545,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
                 "SIMULATED",
                 "duplicate client order id with different parameters",
             )
-        fault = self._plan.take(operation)
+        fault = self._plan.take(operation, session.account_ref)
         await self._immediate(fault)
         if fault is not None and fault.kind is FaultKind.TIMEOUT_BEFORE_SEND:
             raise self.map_error(_SimulatedTimeout())
