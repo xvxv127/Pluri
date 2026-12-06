@@ -253,7 +253,15 @@ def _check_sz_decimals(sz_decimals: int) -> None:
 
 
 def _finite(value: object) -> Decimal:
-    return parse_decimal(value)
+    try:
+        return parse_decimal(value)
+    except TypeError:
+        kind = type(value).__name__
+        raise ValidationFailed(
+            f"price or size must be a Decimal, str, or int, not a {kind}"
+        ) from None
+    except ValueError:
+        raise ValidationFailed("price or size must be a finite decimal") from None
 
 
 def _canonical(number: Decimal) -> Decimal:

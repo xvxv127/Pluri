@@ -1,7 +1,7 @@
 """Hyperliquid instrument parsing and price/size rules. No network."""
 
 import json
-from decimal import Decimal
+from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from pathlib import Path
 
 import pytest
@@ -128,10 +128,8 @@ def test_recorded_flags_match_the_meta() -> None:
         if index not in delisted_set
     )
     assert all(isinstance(item.margin_table_id, int) for item in parsed)
-    for item in parsed:
-        name = item.instrument.venue_symbol
-        flagged = len(name) >= 2 and name[0] == "k" and name[1].isupper()
-        assert item.unit_scale_unverified is flagged
+    flagged = [item.instrument.venue_symbol for item in parsed if item.unit_scale_unverified]
+    assert flagged == ["kPEPE", "kSHIB", "kBONK", "kLUNC", "kDOGS", "kNEIRO"]
 
 
 def test_format_wire_decimal_is_plain() -> None:
@@ -189,9 +187,9 @@ def test_price_and_size_boundaries() -> None:
     assert is_valid_price(Decimal("999999999999"), 0) is True
     assert is_valid_size(Decimal("0"), 3) is False
     assert is_valid_size(Decimal("-1"), 3) is False
-    with pytest.raises(TypeError):
+    with pytest.raises(ValidationFailed, match="not a float"):
         is_valid_price(1.5, 0)
-    with pytest.raises(TypeError):
+    with pytest.raises(ValidationFailed, match="not a float"):
         is_valid_size(1.5, 3)
 
 
@@ -231,7 +229,7 @@ _scales = st.integers(min_value=0, max_value=6)
 
 
 @given(price=_prices, sz_decimals=_scales, direction=st.sampled_from(list(PriceDirection)))
-@settings(max_examples=80)
+@settings(max_examples=500, deadline=None)
 def test_round_price_stays_on_a_valid_price(
     price: Decimal,
     sz_decimals: int,
@@ -260,7 +258,7 @@ def test_round_price_stays_on_a_valid_price(
 
 
 @given(size=_sizes, sz_decimals=_scales)
-@settings(max_examples=80)
+@settings(max_examples=500, deadline=None)
 def test_round_size_never_goes_up(size: Decimal, sz_decimals: int) -> None:
     try:
         result = round_size(size, sz_decimals)
@@ -311,7 +309,7 @@ def _nothing_valid_between(low: Decimal, high: Decimal, sz_decimals: int) -> Non
 
 
 @given(price=_wide_prices, sz_decimals=_scales)
-@settings(max_examples=80)
+@settings(max_examples=500, deadline=None)
 def test_round_price_direction_stays_adjacent(price: Decimal, sz_decimals: int) -> None:
     down = _round_or_none(price, sz_decimals, PriceDirection.DOWN)
     up = round_price(price, sz_decimals, PriceDirection.UP)
@@ -349,7 +347,7 @@ def test_valid_price_is_unchanged_for_every_direction() -> None:
 
 
 @given(price=_wide_prices, sz_decimals=_scales)
-@settings(max_examples=60)
+@settings(max_examples=500, deadline=None)
 def test_rounded_valid_price_is_unchanged(price: Decimal, sz_decimals: int) -> None:
     try:
         valid = round_price(price, sz_decimals, PriceDirection.DOWN)
@@ -428,25 +426,25 @@ def test_name_longer_than_128_is_rejected() -> None:
 
 @pytest.mark.parametrize("bad", [1.5, float("nan"), float("inf")])
 def test_float_prices_and_sizes_are_rejected(bad: float) -> None:
-    with pytest.raises(TypeError):
+    with pytest.raises(ValidationFailed, match="not a float"):
         is_valid_price(bad, 0)
-    with pytest.raises(TypeError):
+    with pytest.raises(ValidationFailed, match="not a float"):
         is_valid_size(bad, 2)
-    with pytest.raises(TypeError):
+    with pytest.raises(ValidationFailed, match="not a float"):
         round_price(bad, 0, PriceDirection.DOWN)
-    with pytest.raises(TypeError):
+    with pytest.raises(ValidationFailed, match="not a float"):
         round_size(bad, 2)
 
 
 @pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity"])
 def test_non_finite_decimal_strings_are_rejected(text: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationFailed, match="finite decimal"):
         is_valid_price(text, 0)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationFailed, match="finite decimal"):
         is_valid_size(text, 2)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationFailed, match="finite decimal"):
         round_price(text, 0, PriceDirection.DOWN)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationFailed, match="finite decimal"):
         round_size(text, 2)
 
 
@@ -465,6 +463,174 @@ def test_bad_sz_decimals_is_rejected(sz_decimals: object) -> None:
 def test_invalid_direction_is_rejected() -> None:
     with pytest.raises(ValidationFailed, match="direction"):
         round_price(Decimal("1"), 0, "down")  # type: ignore[arg-type]
+
+
+def _plain_decimal(number: Decimal) -> str:
+    """Plain decimal text. Digit counts use this string, not the implementation."""
+    text = format(number, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if text in {"", "-0"}:
+        return "0"
+    return text
+
+
+def reference_price_valid(price: Decimal, sz_decimals: int) -> bool:
+    """Official rule, counted from the decimal's own text.
+
+    Positive. An integer is always valid. Any other price needs at most 5
+    significant figures and at most (6 - szDecimals) decimal places.
+    """
+    if price <= 0:
+        return False
+    text = _plain_decimal(price)
+    if text.startswith("-"):
+        return False
+    if "." not in text:
+        return True
+    whole, frac = text.split(".")
+    if len(frac) > 6 - sz_decimals:
+        return False
+    figures = (whole + frac).lstrip("0")
+    return figures != "" and len(figures) <= 5
+
+
+def _reference_candidates(price: Decimal, sz_decimals: int) -> list[Decimal]:
+    found: list[Decimal] = []
+    for places in range(0, (6 - sz_decimals) + 1):
+        quantum = Decimal(1).scaleb(-places)
+        found.append(price.quantize(quantum, rounding=ROUND_DOWN))
+        found.append(price.quantize(quantum, rounding=ROUND_UP))
+    exponent = price.adjusted()
+    found.append(Decimal(10) ** exponent)
+    found.append(Decimal(10) ** (exponent + 1))
+    if exponent > -100:
+        found.append(Decimal(10) ** (exponent - 1))
+    return found
+
+
+def reference_down(price: Decimal, sz_decimals: int) -> Decimal | None:
+    """Largest generated valid price at or below the input, if one exists."""
+    chosen: Decimal | None = None
+    for candidate in _reference_candidates(price, sz_decimals):
+        if candidate <= 0 or candidate > price:
+            continue
+        if not reference_price_valid(candidate, sz_decimals):
+            continue
+        if chosen is None or candidate > chosen:
+            chosen = candidate
+    return chosen
+
+
+def reference_up(price: Decimal, sz_decimals: int) -> Decimal | None:
+    """Smallest generated valid price at or above the input, if one exists."""
+    chosen: Decimal | None = None
+    for candidate in _reference_candidates(price, sz_decimals):
+        if candidate < price:
+            continue
+        if not reference_price_valid(candidate, sz_decimals):
+            continue
+        if chosen is None or candidate < chosen:
+            chosen = candidate
+    return chosen
+
+
+def reference_nearest(price: Decimal, sz_decimals: int) -> Decimal | None:
+    """Closer of reference DOWN and UP. A tie uses the lower price."""
+    down = reference_down(price, sz_decimals)
+    up = reference_up(price, sz_decimals)
+    if down is None:
+        return up
+    if up is None:
+        return down
+    if abs(price - down) <= abs(up - price):
+        return down
+    return up
+
+
+def _rounded_or_none(price: Decimal, sz_decimals: int, direction: PriceDirection) -> Decimal | None:
+    try:
+        return round_price(price, sz_decimals, direction)
+    except ValidationFailed:
+        return None
+
+
+_reference_prices = st.decimals(
+    min_value=Decimal("0.00000001"),
+    max_value=Decimal("2000000000"),
+    allow_nan=False,
+    allow_infinity=False,
+    places=8,
+)
+
+
+@given(price=_reference_prices, sz_decimals=_scales)
+@settings(max_examples=500, deadline=None)
+def test_reference_price_rule_matches_implementation(price: Decimal, sz_decimals: int) -> None:
+    assert is_valid_price(price, sz_decimals) is reference_price_valid(price, sz_decimals)
+    down = _rounded_or_none(price, sz_decimals, PriceDirection.DOWN)
+    up = _rounded_or_none(price, sz_decimals, PriceDirection.UP)
+    nearest = _rounded_or_none(price, sz_decimals, PriceDirection.NEAREST)
+    assert down == reference_down(price, sz_decimals)
+    assert up == reference_up(price, sz_decimals)
+    assert nearest == reference_nearest(price, sz_decimals)
+
+
+def test_unit_scale_flag_examples() -> None:
+    # A lowercase k followed by an uppercase letter. Each expectation is written by hand.
+    expected = {
+        "kPEPE": True,
+        "kDOGS": True,
+        "kpepe": False,
+        "k": False,
+        "KAS": False,
+        "SOL": False,
+        "PURR": False,
+        "kK": True,
+    }
+    universe = [
+        {"name": name, "szDecimals": 2, "maxLeverage": 3, "marginTableId": 3}
+        for name in expected
+    ]
+    parsed = {item.instrument.venue_symbol: item for item in parse_universe({"universe": universe})}
+    assert parsed["kPEPE"].unit_scale_unverified is True
+    assert parsed["kDOGS"].unit_scale_unverified is True
+    assert parsed["kpepe"].unit_scale_unverified is False
+    assert parsed["k"].unit_scale_unverified is False
+    assert parsed["KAS"].unit_scale_unverified is False
+    assert parsed["SOL"].unit_scale_unverified is False
+    assert parsed["PURR"].unit_scale_unverified is False
+    assert parsed["kK"].unit_scale_unverified is True
+
+
+def test_parse_universe_only_raises_validation_failed() -> None:
+    huge = "H" * 10000
+    entries: list[object] = [
+        None,
+        1,
+        1.5,
+        ["nested", ["list"]],
+        huge,
+        {},
+        {"name": huge},
+        {"maxLeverage": 10},
+        {"name": "SOL", "maxLeverage": 10},
+    ]
+    for entry in entries:
+        with pytest.raises(ValidationFailed):
+            parse_universe({"universe": [entry]})
+    with pytest.raises(ValidationFailed):
+        parse_universe({"universe": entries})
+
+
+def test_margin_table_id_is_absent_or_an_int() -> None:
+    missing = parse_universe({"universe": [{"name": "SOL", "szDecimals": 2, "maxLeverage": 10}]})
+    assert missing[0].margin_table_id is None
+    present = parse_universe(
+        {"universe": [{"name": "SOL", "szDecimals": 2, "maxLeverage": 10, "marginTableId": 10}]}
+    )
+    assert present[0].margin_table_id == 10
+    assert isinstance(present[0].margin_table_id, int)
 
 
 def test_zero_and_negative_prices_and_sizes_follow_the_rules() -> None:
