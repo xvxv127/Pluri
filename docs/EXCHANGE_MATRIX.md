@@ -25,7 +25,10 @@ Official docs: https://hyperliquid.gitbook.io/hyperliquid-docs
 | WebSocket private streams | Maximum 10 unique users across user-specific subscriptions. Whether this is per IP is not confirmed. | CONFIRMED limit, VERIFY scope |
 | Address rate limits | 10,000 initial requests, plus 1 request per USDC traded cumulatively; when exhausted, 1 request per 10 seconds; a batch of n orders counts as n; cancels have a higher allowance; sub-accounts count as separate users. | CONFIRMED |
 | Open order limit | 1,000 per user plus 1 per 5M USDC volume, capped at 5,000. | CONFIRMED |
-| Tick and lot sizes | Perp price: up to 5 significant figures, and no more than 6 minus szDecimals decimal places. An integer price is always allowed. Size: at most szDecimals decimal places. Source: https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size | CONFIRMED |
+| Tick and lot sizes | A perp price is valid when it is positive and either an integer, or it has at most 5 significant figures and at most (6 − szDecimals) decimal places. When the integer part has 5 or more digits, only a whole number is valid. Size: at most szDecimals decimal places. Source: https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size | CONFIRMED |
+| Price 97000.5 with szDecimals 5 | A third-party guide says 97000.5 is valid. The official text says it is invalid, because it is not an integer and it has more than 5 significant figures. Test with a real testnet order later. | VERIFY |
+| k-prefixed coins | Names such as kPEPE start with a lowercase k and an uppercase letter. The multiple of the base unit is unconfirmed officially. | VERIFY |
+| Collateral token 0 | The recorded meta sets collateralToken to 0 and does not name it. Treated as USDC until confirmed. | VERIFY |
 | Minimum order value | $10 appears in third-party guides. It is not stated on the official tick-and-lot page. | VERIFY |
 | Asset index | The perp asset index is the coin's position in the meta universe list. | VERIFY |
 | Regional restrictions | Which jurisdictions are restricted for users. | VERIFY with lawyer |
