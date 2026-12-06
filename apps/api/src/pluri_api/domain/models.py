@@ -130,3 +130,17 @@ class Fill(DomainModel):
     @classmethod
     def timestamp_is_utc(cls, value: datetime) -> datetime:
         return _utc_timestamp(value)
+
+
+class FundingPayment(DomainModel):
+    """One funding payment. Amount is decimal and may be negative when the account pays."""
+
+    instrument_symbol: Text
+    timestamp: datetime
+    amount: DecimalValue
+    rate: DecimalValue | None = None
+
+    @field_validator("timestamp")
+    @classmethod
+    def timestamp_is_utc(cls, value: datetime) -> datetime:
+        return _utc_timestamp(value)
