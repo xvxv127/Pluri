@@ -59,3 +59,33 @@ class OrderStatus(StrEnum):
     REJECTED = "REJECTED"
     EXPIRED = "EXPIRED"
     UNKNOWN = "UNKNOWN"
+
+
+class TpSlStyle(StrEnum):
+    NONE = "NONE"
+    ATTACHED_TO_ORDER = "ATTACHED_TO_ORDER"
+    SEPARATE_TRIGGER_ORDERS = "SEPARATE_TRIGGER_ORDERS"
+
+
+class MarketOrderStyle(StrEnum):
+    NATIVE_MARKET = "NATIVE_MARKET"
+    IOC_LIMIT_WITH_SLIPPAGE = "IOC_LIMIT_WITH_SLIPPAGE"
+
+
+class RateLimitScope(StrEnum):
+    IP = "IP"
+    ACCOUNT = "ACCOUNT"
+    API_KEY = "API_KEY"
+
+
+class ExchangeEnvironment(StrEnum):
+    LIVE = "LIVE"
+    TESTNET = "TESTNET"
+
+
+class ConnectionEventKind(StrEnum):
+    CONNECTED = "CONNECTED"
+    DISCONNECTED = "DISCONNECTED"
+    RECONNECTED_WITH_GAP = "RECONNECTED_WITH_GAP"
+    AUTH_FAILED = "AUTH_FAILED"
+    AGENT_EXPIRED = "AGENT_EXPIRED"
