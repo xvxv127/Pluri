@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from pluri_api import __version__
@@ -15,6 +17,8 @@ class Settings(BaseSettings):
     app_version: str = __version__
     # Comma-separated browser origins. A wildcard is never accepted.
     cors_origins: str = "http://localhost:3000"
+    # development, test, or production. Production refuses the fake exchange.
+    environment: Literal["development", "test", "production"] = "development"
 
     @property
     def allowed_origins(self) -> list[str]:
