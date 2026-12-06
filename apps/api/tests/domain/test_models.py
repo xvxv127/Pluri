@@ -62,7 +62,7 @@ def test_instrument_serializes_decimals_as_strings() -> None:
 )
 def test_instrument_rejects_floats(field: str) -> None:
     payload = {**_INSTRUMENT, field: 0.1}
-    with pytest.raises(TypeError):
+    with pytest.raises(ValidationError):
         Instrument.model_validate(payload)
 
 
@@ -97,7 +97,7 @@ def test_balance_allows_negative_equity_and_rejects_negative_margin() -> None:
                 "used_margin": "0",
             }
         )
-    with pytest.raises(TypeError):
+    with pytest.raises(ValidationError):
         Balance.model_validate(
             {
                 "account_ref": "acct-1",
@@ -136,7 +136,7 @@ def test_position_prices_must_be_positive() -> None:
         Position.model_validate(_position(mark_price="-1"))
     with pytest.raises(ValidationError):
         Position.model_validate(_position(liquidation_price=0))
-    with pytest.raises(TypeError):
+    with pytest.raises(ValidationError):
         Position.model_validate(_position(entry_price=100.5))
 
 
@@ -172,7 +172,7 @@ def test_limit_order_requires_a_price_and_market_forbids_one() -> None:
         OrderIntent.model_validate(_intent(quantity="-1"))
     with pytest.raises(ValidationError):
         OrderIntent.model_validate(_intent(stop_loss="0"))
-    with pytest.raises(TypeError):
+    with pytest.raises(ValidationError):
         OrderIntent.model_validate(_intent(quantity=0.01))
 
 
@@ -198,7 +198,7 @@ def test_exchange_order_and_fill() -> None:
                 "raw_status": "bad",
             }
         )
-    with pytest.raises(TypeError):
+    with pytest.raises(ValidationError):
         ExchangeOrder.model_validate(
             {
                 "client_order_id": "abc123",
