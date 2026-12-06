@@ -1,5 +1,6 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import { safeRedirectPath } from "@/lib/auth/safe-redirect";
 
 export async function updateSession(request: NextRequest) {
   let supabaseResponse = NextResponse.next({
@@ -40,10 +41,21 @@ export async function updateSession(request: NextRequest) {
 
   // IMPORTANT: If you remove getClaims() and you use server-side rendering
   // with the Supabase client, your users may be randomly logged out.
-  await supabase.auth.getClaims();
+  const { data } = await supabase.auth.getClaims();
+  const signedIn = Boolean(data?.claims);
+  const { pathname } = request.nextUrl;
 
-  // The official example can redirect signed-out visitors to /login.
-  // That redirect is omitted until a login page exists.
+  if (signedIn && (pathname === "/login" || pathname === "/signup")) {
+    return redirectWithSession(request, supabaseResponse, "/dashboard");
+  }
+
+  if (!signedIn && isProtectedPath(pathname)) {
+    const url = request.nextUrl.clone();
+    url.pathname = "/login";
+    url.search = "";
+    url.searchParams.set("next", safeRedirectPath(pathname));
+    return finishRedirect(supabaseResponse, url);
+  }
 
   // IMPORTANT: You *must* return the supabaseResponse object as it is. If you're
   // creating a new response object with NextResponse.next() make sure to:
@@ -59,4 +71,37 @@ export async function updateSession(request: NextRequest) {
   // of sync and terminate the user's session prematurely.
 
   return supabaseResponse;
+}
+
+function isProtectedPath(pathname: string): boolean {
+  return (
+    pathname === "/dashboard" ||
+    pathname.startsWith("/dashboard/") ||
+    pathname === "/reset-password"
+  );
+}
+
+function redirectWithSession(
+  request: NextRequest,
+  supabaseResponse: NextResponse,
+  pathname: string,
+) {
+  const url = request.nextUrl.clone();
+  url.pathname = pathname;
+  url.search = "";
+  return finishRedirect(supabaseResponse, url);
+}
+
+function finishRedirect(supabaseResponse: NextResponse, url: URL) {
+  const redirectResponse = NextResponse.redirect(url);
+  for (const cookie of supabaseResponse.cookies.getAll()) {
+    redirectResponse.cookies.set(cookie);
+  }
+  for (const header of ["cache-control", "expires", "pragma"]) {
+    const value = supabaseResponse.headers.get(header);
+    if (value) {
+      redirectResponse.headers.set(header, value);
+    }
+  }
+  return redirectResponse;
 }
