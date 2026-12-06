@@ -1,0 +1,86 @@
+"""Shared shape for an adapter contract test.
+
+Another exchange reuses every test by implementing this harness and adding an
+instance to the harness list. Tests talk only to the harness, never to a
+venue client.
+"""
+
+from decimal import Decimal
+from typing import Protocol
+
+from pluri_api.domain.models import Instrument
+from pluri_api.exchanges.base import ExchangeAdapter
+from pluri_api.exchanges.session import AdapterSession
+
+
+class FaultInjector(Protocol):
+    """Simulated failures. Absent when the adapter cannot fake them.
+
+    arm_* targets the next call of that operation. Pass account_ref to count
+    only that account. call_count is how many times the operation was attempted.
+    """
+
+    def supported_kinds(self) -> frozenset[str]:
+        """Fault kind names this injector can arm."""
+
+    def arm_timeout_after_send(self, operation: str, account_ref: str | None = None) -> None:
+        """The next call does the work, then the outcome is unknown."""
+
+    def arm_timeout_before_send(self, operation: str, account_ref: str | None = None) -> None:
+        """The next call fails before anything is sent."""
+
+    def arm_reject(self, operation: str, account_ref: str | None = None) -> None:
+        """The next call is rejected by the venue."""
+
+    def arm_rate_limit(self, operation: str, account_ref: str | None = None) -> None:
+        """The next call is rate limited."""
+
+    def arm_partial_fill(
+        self,
+        operation: str,
+        fraction: Decimal,
+        account_ref: str | None = None,
+    ) -> None:
+        """The next order fills only the given fraction of its quantity."""
+
+    def arm_stale_lookup(self, count: int, account_ref: str | None = None) -> None:
+        """The next lookup misses an existing order `count` times."""
+
+    def arm_auth_failure(self, operation: str, account_ref: str | None = None) -> None:
+        """The next call fails authentication."""
+
+    def arm_exchange_down(self, operation: str, account_ref: str | None = None) -> None:
+        """The next call finds the venue down."""
+
+    def arm_delay(self, operation: str, seconds: Decimal, account_ref: str | None = None) -> None:
+        """The next call waits the simulated seconds before continuing."""
+
+    def disconnect_with_gap(self) -> None:
+        """The next private stream reports a reconnect that missed messages."""
+
+    def call_count(self, operation: str) -> int:
+        """How many attempts of this operation have been counted."""
+
+
+class ContractHarness(Protocol):
+    """Builds one adapter under test and the market it trades against."""
+
+    @property
+    def name(self) -> str:
+        """Short name used to tell harnesses apart in test output."""
+
+    def make_adapter(self) -> ExchangeAdapter:
+        """Return a fresh adapter. Faults armed earlier do not carry over."""
+
+    def make_session(self, account_ref: str) -> AdapterSession:
+        """A testnet session for one account. Secrets stay inside the session."""
+
+    def instruments(self) -> list[Instrument]:
+        """At least one instrument the adapter can trade."""
+
+    def set_market(self, symbol: str, mid_price: Decimal, spread: Decimal) -> None:
+        """Prepare a market so orders can be priced. Applies to the current adapter."""
+
+    @property
+    def fault_injector(self) -> FaultInjector | None:
+        """None when this adapter cannot simulate faults. Tests that need it skip."""
