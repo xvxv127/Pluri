@@ -210,7 +210,7 @@ async def test_dropped_disconnect_yields_only_the_gap() -> None:
 
 def test_unsupported_fault_kind_names_the_operation() -> None:
     plan = FaultPlan()
-    with pytest.raises(AssertionError, match="ping") as caught:
+    with pytest.raises(ValueError, match="ping") as caught:
         plan.arm("ping", 1, FaultKind.PARTIAL_FILL)
     assert "PARTIAL_FILL" in str(caught.value)
 
@@ -219,15 +219,15 @@ def test_assert_all_consumed_lists_faults_that_never_fired() -> None:
     plan = FaultPlan()
     plan.arm("ping", 1, FaultKind.DELAY)
     plan.arm("place_order", 2, FaultKind.REJECT)
-    plan.take("ping")
+    plan.take("ping", "acct-1")
     with pytest.raises(AssertionError, match="armed faults never fired") as caught:
         plan.assert_all_consumed()
     text = str(caught.value)
     assert "place_order" in text
     assert "REJECT" in text
     assert "ping" not in text
-    plan.take("place_order")
-    plan.take("place_order")
+    plan.take("place_order", "acct-1")
+    plan.take("place_order", "acct-1")
     plan.assert_all_consumed()
 
 
