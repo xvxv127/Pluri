@@ -3,7 +3,7 @@ from collections.abc import AsyncIterator
 from datetime import datetime
 from decimal import Decimal
 
-from pluri_api.domain.enums import MarginMode
+from pluri_api.domain.enums import MarginMode, PositionSide
 from pluri_api.domain.errors import TradingError
 from pluri_api.domain.models import (
     Balance,
@@ -14,6 +14,7 @@ from pluri_api.domain.models import (
     Instrument,
     OrderIntent,
     Position,
+    ShortId,
     Text,
 )
 from pluri_api.exchanges.capabilities import ExchangeCapabilities
@@ -23,11 +24,16 @@ from pluri_api.exchanges.session import AdapterSession
 
 
 class CredentialCheck(DomainModel):
-    """Result of checking a key. Withdrawal is reported, never requested."""
+    """Result of checking a key. Withdrawal is reported, never requested.
+
+    external_account_ref is the venue's own account identifier, such as a wallet
+    address or user id. It is used to enforce one exchange account per platform user.
+    """
 
     ok: bool
     withdrawal_permission_detected: bool | None
     permissions: list[Text]
+    external_account_ref: Text
     message: Text
 
 
@@ -39,12 +45,23 @@ class ExchangeAdapter(ABC):
     resolves it by looking the order up with the client order id. Adapters never
     log secrets, request signatures, or full request bodies. Adapters never
     present simulated data as real. Money values are Decimal, never binary floats.
+
+    Every public method raises only TradingError subclasses; translate venue
+    exceptions with map_error before they leave the adapter. Error messages never
+    contain secrets. Every network call has a bounded timeout configured in the
+    adapter. asyncio.CancelledError must never be swallowed: a cancelled in-flight
+    placement is treated as UNKNOWN by the engine.
+
+    Adapters send our client order id in the venue's format with a reversible
+    mapping, so get_order_by_client_id can always find the order. A venue that
+    cannot do this must declare supports_client_order_id False, and the engine
+    refuses to trade there.
     """
 
     @property
     @abstractmethod
     def exchange_code(self) -> str:
-        """Stable venue code this adapter translates, for example 'hl'."""
+        """Stable venue code this adapter translates, for example 'hyperliquid' or 'mexc'."""
 
     @property
     @abstractmethod
@@ -62,6 +79,8 @@ class ExchangeAdapter(ABC):
 
         withdrawal_permission_detected is True or False when the venue reports it,
         and None when the venue cannot tell. permissions lists what the key has.
+        external_account_ref is the venue account id used to keep one exchange
+        account per platform user.
         """
 
     @abstractmethod
@@ -78,11 +97,19 @@ class ExchangeAdapter(ABC):
 
     @abstractmethod
     async def get_positions(self, session: AdapterSession) -> list[Position]:
-        """Return current positions from the venue."""
+        """Return every current position from the venue.
+
+        Follow pagination until the result is complete. A silently truncated list
+        is a contract violation; if the full list cannot be read, raise a TradingError.
+        """
 
     @abstractmethod
     async def get_open_orders(self, session: AdapterSession) -> list[ExchangeOrder]:
-        """Return orders the venue still considers open."""
+        """Return every order the venue still considers open.
+
+        Follow pagination until the result is complete. A silently truncated list
+        is a contract violation; if the full list cannot be read, raise a TradingError.
+        """
 
     @abstractmethod
     async def get_order_by_client_id(
@@ -93,13 +120,19 @@ class ExchangeAdapter(ABC):
     ) -> ExchangeOrder | None:
         """Look up one order by our client order id.
 
-        Return None only when the venue confirms that the order does not exist.
-        A timeout or an unclear answer raises UnknownOutcome, it does not return None.
+        The id is sent in the venue's format through a reversible mapping, so this
+        lookup can find the order that place_order submitted. Return None only when
+        the venue confirms that the order does not exist. A timeout or an unclear
+        answer raises UnknownOutcome, it does not return None.
         """
 
     @abstractmethod
     async def get_fills(self, session: AdapterSession, since: datetime) -> list[Fill]:
-        """Return fills at or after since, using the venue's trade history."""
+        """Return every fill at or after since, using the venue's trade history.
+
+        Follow pagination until the result is complete. A silently truncated list
+        is a contract violation; if the full list cannot be read, raise a TradingError.
+        """
 
     @abstractmethod
     async def get_funding_payments(
@@ -107,11 +140,20 @@ class ExchangeAdapter(ABC):
         session: AdapterSession,
         since: datetime,
     ) -> list[FundingPayment]:
-        """Return funding payments at or after since. Amounts are Decimal."""
+        """Return every funding payment at or after since. Amounts are Decimal.
+
+        Follow pagination until the result is complete. A silently truncated list
+        is a contract violation; if the full list cannot be read, raise a TradingError.
+        """
 
     @abstractmethod
     async def place_order(self, session: AdapterSession, intent: OrderIntent) -> ExchangeOrder:
-        """Submit the intent once. Never retry. An unclear result raises UnknownOutcome."""
+        """Submit the intent once. Never retry. An unclear result raises UnknownOutcome.
+
+        If the intent has take_profit or stop_loss and the venue's tp_sl_style is not
+        ATTACHED_TO_ORDER, raise ValidationFailed. The engine then places them through
+        set_tp_sl and handles any failure itself.
+        """
 
     @abstractmethod
     async def cancel_order(
@@ -120,7 +162,11 @@ class ExchangeAdapter(ABC):
         instrument: Instrument,
         client_order_id: str,
     ) -> ExchangeOrder:
-        """Cancel one order once. Never retry. An unclear result raises UnknownOutcome."""
+        """Cancel one order once. Never retry. An unclear result raises UnknownOutcome.
+
+        If the order is already in a terminal state, return that final state and do
+        not raise.
+        """
 
     @abstractmethod
     async def cancel_all(
@@ -130,7 +176,8 @@ class ExchangeAdapter(ABC):
     ) -> list[ExchangeOrder]:
         """Cancel open orders once. None means every instrument. Never retry.
 
-        An unclear result raises UnknownOutcome.
+        Return every order that was open at call time, each with its resulting state.
+        Raise UnknownOutcome if it cannot be told which of them were cancelled.
         """
 
     @abstractmethod
@@ -140,11 +187,14 @@ class ExchangeAdapter(ABC):
         instrument: Instrument,
         quantity: Decimal | None,
         client_order_id: str,
+        position_side: PositionSide | None = None,
     ) -> ExchangeOrder:
         """Submit one reduce-only close. Never retry.
 
         quantity None means the full position read from the venue at call time.
-        An unclear result raises UnknownOutcome.
+        position_side is required in HEDGE position mode; raise ValidationFailed when
+        it is missing there. In ONE_WAY mode it may be None. An unclear result
+        raises UnknownOutcome.
         """
 
     @abstractmethod
@@ -155,7 +205,11 @@ class ExchangeAdapter(ABC):
         leverage: int,
         margin_mode: MarginMode,
     ) -> None:
-        """Set leverage and margin mode for the instrument. Do not place an order."""
+        """Set leverage and margin mode for the instrument. Do not place an order.
+
+        Return only after the venue has confirmed the change. An unclear result
+        raises UnknownOutcome and must not be reported as success.
+        """
 
     @abstractmethod
     async def set_tp_sl(
@@ -164,8 +218,16 @@ class ExchangeAdapter(ABC):
         instrument: Instrument,
         take_profit: Decimal | None,
         stop_loss: Decimal | None,
-    ) -> None:
-        """Set take-profit and stop-loss prices. None means that side is omitted."""
+        tp_client_order_id: ShortId | None = None,
+        sl_client_order_id: ShortId | None = None,
+    ) -> list[ExchangeOrder]:
+        """Set take-profit and stop-loss. None means that side is omitted.
+
+        Return only after the venue has confirmed. An unclear result raises
+        UnknownOutcome and must not be reported as success. The returned list is
+        the trigger orders created or modified. An empty list is allowed only when
+        the venue attaches them to a position without separate orders.
+        """
 
     @abstractmethod
     async def subscribe_private(self, session: AdapterSession) -> AsyncIterator[AccountEvent]:
@@ -178,10 +240,15 @@ class ExchangeAdapter(ABC):
             yield  # pragma: no cover
 
     @abstractmethod
-    async def map_error(self, exc: Exception) -> TradingError:
+    async def aclose(self) -> None:
+        """Release network resources held by this adapter. Safe to call more than once."""
+
+    @abstractmethod
+    def map_error(self, exc: Exception) -> TradingError:
         """Translate a venue failure into our error taxonomy. Never swallow it.
 
-        A timeout or connection loss after a request was sent maps to UnknownOutcome.
-        An unrecognised failure maps to a TradingError subclass, not to None and not
-        to a bare Exception.
+        This method is synchronous. A timeout or connection loss after a request was
+        sent maps to UnknownOutcome. An unrecognised failure maps to a TradingError
+        subclass, not to None and not to a bare Exception. Do not catch
+        asyncio.CancelledError here.
         """
