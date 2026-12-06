@@ -1,6 +1,6 @@
 # Exchange capability matrix
 
-Status as of 2026-12-05. Status values: **CONFIRMED** (read in official documentation), **THIRD-PARTY** (seen only in a non-official source), **VERIFY** (not yet confirmed). Nothing marked VERIFY may be built on until it is confirmed from official documentation or a testnet or low-limit real call.
+Status as of 2026-12-06. Status values: **CONFIRMED** (read in official documentation), **THIRD-PARTY** (seen only in a non-official source), **VERIFY** (not yet confirmed). Nothing marked VERIFY may be built on until it is confirmed from official documentation or a testnet or low-limit real call.
 
 ## Hyperliquid
 
@@ -25,7 +25,9 @@ Official docs: https://hyperliquid.gitbook.io/hyperliquid-docs
 | WebSocket private streams | Maximum 10 unique users across user-specific subscriptions. Whether this is per IP is not confirmed. | CONFIRMED limit, VERIFY scope |
 | Address rate limits | 10,000 initial requests, plus 1 request per USDC traded cumulatively; when exhausted, 1 request per 10 seconds; a batch of n orders counts as n; cancels have a higher allowance; sub-accounts count as separate users. | CONFIRMED |
 | Open order limit | 1,000 per user plus 1 per 5M USDC volume, capped at 5,000. | CONFIRMED |
-| Tick and lot sizes | Rules for price and size rounding. | VERIFY |
+| Tick and lot sizes | Perp price: up to 5 significant figures, and no more than 6 minus szDecimals decimal places. An integer price is always allowed. Size: at most szDecimals decimal places. Source: https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size | CONFIRMED |
+| Minimum order value | $10 appears in third-party guides. It is not stated on the official tick-and-lot page. | VERIFY |
+| Asset index | The perp asset index is the coin's position in the meta universe list. | VERIFY |
 | Regional restrictions | Which jurisdictions are restricted for users. | VERIFY with lawyer |
 
 Design consequences: atomic nonce counter per agent wallet; one agent wallet per account; plan for several egress IPs because private streaming and info reads look IP-limited; small or new accounts have small address budgets, so batching and cancel handling must be careful.

@@ -1,0 +1,199 @@
+"""Hyperliquid instrument parsing and price/size rules. No network."""
+
+import json
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from pluri_api.domain.errors import ValidationFailed
+from pluri_api.exchanges.hyperliquid.instruments import (
+    PriceDirection,
+    is_valid_price,
+    is_valid_size,
+    parse_universe,
+    round_price,
+    round_size,
+)
+
+FIXTURE_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "hyperliquid" / "testnet"
+# Keys present in the recorded testnet universe on 2026-12-06. A new key should be noticed.
+RECORDED_UNIVERSE_KEYS = frozenset(
+    {
+        "name",
+        "szDecimals",
+        "maxLeverage",
+        "marginTableId",
+        "isDelisted",
+        "onlyIsolated",
+        "marginMode",
+    }
+)
+
+
+def _meta() -> dict[str, object]:
+    return json.loads((FIXTURE_DIR / "meta.json").read_text(encoding="utf-8"))
+
+
+def _ctx_meta() -> dict[str, object]:
+    payload = json.loads((FIXTURE_DIR / "meta_and_asset_ctxs.json").read_text(encoding="utf-8"))
+    return payload[0]
+
+
+def test_recorded_universe_keys_are_unchanged() -> None:
+    universe = _meta()["universe"]
+    assert isinstance(universe, list)
+    seen: set[str] = set()
+    for entry in universe:
+        assert isinstance(entry, dict)
+        seen.update(entry)
+    assert seen == RECORDED_UNIVERSE_KEYS
+
+
+def test_parse_recorded_meta_keeps_order_and_index() -> None:
+    raw = _meta()
+    universe = raw["universe"]
+    assert isinstance(universe, list)
+    parsed = parse_universe(raw)
+    assert len(parsed) == len(universe) == 213
+    assert [item.asset_index for item in parsed] == list(range(213))
+    assert [item.instrument.venue_symbol for item in parsed] == [
+        entry["name"] for entry in universe
+    ]
+    assert parsed[0].instrument.venue_symbol == "SOL"
+    assert parsed[0].sz_decimals == 2
+    assert parsed[1].instrument.venue_symbol == "APT"
+    assert parsed[1].sz_decimals == 2
+    assert all(item.instrument.max_leverage > 0 for item in parsed)
+    assert len({item.instrument.venue_symbol for item in parsed}) == len(parsed)
+    by_name = {item.instrument.venue_symbol: item for item in parsed}
+    assert by_name["MATIC"].instrument.api_tradable is False
+    assert by_name["SOL"].instrument.api_tradable is True
+    assert by_name["PURR"].instrument.api_tradable is True
+
+
+def test_meta_and_asset_ctxs_universe_matches_meta() -> None:
+    assert parse_universe(_ctx_meta()) == parse_universe(_meta())
+
+
+def test_missing_name_names_the_entry() -> None:
+    with pytest.raises(ValidationFailed, match="universe entry 0 is missing name"):
+        parse_universe({"universe": [{"szDecimals": 2, "maxLeverage": 10}]})
+
+
+@pytest.mark.parametrize("sz_decimals", [-1, True, 1.5, "2"])
+def test_sz_decimals_must_be_a_non_negative_integer(sz_decimals: object) -> None:
+    with pytest.raises(ValidationFailed, match="universe entry 0"):
+        parse_universe(
+            {"universe": [{"name": "SOL", "szDecimals": sz_decimals, "maxLeverage": 10}]}
+        )
+
+
+def test_max_leverage_zero_is_rejected() -> None:
+    with pytest.raises(ValidationFailed, match="universe entry 0 has maxLeverage 0"):
+        parse_universe({"universe": [{"name": "SOL", "szDecimals": 2, "maxLeverage": 0}]})
+
+
+def test_universe_must_be_a_non_empty_list() -> None:
+    with pytest.raises(ValidationFailed, match="universe must be a list"):
+        parse_universe({"universe": {"name": "SOL"}})
+    with pytest.raises(ValidationFailed, match="universe is empty"):
+        parse_universe({"universe": []})
+
+
+def test_official_price_and_size_examples() -> None:
+    assert is_valid_price(Decimal("97000.5"), 5) is True
+    assert is_valid_price(Decimal("97000.55"), 5) is False
+    assert is_valid_price(Decimal("1234.5"), 0) is True
+    assert is_valid_price(Decimal("1234.56"), 0) is False
+    assert is_valid_price(Decimal("0.001234"), 0) is True
+    assert is_valid_price(Decimal("0.0012345"), 0) is False
+    assert is_valid_price(Decimal("123456"), 0) is True
+    assert is_valid_size(Decimal("1.001"), 3) is True
+    assert is_valid_size(Decimal("1.0001"), 3) is False
+
+
+def test_price_and_size_boundaries() -> None:
+    assert is_valid_price(Decimal("0"), 0) is False
+    assert is_valid_price(Decimal("-1"), 0) is False
+    assert is_valid_price(Decimal("0.0000001"), 0) is False
+    assert is_valid_price(Decimal("999999999999"), 0) is True
+    assert is_valid_size(Decimal("0"), 3) is False
+    assert is_valid_size(Decimal("-1"), 3) is False
+    with pytest.raises(TypeError):
+        is_valid_price(1.5, 0)
+    with pytest.raises(TypeError):
+        is_valid_size(1.5, 3)
+
+
+def test_round_price_and_size_do_not_change_valid_values() -> None:
+    assert round_price(Decimal("1234.5"), 0, PriceDirection.DOWN) == Decimal("1234.5")
+    assert round_price(Decimal("1234.56"), 0, PriceDirection.DOWN) == Decimal("1234.5")
+    assert round_price(Decimal("1234.56"), 0, PriceDirection.UP) == Decimal("1234.6")
+    assert round_price(Decimal("1234.56"), 0, PriceDirection.NEAREST) == Decimal("1234.6")
+    assert round_price(Decimal("1234.55"), 0, PriceDirection.NEAREST) == Decimal("1234.5")
+    assert round_price(Decimal("97000.55"), 5, PriceDirection.DOWN) == Decimal("97000.5")
+    assert round_price(Decimal("0.0012345"), 0, PriceDirection.DOWN) == Decimal("0.001234")
+    assert round_size(Decimal("1.001"), 3) == Decimal("1.001")
+    assert round_size(Decimal("1.0001"), 3) == Decimal("1")
+    with pytest.raises(ValidationFailed, match="zero"):
+        round_size(Decimal("0.0001"), 3)
+
+
+_prices = st.decimals(
+    min_value=Decimal("0.000001"),
+    max_value=Decimal("1000000"),
+    allow_nan=False,
+    allow_infinity=False,
+    places=8,
+)
+_sizes = st.decimals(
+    min_value=Decimal("0.0000001"),
+    max_value=Decimal("100000"),
+    allow_nan=False,
+    allow_infinity=False,
+    places=8,
+)
+_scales = st.integers(min_value=0, max_value=6)
+
+
+@given(price=_prices, sz_decimals=_scales, direction=st.sampled_from(list(PriceDirection)))
+@settings(max_examples=80)
+def test_round_price_stays_on_a_valid_price(
+    price: Decimal,
+    sz_decimals: int,
+    direction: PriceDirection,
+) -> None:
+    try:
+        result = round_price(price, sz_decimals, direction)
+    except ValidationFailed:
+        assert direction is PriceDirection.DOWN
+        return
+    assert is_valid_price(result, sz_decimals) is True
+    if direction is PriceDirection.DOWN:
+        assert result <= price
+    elif direction is PriceDirection.UP:
+        assert result >= price
+        return
+    upper = round_price(price, sz_decimals, PriceDirection.UP)
+    try:
+        lower = round_price(price, sz_decimals, PriceDirection.DOWN)
+    except ValidationFailed:
+        assert result == upper
+        return
+    assert lower <= result <= upper
+    assert abs(result - price) <= (upper - lower)
+
+
+@given(size=_sizes, sz_decimals=_scales)
+@settings(max_examples=80)
+def test_round_size_never_goes_up(size: Decimal, sz_decimals: int) -> None:
+    try:
+        result = round_size(size, sz_decimals)
+    except ValidationFailed:
+        return
+    assert result <= size
+    assert result > 0
+    assert is_valid_size(result, sz_decimals) is True
