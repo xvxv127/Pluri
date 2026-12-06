@@ -1,6 +1,6 @@
 import inspect
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -8,6 +8,7 @@ from pydantic import SecretStr, ValidationError
 
 from pluri_api.domain.enums import (
     ConnectionEventKind,
+    CredentialStyle,
     ExchangeEnvironment,
     MarginMode,
     MarketOrderStyle,
@@ -71,6 +72,11 @@ _CAPABILITIES = {
     "has_testnet": False,
     "market_order_style": MarketOrderStyle.NATIVE_MARKET,
     "enforce_price_tick_in_engine": True,
+    "credential_style": CredentialStyle.API_KEY_SECRET,
+    "withdrawal_permission_detectable": True,
+    "requires_kyc_for_trading": False,
+    "max_open_orders_per_account": None,
+    "matrix_reviewed_on": "2020-01-15",
     "notes": "contract only",
 }
 
@@ -285,6 +291,81 @@ def test_registry_starts_empty_and_rejects_bad_registration() -> None:
         register_adapter("stub", TestStubAdapter)
     with pytest.raises(ValueError, match="unknown exchange"):
         get_adapter("missing-venue")
+
+
+def test_capability_sets_are_frozen_and_non_empty() -> None:
+    caps = ExchangeCapabilities.model_validate(_CAPABILITIES)
+    assert isinstance(caps.supported_order_types, frozenset)
+    assert isinstance(caps.supported_time_in_force, frozenset)
+    assert isinstance(caps.position_modes, frozenset)
+    assert isinstance(caps.margin_modes, frozenset)
+    with pytest.raises(AttributeError):
+        caps.supported_order_types.add(OrderType.MARKET)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["supported_order_types", "supported_time_in_force", "position_modes", "margin_modes"],
+)
+def test_empty_capability_sets_are_rejected(field: str) -> None:
+    with pytest.raises(ValidationError):
+        ExchangeCapabilities.model_validate({**_CAPABILITIES, field: []})
+
+
+def test_exchange_code_must_be_a_lowercase_venue_code() -> None:
+    with pytest.raises(ValidationError):
+        ExchangeCapabilities.model_validate({**_CAPABILITIES, "exchange_code": "Stub"})
+    with pytest.raises(ValidationError):
+        ExchangeCapabilities.model_validate({**_CAPABILITIES, "exchange_code": "a"})
+    with pytest.raises(ValidationError):
+        ExchangeCapabilities.model_validate({**_CAPABILITIES, "exchange_code": "9stub"})
+
+
+def test_capability_validators_accept_consistent_values_and_reject_contradictions() -> None:
+    slippage = {
+        **_CAPABILITIES,
+        "supported_order_types": [OrderType.LIMIT, OrderType.MARKET],
+        "market_order_style": MarketOrderStyle.IOC_LIMIT_WITH_SLIPPAGE,
+    }
+    ExchangeCapabilities.model_validate(slippage)
+    with pytest.raises(ValidationError, match="LIMIT"):
+        ExchangeCapabilities.model_validate(
+            {**slippage, "supported_order_types": [OrderType.MARKET]}
+        )
+
+    alo = {
+        **_CAPABILITIES,
+        "supported_time_in_force": [TimeInForce.GTC, TimeInForce.ALO],
+        "supports_post_only": True,
+    }
+    ExchangeCapabilities.model_validate(alo)
+    with pytest.raises(ValidationError, match="ALO"):
+        ExchangeCapabilities.model_validate({**_CAPABILITIES, "supports_post_only": True})
+    with pytest.raises(ValidationError, match="ALO"):
+        ExchangeCapabilities.model_validate({**alo, "supports_post_only": False})
+
+    hedge = {
+        **_CAPABILITIES,
+        "position_modes": [PositionMode.HEDGE],
+        "supports_leverage_per_side": True,
+    }
+    ExchangeCapabilities.model_validate(hedge)
+    with pytest.raises(ValidationError, match="HEDGE"):
+        ExchangeCapabilities.model_validate({**_CAPABILITIES, "supports_leverage_per_side": True})
+
+
+def test_can_close_positions_follows_reduce_only() -> None:
+    assert ExchangeCapabilities.model_validate(_CAPABILITIES).can_close_positions is True
+    blocked = ExchangeCapabilities.model_validate(
+        {**_CAPABILITIES, "supports_reduce_only": False}
+    )
+    assert blocked.can_close_positions is False
+
+
+def test_matrix_reviewed_on_cannot_be_in_the_future() -> None:
+    tomorrow = date.today() + timedelta(days=1)
+    with pytest.raises(ValidationError, match="future"):
+        ExchangeCapabilities.model_validate({**_CAPABILITIES, "matrix_reviewed_on": tomorrow})
 
 
 def test_capabilities_reject_lookup_without_client_order_id() -> None:

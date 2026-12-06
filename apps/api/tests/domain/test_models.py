@@ -187,6 +187,16 @@ def test_limit_order_requires_a_price_and_market_forbids_one() -> None:
         OrderIntent.model_validate(_intent(stop_loss="0"))
     with pytest.raises(ValidationError):
         OrderIntent.model_validate(_intent(quantity=0.01))
+    with pytest.raises(ValidationError, match="only allowed on a MARKET"):
+        OrderIntent.model_validate(_intent(max_slippage_bps=10))
+    with pytest.raises(ValidationError, match="cannot exceed 1000"):
+        OrderIntent.model_validate(
+            _intent(order_type="MARKET", limit_price=None, max_slippage_bps=1001)
+        )
+    allowed = OrderIntent.model_validate(
+        _intent(order_type="MARKET", limit_price=None, max_slippage_bps=1000)
+    )
+    assert allowed.max_slippage_bps == 1000
     with pytest.raises(ValidationError, match="cannot use ALO"):
         OrderIntent.model_validate(
             _intent(order_type="MARKET", limit_price=None, time_in_force="ALO")

@@ -83,6 +83,13 @@ class ExchangeEnvironment(StrEnum):
     TESTNET = "TESTNET"
 
 
+class CredentialStyle(StrEnum):
+    API_KEY_SECRET = "API_KEY_SECRET"
+    AGENT_WALLET = "AGENT_WALLET"
+    OAUTH = "OAUTH"
+    OTHER = "OTHER"
+
+
 class ConnectionEventKind(StrEnum):
     CONNECTED = "CONNECTED"
     DISCONNECTED = "DISCONNECTED"

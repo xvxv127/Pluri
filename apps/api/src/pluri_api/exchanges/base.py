@@ -56,6 +56,11 @@ class ExchangeAdapter(ABC):
     mapping, so get_order_by_client_id can always find the order. A venue that
     cannot do this must declare supports_client_order_id False, and the engine
     refuses to trade there.
+
+    For a venue whose market_order_style is IOC_LIMIT_WITH_SLIPPAGE, the adapter
+    derives the protective limit price from live venue data and the intent's
+    max_slippage_bps, rounds it per the venue's rules, and raises ValidationFailed
+    if it cannot. That derivation is a translation step, not business logic.
     """
 
     @property
