@@ -2,6 +2,14 @@
 
 EVERY BALANCE, PRICE, ORDER, FILL AND POSITION IT RETURNS IS SIMULATED AND
 MUST NEVER BE PRESENTED AS REAL MARKET DATA.
+
+NOT SIMULATED
+- no order book depth (market orders fill any size at the best bid or ask)
+- no liquidation
+- no funding payments (get_funding_payments returns an empty list)
+- unrealized PnL is not included in available margin
+- fees do not reduce available margin before they are charged
+- prices never move unless set_price is called
 """
 
 from pluri_api.config import Settings

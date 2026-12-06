@@ -2,6 +2,14 @@
 
 Reduce-only orders that do not reduce an existing position, or that are larger
 than that position, are rejected. They are never clipped.
+
+NOT SIMULATED
+- no order book depth (market orders fill any size at the best bid or ask)
+- no liquidation
+- no funding payments (get_funding_payments returns an empty list)
+- unrealized PnL is not included in available margin
+- fees do not reduce available margin before they are charged
+- prices never move unless set_price is called
 """
 
 import asyncio
@@ -76,8 +84,10 @@ def _translate(method):  # type: ignore[no-untyped-def]
             raise
         except TradingError:
             raise
-        except Exception as exc:
+        except (_SimulatedTimeout, TimeoutError, ConnectionError) as exc:
             raise self.map_error(exc) from exc
+        except Exception as exc:
+            raise AssertionError("fake adapter bug") from exc
 
     return wrapper
 
@@ -114,6 +124,7 @@ class _Order:
     reduce_only: bool
     leverage: int
     margin_mode: MarginMode
+    exchange_order_id: str
     filled_quantity: Decimal = Decimal("0")
     average_price: Decimal | None = None
     status: OrderStatus = OrderStatus.OPEN
@@ -130,6 +141,7 @@ class _Account:
     events: list[AccountEvent] = field(default_factory=list)
     attached: dict[str, tuple[Decimal | None, Decimal | None]] = field(default_factory=dict)
     trade_seq: int = 0
+    order_seq: int = 0
     stale_left: int = 0
 
 
@@ -189,6 +201,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
         self._prices: dict[str, _Quote] = {}
         self._accounts: dict[str, _Account] = {}
         self._gap = False
+        self._drop_events = False
         self._closed = False
         balances = initial_balances or {"USDC": Decimal("100000")}
         self._initial_balances = dict(balances)
@@ -238,9 +251,14 @@ class FakeExchangeAdapter(ExchangeAdapter):
         for account in self._accounts.values():
             self._match_resting(account, symbol)
 
-    def inject_disconnect(self) -> None:
-        """Ask the next private stream to yield a SIMULATED reconnect gap."""
+    def inject_disconnect(self, drop_events: bool = False) -> None:
+        """Ask the next private stream to yield a SIMULATED reconnect gap.
+
+        When drop_events is true, events waiting on the account are discarded
+        before the gap marker. Orders, fills and positions stay as they are.
+        """
         self._gap = True
+        self._drop_events = drop_events
 
     def map_error(self, exc: Exception) -> TradingError:
         if isinstance(exc, asyncio.CancelledError):
@@ -310,12 +328,12 @@ class FakeExchangeAdapter(ExchangeAdapter):
         account = self._account(session)
         fault = self._plan.take("get_order_by_client_id")
         await self._immediate(fault)
+        order = account.orders.get(client_order_id)
+        if order is not None and instrument.canonical_symbol != order.instrument.canonical_symbol:
+            raise ValidationFailed("simulated order is for a different instrument")
         if fault is not None and fault.kind is FaultKind.STALE_LOOKUP:
             account.stale_left += fault.stale_lookups
-        order = account.orders.get(client_order_id)
         if order is None:
-            return None
-        if instrument.canonical_symbol != order.instrument.canonical_symbol:
             return None
         if account.stale_left > 0:
             account.stale_left -= 1
@@ -410,6 +428,9 @@ class FakeExchangeAdapter(ExchangeAdapter):
     ) -> ExchangeOrder:
         self._require_session(session)
         account = self._account(session)
+        existing = account.orders.get(client_order_id)
+        if existing is not None:
+            return self._order_view(existing)
         if self._mode is PositionMode.HEDGE and position_side is None:
             raise ValidationFailed("position_side is required in HEDGE mode")
         side = position_side
@@ -492,6 +513,9 @@ class FakeExchangeAdapter(ExchangeAdapter):
         account = self._account(session)
         pending = list(account.events)
         account.events.clear()
+        if self._drop_events:
+            pending.clear()
+            self._drop_events = False
         for event in pending:
             yield event
         if self._gap:
@@ -514,7 +538,13 @@ class FakeExchangeAdapter(ExchangeAdapter):
         account = self._account(session)
         existing = account.orders.get(intent.client_order_id)
         if existing is not None:
-            return self._order_view(existing)
+            if self._same_order(existing, intent):
+                return self._order_view(existing)
+            raise ExchangeRejected(
+                "duplicate client order id with different parameters",
+                "SIMULATED",
+                "duplicate client order id with different parameters",
+            )
         fault = self._plan.take(operation)
         await self._immediate(fault)
         if fault is not None and fault.kind is FaultKind.TIMEOUT_BEFORE_SEND:
@@ -523,8 +553,11 @@ class FakeExchangeAdapter(ExchangeAdapter):
         fraction = None
         if fault is not None and fault.kind is FaultKind.PARTIAL_FILL:
             fraction = fault.fill_fraction
+        planned = self._execution_plan(order, fraction)
+        account.order_seq += 1
+        order.exchange_order_id = f"FAKE-{account.order_seq}"
         account.orders[order.client_order_id] = order
-        self._execute_new(account, order, fraction)
+        self._execute_new(account, order, planned)
         self._emit_order(account, order)
         self._emit_balance(account, order.instrument.margin_asset)
         if fault is not None and fault.kind is FaultKind.TIMEOUT_AFTER_SEND:
@@ -571,12 +604,24 @@ class FakeExchangeAdapter(ExchangeAdapter):
             reduce_only=intent.reduce_only,
             leverage=leverage,
             margin_mode=mode,
+            exchange_order_id="",
         )
 
-    def _execute_new(self, account: _Account, order: _Order, fraction: Decimal | None) -> None:
+    def _same_order(self, order: _Order, intent: OrderIntent) -> bool:
+        return (
+            order.instrument.canonical_symbol == intent.instrument.canonical_symbol
+            and order.side is intent.order_side
+            and order.order_type is intent.order_type
+            and order.quantity == intent.quantity
+            and order.limit_price == intent.limit_price
+            and order.reduce_only is intent.reduce_only
+            and order.time_in_force is intent.time_in_force
+        )
+
+    def _execution_plan(self, order: _Order, fraction: Decimal | None) -> tuple[str, Decimal]:
+        """Choose the fill before any account state changes."""
         if order.order_type is OrderType.MARKET or self._crosses(order):
             if order.time_in_force is TimeInForce.ALO:
-                account.orders.pop(order.client_order_id, None)
                 raise ExchangeRejected(
                     "SIMULATED post-only order would cross",
                     "SIMULATED",
@@ -587,6 +632,14 @@ class FakeExchangeAdapter(ExchangeAdapter):
                 qty = round_down_to_step(order.quantity * fraction, order.instrument.lot_size)
                 if qty <= 0:
                     raise ValidationFailed("simulated partial fill is below one lot")
+            return ("take", qty)
+        if order.time_in_force is TimeInForce.IOC or order.order_type is OrderType.MARKET:
+            return ("cancel", Decimal("0"))
+        return ("rest", Decimal("0"))
+
+    def _execute_new(self, account: _Account, order: _Order, planned: tuple[str, Decimal]) -> None:
+        kind, qty = planned
+        if kind == "take":
             price = self._aggressive_price(order)
             self._apply_fill(account, order, qty, price, is_maker=False)
             if order.filled_quantity < order.quantity:
@@ -595,7 +648,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
                 else:
                     order.status = OrderStatus.CANCELLED
             return
-        if order.time_in_force is TimeInForce.IOC or order.order_type is OrderType.MARKET:
+        if kind == "cancel":
             order.status = OrderStatus.CANCELLED
             return
         order.status = OrderStatus.OPEN
@@ -607,6 +660,11 @@ class FakeExchangeAdapter(ExchangeAdapter):
             if order.order_type is not OrderType.LIMIT or not self._crosses(order):
                 continue
             remaining = order.quantity - order.filled_quantity
+            if order.reduce_only:
+                held = account.positions.get((symbol, self._reduce_side(order.side)))
+                if held is None or held.size < remaining:
+                    self._cancel_if_open(account, order)
+                    continue
             self._apply_fill(account, order, remaining, order.limit_price or Decimal("0"), True)
             self._emit_order(account, order)
             self._emit_balance(account, order.instrument.margin_asset)
@@ -893,7 +951,9 @@ class FakeExchangeAdapter(ExchangeAdapter):
             notion = pos.size * pos.entry * pos.instrument.contract_multiplier
             used += notion / Decimal(pos.leverage)
         for order in account.orders.values():
-            if order.status not in _OPEN or order.instrument.margin_asset != asset:
+            if order.reduce_only or order.status not in _OPEN:
+                continue
+            if order.instrument.margin_asset != asset:
                 continue
             price = order.limit_price if order.limit_price is not None else order.average_price
             if price is None:
@@ -968,7 +1028,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
     def _order_view(self, order: _Order) -> ExchangeOrder:
         return ExchangeOrder.model_validate(
             {
-                "exchange_order_id": f"FAKE-{order.client_order_id}",
+                "exchange_order_id": order.exchange_order_id,
                 "client_order_id": order.client_order_id,
                 "status": order.status,
                 "quantity": order.quantity,
