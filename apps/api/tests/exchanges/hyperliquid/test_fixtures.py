@@ -39,6 +39,24 @@ def test_recorded_fixtures_are_json_and_contain_no_key_like_values(network: str)
         assert _KEY_LIKE.search(text) is None
 
 
+def test_testnet_account_fixtures_match_the_recorded_shapes() -> None:
+    folder = FIXTURE_ROOT / "testnet_account"
+    manifest_path = folder / "manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    captures = manifest["captures"]
+    assert captures
+    for entry in captures:
+        assert entry.get("wrapped") is not True
+        path = folder / entry["file"]
+        assert path.is_file()
+        json.loads(path.read_text(encoding="utf-8"))
+    abstraction = json.loads((folder / "userAbstraction.json").read_text(encoding="utf-8"))
+    assert isinstance(abstraction, str)
+    sub_accounts = json.loads((folder / "subAccounts.json").read_text(encoding="utf-8"))
+    assert sub_accounts is None
+
+
 def test_fixtures_do_not_contain_a_made_up_master_address() -> None:
     master = "0x" + ("a1" * 20)
     for path in FIXTURE_ROOT.rglob("*"):

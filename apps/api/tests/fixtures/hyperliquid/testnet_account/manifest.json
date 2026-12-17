@@ -1,0 +1,226 @@
+{
+  "captures": [
+    {
+      "request_type": "clearinghouseState",
+      "request_body": {
+        "type": "clearinghouseState",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "clearinghouseState.json"
+    },
+    {
+      "request_type": "spotClearinghouseState",
+      "request_body": {
+        "type": "spotClearinghouseState",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "spotClearinghouseState.json"
+    },
+    {
+      "request_type": "openOrders",
+      "request_body": {
+        "type": "openOrders",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "openOrders.json"
+    },
+    {
+      "request_type": "frontendOpenOrders",
+      "request_body": {
+        "type": "frontendOpenOrders",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "frontendOpenOrders.json"
+    },
+    {
+      "request_type": "userFills",
+      "request_body": {
+        "type": "userFills",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 2,
+      "wrapped": false,
+      "file": "userFills.json"
+    },
+    {
+      "request_type": "userFillsByTime",
+      "request_body": {
+        "type": "userFillsByTime",
+        "user": "0x1111111111111111111111111111111111111111",
+        "startTime": 1794922449816
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 2,
+      "wrapped": false,
+      "file": "userFillsByTime.json"
+    },
+    {
+      "request_type": "historicalOrders",
+      "request_body": {
+        "type": "historicalOrders",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 10,
+      "wrapped": false,
+      "file": "historicalOrders.json"
+    },
+    {
+      "request_type": "userFunding",
+      "request_body": {
+        "type": "userFunding",
+        "user": "0x1111111111111111111111111111111111111111",
+        "startTime": 1794922449816
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "userFunding.json"
+    },
+    {
+      "request_type": "userFees",
+      "request_body": {
+        "type": "userFees",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "userFees.json"
+    },
+    {
+      "request_type": "userRateLimit",
+      "request_body": {
+        "type": "userRateLimit",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "userRateLimit.json"
+    },
+    {
+      "request_type": "extraAgents",
+      "request_body": {
+        "type": "extraAgents",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "extraAgents.json"
+    },
+    {
+      "request_type": "subAccounts",
+      "request_body": {
+        "type": "subAccounts",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 0,
+      "wrapped": false,
+      "file": "subAccounts.json"
+    },
+    {
+      "request_type": "portfolio",
+      "request_body": {
+        "type": "portfolio",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 8,
+      "wrapped": false,
+      "file": "portfolio.json"
+    },
+    {
+      "request_type": "userAbstraction",
+      "request_body": {
+        "type": "userAbstraction",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "userAbstraction.json"
+    },
+    {
+      "request_type": "orderStatus_open_oid",
+      "request_body": {
+        "type": "orderStatus",
+        "user": "0x1111111111111111111111111111111111111111",
+        "oid": 67322170136
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "orderStatus_open_oid.json"
+    },
+    {
+      "request_type": "orderStatus_filled_1",
+      "request_body": {
+        "type": "orderStatus",
+        "user": "0x1111111111111111111111111111111111111111",
+        "oid": 67322215478
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "orderStatus_filled_1.json"
+    },
+    {
+      "request_type": "orderStatus_filled_2",
+      "request_body": {
+        "type": "orderStatus",
+        "user": "0x1111111111111111111111111111111111111111",
+        "oid": 67322194505
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "orderStatus_filled_2.json"
+    },
+    {
+      "request_type": "orderStatus_unknown_oid",
+      "request_body": {
+        "type": "orderStatus",
+        "user": "0x1111111111111111111111111111111111111111",
+        "oid": 1
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T13:34:48.258973+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "orderStatus_unknown_oid.json"
+    }
+  ]
+}
