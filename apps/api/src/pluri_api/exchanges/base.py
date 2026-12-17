@@ -53,9 +53,11 @@ class ExchangeAdapter(ABC):
     placement is treated as UNKNOWN by the engine.
 
     Adapters send our client order id in the venue's format with a reversible
-    mapping, so get_order_by_client_id can always find the order. A venue that
-    cannot do this must declare supports_client_order_id False, and the engine
-    refuses to trade there.
+    mapping, so get_order_by_client_id can find an order Pluri placed. A venue
+    that cannot do this must declare supports_client_order_id False, and the
+    engine refuses to trade there. An order the venue reports without a client
+    id is still a real order. get_order_by_venue_id looks it up by the venue's
+    own id. None from either lookup is not proof that an order was not placed.
 
     For a venue whose market_order_style is IOC_LIMIT_WITH_SLIPPAGE, the adapter
     derives the protective limit price from live venue data and the intent's
@@ -126,9 +128,25 @@ class ExchangeAdapter(ABC):
         """Look up one order by our client order id.
 
         The id is sent in the venue's format through a reversible mapping, so this
-        lookup can find the order that place_order submitted. Return None only when
-        the venue confirms that the order does not exist. A timeout or an unclear
-        answer raises UnknownOutcome, it does not return None.
+        lookup can find the order that place_order submitted. None means the venue
+        reports no such order, and callers must never treat that alone as proof
+        that an order was not placed; placement safety rules apply. A timeout or
+        an unclear answer raises UnknownOutcome, it does not return None.
+        """
+
+    @abstractmethod
+    async def get_order_by_venue_id(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        venue_order_id: str,
+    ) -> ExchangeOrder | None:
+        """Look up one order by the venue's own order id.
+
+        None means the venue reports no such order, and callers must never treat
+        that alone as proof that an order was not placed; placement safety rules
+        apply. A timeout or an unclear answer raises UnknownOutcome, it does not
+        return None.
         """
 
     @abstractmethod

@@ -241,6 +241,7 @@ def test_exchange_order_and_fill() -> None:
     fill = Fill.model_validate(
         {
             "exchange_trade_id": "t-1",
+            "exchange_order_id": "oid-1",
             "client_order_id": "abc123",
             "price": "100.5",
             "quantity": "0.01",
@@ -253,6 +254,7 @@ def test_exchange_order_and_fill() -> None:
     rebate = Fill.model_validate(
         {
             "exchange_trade_id": "t-1",
+            "exchange_order_id": "oid-1",
             "client_order_id": "abc123",
             "price": "100.5",
             "quantity": "0.01",
@@ -269,6 +271,7 @@ def test_exchange_order_and_fill() -> None:
         Fill.model_validate(
             {
                 "exchange_trade_id": "t-1",
+                "exchange_order_id": "oid-1",
                 "client_order_id": "abc123",
                 "price": "100",
                 "quantity": "0.01",
@@ -282,6 +285,7 @@ def test_exchange_order_and_fill() -> None:
         Fill.model_validate(
             {
                 "exchange_trade_id": "t-1",
+                "exchange_order_id": "oid-1",
                 "client_order_id": "abc123",
                 "price": "100",
                 "quantity": "0.01",
@@ -295,6 +299,7 @@ def test_exchange_order_and_fill() -> None:
         Fill.model_validate(
             {
                 "exchange_trade_id": "t-1",
+                "exchange_order_id": "oid-1",
                 "client_order_id": "abc123",
                 "price": "0",
                 "quantity": "0.01",
@@ -322,6 +327,7 @@ def test_short_ids_reject_bad_values(client_order_id: object) -> None:
         Fill.model_validate(
             {
                 "exchange_trade_id": client_order_id,
+                "exchange_order_id": "oid-1",
                 "client_order_id": "abc123",
                 "price": "100",
                 "quantity": "0.01",
@@ -336,6 +342,70 @@ def test_short_ids_reject_bad_values(client_order_id: object) -> None:
 def test_short_id_accepts_64_characters() -> None:
     order = OrderIntent.model_validate(_intent(client_order_id="a" * 64))
     assert order.client_order_id == "a" * 64
+
+
+def test_reported_orders_and_fills_may_omit_the_client_id() -> None:
+    order = ExchangeOrder.model_validate(
+        {
+            "exchange_order_id": "oid-1",
+            "client_order_id": None,
+            "status": "OPEN",
+            "quantity": "1",
+            "filled_quantity": "0",
+            "raw_status": "resting",
+        }
+    )
+    assert order.client_order_id is None
+    fill = Fill.model_validate(
+        {
+            "exchange_trade_id": "t-1",
+            "exchange_order_id": "oid-1",
+            "client_order_id": None,
+            "price": "100",
+            "quantity": "0.01",
+            "fee": "0",
+            "fee_asset": "USDC",
+            "is_maker": False,
+            "timestamp": "2026-12-06T08:00:00Z",
+        }
+    )
+    assert fill.client_order_id is None
+    assert fill.exchange_order_id == "oid-1"
+    with pytest.raises(ValidationError):
+        ExchangeOrder.model_validate(
+            {
+                "client_order_id": "",
+                "status": "OPEN",
+                "quantity": "1",
+                "filled_quantity": "0",
+                "raw_status": "resting",
+            }
+        )
+    with pytest.raises(ValidationError):
+        ExchangeOrder.model_validate(
+            {
+                "client_order_id": "bad id",
+                "status": "OPEN",
+                "quantity": "1",
+                "filled_quantity": "0",
+                "raw_status": "resting",
+            }
+        )
+    with pytest.raises(ValidationError):
+        Fill.model_validate(
+            {
+                "exchange_trade_id": "t-1",
+                "client_order_id": None,
+                "price": "100",
+                "quantity": "0.01",
+                "fee": "0",
+                "fee_asset": "USDC",
+                "is_maker": False,
+                "timestamp": "2026-12-06T08:00:00Z",
+            }
+        )
+    with pytest.raises(ValidationError):
+        OrderIntent.model_validate(_intent(client_order_id=None))
 
 
 def test_text_over_128_characters_is_rejected() -> None:

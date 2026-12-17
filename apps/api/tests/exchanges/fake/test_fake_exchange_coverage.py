@@ -473,7 +473,12 @@ async def test_open_orders_fills_and_positions_match_the_book() -> None:
     open_ids = {order.client_order_id for order in await adapter.get_open_orders(session)}
     assert open_ids == {"partial", "resting"}
     fills = await adapter.get_fills(session, _WHEN)
-    assert {fill.client_order_id: fill.quantity for fill in fills} == {
+    by_client: dict[str, Decimal] = {}
+    for fill in fills:
+        client_id = fill.client_order_id
+        assert client_id is not None
+        by_client[client_id] = fill.quantity
+    assert by_client == {
         "filled": Decimal("1"),
         "partial": Decimal("0.5"),
     }
@@ -492,6 +497,7 @@ _SESSION_METHODS = [
     "get_positions",
     "get_open_orders",
     "get_order_by_client_id",
+    "get_order_by_venue_id",
     "get_fills",
     "get_funding_payments",
     "place_order",
@@ -525,6 +531,8 @@ async def _call_live(
         await adapter.get_open_orders(session)
     elif method == "get_order_by_client_id":
         await adapter.get_order_by_client_id(session, instrument, "missing")
+    elif method == "get_order_by_venue_id":
+        await adapter.get_order_by_venue_id(session, instrument, "missing")
     elif method == "get_fills":
         await adapter.get_fills(session, _WHEN)
     elif method == "get_funding_payments":

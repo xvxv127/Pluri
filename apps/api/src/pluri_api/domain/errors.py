@@ -1,3 +1,8 @@
+import re
+
+_OPERATION = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
 class TradingError(Exception):
     """Base error for trading decisions. The message must never contain a secret."""
 
@@ -51,3 +56,19 @@ class UnknownOutcome(TradingError):
 
 class ExchangeDown(TradingError):
     code = "exchange_down"
+
+
+class NotSupported(TradingError):
+    """The adapter does not implement this operation.
+
+    The message is always ``{operation} is not supported``. The operation is a
+    method name, so the message cannot carry a payload.
+    """
+
+    code = "not_supported"
+
+    def __init__(self, operation: str) -> None:
+        if not isinstance(operation, str) or _OPERATION.fullmatch(operation) is None:
+            raise ValueError("operation must name a method")
+        self.operation = operation
+        super().__init__(f"{operation} is not supported")

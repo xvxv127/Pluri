@@ -5,6 +5,7 @@ from pluri_api.domain.errors import (
     ExchangeDown,
     ExchangeRejected,
     InsufficientMargin,
+    NotSupported,
     RateLimited,
     TradingError,
     UnknownOutcome,
@@ -40,6 +41,21 @@ def test_rate_limited_keeps_optional_retry_after() -> None:
         RateLimited("slow down", retry_after=-1)
     with pytest.raises(ValueError):
         RateLimited("slow down", retry_after=True)  # type: ignore[arg-type]
+
+
+def test_not_supported_names_the_operation() -> None:
+    error = NotSupported("place_order")
+    assert error.code == "not_supported"
+    assert error.operation == "place_order"
+    assert error.message == "place_order is not supported"
+    assert str(error) == "place_order is not supported"
+    assert isinstance(error, TradingError)
+    with pytest.raises(ValueError):
+        NotSupported("")
+    with pytest.raises(ValueError):
+        NotSupported("place order")
+    with pytest.raises(ValueError):
+        NotSupported("PlaceOrder")
 
 
 def test_exchange_rejected_keeps_exchange_text() -> None:

@@ -136,6 +136,14 @@ class TestStubAdapter(ExchangeAdapter):
     ) -> ExchangeOrder | None:
         return None
 
+    async def get_order_by_venue_id(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        venue_order_id: str,
+    ) -> ExchangeOrder | None:
+        return None
+
     async def get_fills(self, session: AdapterSession, since: datetime) -> list[Fill]:
         return []
 
@@ -354,6 +362,13 @@ def test_capability_validators_accept_consistent_values_and_reject_contradiction
         ExchangeCapabilities.model_validate({**_CAPABILITIES, "supports_leverage_per_side": True})
 
 
+def test_read_only_defaults_to_false() -> None:
+    caps = ExchangeCapabilities.model_validate(_CAPABILITIES)
+    assert caps.read_only is False
+    marked = ExchangeCapabilities.model_validate({**_CAPABILITIES, "read_only": True})
+    assert marked.read_only is True
+
+
 def test_can_close_positions_follows_reduce_only() -> None:
     assert ExchangeCapabilities.model_validate(_CAPABILITIES).can_close_positions is True
     blocked = ExchangeCapabilities.model_validate(
@@ -438,6 +453,7 @@ def _fill() -> Fill:
     return Fill.model_validate(
         {
             "exchange_trade_id": "t-1",
+            "exchange_order_id": "oid-1",
             "client_order_id": "abc123",
             "price": "100",
             "quantity": "0.01",
