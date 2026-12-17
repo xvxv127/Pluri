@@ -137,24 +137,14 @@ async def test_open_order_is_mapped_without_a_client_id() -> None:
 
 async def test_order_lookup_covers_recorded_states_and_an_unresolved_status() -> None:
     info = FixtureInfo()
+    # No recorded orderStatus file has an unclassified status, so this remains
+    # a copy of the open order with the status changed.
     triggered = copy.deepcopy(info.order_status["67322170136"])
     assert isinstance(triggered, dict)
     body = triggered["order"]
     assert isinstance(body, dict)
     body["status"] = "triggered"
     info.order_status["67322170199"] = triggered
-    canceled = copy.deepcopy(info.order_status["67322170136"])
-    assert isinstance(canceled, dict)
-    canceled_body = canceled["order"]
-    assert isinstance(canceled_body, dict)
-    canceled_body["status"] = "canceled"
-    info.order_status["80"] = canceled
-    rejected = copy.deepcopy(info.order_status["67322170136"])
-    assert isinstance(rejected, dict)
-    rejected_body = rejected["order"]
-    assert isinstance(rejected_body, dict)
-    rejected_body["status"] = "minTradeNtlRejected"
-    info.order_status["81"] = rejected
     adapter, _info = _adapter(info)
     session = _session()
     instruments = {item.venue_symbol: item for item in await adapter.list_instruments(session)}
@@ -176,12 +166,14 @@ async def test_order_lookup_covers_recorded_states_and_an_unresolved_status() ->
     assert other.status is OrderStatus.UNKNOWN
     assert other.raw_status == "triggered"
     assert await adapter.get_order_by_venue_id(session, btc, "9000000000001") is None
-    cancelled = await adapter.get_order_by_venue_id(session, btc, "80")
+    cancelled = await adapter.get_order_by_venue_id(session, btc, "67322159675")
     assert cancelled is not None
     assert cancelled.status is OrderStatus.CANCELLED
-    rejected_order = await adapter.get_order_by_venue_id(session, btc, "81")
+    rejected_order = await adapter.get_order_by_venue_id(session, eth, "67322206846")
     assert rejected_order is not None
     assert rejected_order.status is OrderStatus.REJECTED
+    assert rejected_order.time_in_force is None
+    assert rejected_order.order_type is OrderType.MARKET
     with pytest.raises(NotSupported) as caught:
         await adapter.get_order_by_client_id(session, btc, "not-mapped")
     assert caught.value.operation == "get_order_by_client_id"

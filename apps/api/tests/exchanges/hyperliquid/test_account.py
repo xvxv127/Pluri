@@ -181,6 +181,23 @@ def test_recorded_order_status_and_grouped_history() -> None:
     assert opened.order.cloid is None
     assert opened.filled_size == Decimal("0")
 
+    canceled = parse_order_status(_load("orderStatus_canceled_oid.json"))
+    assert canceled.state is VenueOrderState.CANCELED
+    assert canceled.raw_status == "canceled"
+    assert canceled.order is not None
+    assert canceled.order.coin == "BTC"
+    assert canceled.order.side is BookSide.BUY
+    assert canceled.filled_size == Decimal("0")
+
+    rejected = parse_order_status(_load("orderStatus_rejected_oid.json"))
+    assert rejected.state is VenueOrderState.REJECTED
+    assert rejected.raw_status == "minTradeNtlRejected"
+    assert rejected.order is not None
+    assert rejected.order.coin == "ETH"
+    assert rejected.order.side is BookSide.SELL
+    assert rejected.order.order_type == "Market"
+    assert rejected.order.tif == "FrontendMarket"
+
     sell = parse_order_status(_load("orderStatus_filled_1.json"))
     buy = parse_order_status(_load("orderStatus_filled_2.json"))
     assert sell.state is VenueOrderState.FILLED

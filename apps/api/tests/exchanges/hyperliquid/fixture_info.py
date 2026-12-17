@@ -27,6 +27,8 @@ class FixtureInfo:
             "67322170136": load_json("testnet_account/orderStatus_open_oid.json"),
             "67322215478": load_json("testnet_account/orderStatus_filled_1.json"),
             "67322194505": load_json("testnet_account/orderStatus_filled_2.json"),
+            "67322159675": load_json("testnet_account/orderStatus_canceled_oid.json"),
+            "67322206846": load_json("testnet_account/orderStatus_rejected_oid.json"),
         }
         self.unknown_order = load_json("testnet_account/orderStatus_unknown_oid.json")
         self.fill_pages: list[object] | None = None

@@ -46,6 +46,10 @@ def test_testnet_account_fixtures_match_the_recorded_shapes() -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     captures = manifest["captures"]
     assert captures
+    names = [entry["file"] for entry in captures]
+    on_disk = {path.name for path in folder.glob("*.json") if path.name != "manifest.json"}
+    assert len(names) == len(set(names)) == 20
+    assert set(names) == on_disk
     for entry in captures:
         assert entry.get("wrapped") is not True
         path = folder / entry["file"]
