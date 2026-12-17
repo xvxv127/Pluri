@@ -1,5 +1,6 @@
 """Hyperliquid info client. The transport is fake. No real network and no real address."""
 
+import asyncio
 import logging
 from collections.abc import Callable
 
@@ -124,6 +125,7 @@ async def test_rate_limit_response_is_not_retried_and_the_next_call_can_succeed(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.DEBUG)
+    clock = _Clock()
     calls = {"n": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -132,12 +134,15 @@ async def test_rate_limit_response_is_not_retried_and_the_next_call_can_succeed(
             return httpx.Response(429, json={"body": _SECRET, "user": _ADDRESS})
         return httpx.Response(200, json={"ok": True})
 
-    http, info = _client(handler)
+    # Capacity 60 refills one token per second. allMids costs 2.
+    # A 10 second penalty leaves the bucket at -10, so the next acquire waits 12.
+    http, info = _client(handler, clock=clock, sleep=clock.sleep, capacity=60)
     async with http:
         with pytest.raises(RateLimited) as caught:
             await info.post_info("allMids", user=_ADDRESS)
         assert await info.post_info("allMids") == {"ok": True}
     assert calls["n"] == 2
+    assert clock.sleeps == [12.0]
     assert str(caught.value) == "hyperliquid info rate limit was hit"
     assert _SECRET not in str(caught.value)
     assert _ADDRESS not in str(caught.value)
@@ -296,3 +301,104 @@ def test_urls_are_only_the_two_fixed_info_endpoints() -> None:
     assert set(INFO_URLS) == {HyperliquidNetwork.TESTNET, HyperliquidNetwork.MAINNET}
     assert INFO_URLS[HyperliquidNetwork.TESTNET] == "https://api.hyperliquid-testnet.xyz/info"
     assert INFO_URLS[HyperliquidNetwork.MAINNET] == "https://api.hyperliquid.xyz/info"
+    with pytest.raises(TypeError):
+        INFO_URLS[HyperliquidNetwork.TESTNET] = "https://example.invalid/info"  # type: ignore[index]
+
+
+async def test_two_retries_pay_three_times_the_base_weight() -> None:
+    clock = _Clock()
+
+    async def pause(seconds: float) -> None:
+        clock.sleeps.append(seconds)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, content=_SECRET.encode())
+
+    limiter = WeightedLimiter(capacity=120, max_wait_seconds=30, clock=clock, sleep=pause)
+    http, info = _client(handler, limiter=limiter, sleep=pause)
+    async with http:
+        with pytest.raises(ExchangeDown) as caught:
+            await info.post_info("meta")
+    assert str(caught.value) == "hyperliquid info is unavailable"
+    assert _SECRET not in str(caught.value)
+    assert await limiter.available() == 120 - (3 * info_weight("meta"))
+
+
+async def test_sleeping_acquire_does_not_block_the_bucket() -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    sleeps = {"n": 0}
+
+    async def blocking_sleep(_seconds: float) -> None:
+        sleeps["n"] += 1
+        if sleeps["n"] == 1:
+            entered.set()
+            await release.wait()
+        await asyncio.sleep(0)
+
+    limiter = WeightedLimiter(
+        capacity=60,
+        max_wait_seconds=30,
+        clock=lambda: 0.0,
+        sleep=blocking_sleep,
+    )
+    task = asyncio.create_task(limiter.acquire(61))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    await asyncio.wait_for(limiter.charge(1), timeout=1)
+    assert await asyncio.wait_for(limiter.available(), timeout=1) == 59
+    release.set()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_long_cooldown_makes_the_next_acquire_give_up() -> None:
+    clock = _Clock()
+    calls = {"n": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(429, content=_SECRET.encode())
+
+    limiter = WeightedLimiter(capacity=60, max_wait_seconds=5, clock=clock, sleep=clock.sleep)
+    http, info = _client(handler, limiter=limiter, sleep=clock.sleep, cooldown_seconds=40)
+    async with http:
+        with pytest.raises(RateLimited):
+            await info.post_info("allMids")
+        with pytest.raises(RateLimited) as caught:
+            await info.post_info("allMids")
+    assert calls["n"] == 1
+    assert clock.sleeps == []
+    assert str(caught.value) == "hyperliquid info rate limit wait is too long"
+    assert _SECRET not in str(caught.value)
+
+
+async def test_invalid_utf8_body_uses_a_fixed_message() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"\xff\xfe" + _SECRET.encode())
+
+    http, info = _client(handler)
+    async with http:
+        with pytest.raises(ExchangeDown) as caught:
+            await info.post_info("meta")
+    assert str(caught.value) == "hyperliquid info response was not valid JSON"
+    assert caught.value.__cause__ is None
+    assert _SECRET not in str(caught.value)
+
+
+async def test_decoding_and_protocol_errors_are_not_retried() -> None:
+    for error in (httpx.DecodingError(_SECRET), httpx.UnsupportedProtocol(_SECRET)):
+        calls = {"n": 0}
+
+        def handler(_request: httpx.Request, raised: Exception = error) -> httpx.Response:
+            calls["n"] += 1
+            raise raised
+
+        http, info = _client(handler)
+        async with http:
+            with pytest.raises(ExchangeDown) as caught:
+                await info.post_info("meta")
+        assert calls["n"] == 1
+        assert str(caught.value) == "hyperliquid info is unavailable"
+        assert caught.value.__cause__ is None
+        assert _SECRET not in str(caught.value)

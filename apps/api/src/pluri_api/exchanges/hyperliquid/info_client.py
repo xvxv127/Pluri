@@ -2,6 +2,9 @@
 
 Only POST /info is possible. There is no path to /exchange, no signing, and no
 private key. One weighted limiter is shared by every client on a network.
+
+The shared limiters belong to the application's single event loop and must not
+be used across loops.
 """
 
 import asyncio
@@ -13,6 +16,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from enum import StrEnum
+from types import MappingProxyType
 
 import httpx
 
@@ -23,10 +27,9 @@ logger = logging.getLogger("pluri_api.hyperliquid.info")
 _OFFICIAL_WEIGHT_PER_MINUTE = 1200
 _DEFAULT_CAPACITY = 1000
 _DEFAULT_MAX_WAIT_SECONDS = 30.0
+_DEFAULT_COOLDOWN_SECONDS = 10.0
 _TIMEOUT_SECONDS = 10.0
 _MAX_RETRIES = 2
-
-INFO_URLS: dict["HyperliquidNetwork", str] = {}
 
 _WEIGHT_TWO = frozenset(
     {
@@ -73,8 +76,12 @@ class HyperliquidNetwork(StrEnum):
     MAINNET = "MAINNET"
 
 
-INFO_URLS[HyperliquidNetwork.TESTNET] = "https://api.hyperliquid-testnet.xyz/info"
-INFO_URLS[HyperliquidNetwork.MAINNET] = "https://api.hyperliquid.xyz/info"
+INFO_URLS = MappingProxyType(
+    {
+        HyperliquidNetwork.TESTNET: "https://api.hyperliquid-testnet.xyz/info",
+        HyperliquidNetwork.MAINNET: "https://api.hyperliquid.xyz/info",
+    }
+)
 
 
 class WeightedLimiter:
@@ -105,10 +112,14 @@ class WeightedLimiter:
         self._lock = asyncio.Lock()
 
     async def acquire(self, weight: int) -> None:
-        """Wait until weight tokens are available. Raise instead of waiting too long."""
+        """Wait until weight tokens are available. Raise instead of waiting too long.
+
+        Sleep happens after the lock is released, so other tasks can charge or read
+        the bucket while this one is waiting.
+        """
         _require_weight(weight)
-        async with self._lock:
-            while True:
+        while True:
+            async with self._lock:
                 self._refill(self._clock())
                 if self._tokens >= weight:
                     self._tokens -= weight
@@ -116,7 +127,21 @@ class WeightedLimiter:
                 wait = (weight - self._tokens) / (self.capacity / 60)
                 if wait > self.max_wait_seconds:
                     raise RateLimited("hyperliquid info rate limit wait is too long")
-                await self._sleep(wait)
+            await self._sleep(wait)
+
+    async def penalize(self, cooldown_seconds: float) -> None:
+        """Drop the bucket after an HTTP 429. A deeper deficit is left as it is."""
+        if (
+            isinstance(cooldown_seconds, bool)
+            or not isinstance(cooldown_seconds, int | float)
+            or cooldown_seconds <= 0
+        ):
+            raise ValidationFailed("info rate limit cooldown must be a positive number of seconds")
+        floor = -(self.capacity / 60) * float(cooldown_seconds)
+        async with self._lock:
+            self._refill(self._clock())
+            if floor < self._tokens:
+                self._tokens = floor
 
     async def charge(self, weight: int) -> None:
         """Take tokens after a response. The balance may fall below zero."""
@@ -207,16 +232,24 @@ class HyperliquidInfoClient:
         clock: Clock | None = None,
         sleep: Sleep | None = None,
         random_source: RandomSource | None = None,
+        cooldown_seconds: float = _DEFAULT_COOLDOWN_SECONDS,
     ) -> None:
         if not isinstance(network, HyperliquidNetwork):
             raise ValidationFailed("hyperliquid network is not supported")
         if network not in INFO_URLS:
             raise ValidationFailed("hyperliquid network is not supported")
+        if (
+            isinstance(cooldown_seconds, bool)
+            or not isinstance(cooldown_seconds, int | float)
+            or cooldown_seconds <= 0
+        ):
+            raise ValidationFailed("info rate limit cooldown must be a positive number of seconds")
         self.network = network
         self._http = http
         self._url = INFO_URLS[network]
         self._sleep = sleep or asyncio.sleep
         self._random = random_source or random.random
+        self._cooldown = float(cooldown_seconds)
         self._limiter = limiter or shared_limiter(
             network,
             capacity=capacity,
@@ -229,21 +262,26 @@ class HyperliquidInfoClient:
         """Send one allowlisted info request and return the decoded JSON value."""
         if request_type not in ALLOWED_INFO_TYPES or "type" in params:
             raise ValidationFailed("info request type is not allowed")
-        await self._limiter.acquire(info_weight(request_type))
         body = {"type": request_type, **params}
-        response, _retries = await self._send(request_type, body)
+        response, _retries = await self._send(request_type, body, info_weight(request_type))
         try:
-            payload = response.json()
-        except json.JSONDecodeError:
+            payload = json.loads(response.content.decode("utf-8"))
+        except ValueError:
             raise ExchangeDown("hyperliquid info response was not valid JSON") from None
         extra = _extra_weight(request_type, payload)
         if extra > 0:
             await self._limiter.charge(extra)
         return payload
 
-    async def _send(self, request_type: str, body: dict[str, object]) -> tuple[httpx.Response, int]:
+    async def _send(
+        self,
+        request_type: str,
+        body: dict[str, object],
+        weight: int,
+    ) -> tuple[httpx.Response, int]:
         retries = 0
         while True:
+            await self._limiter.acquire(weight)
             started = time.perf_counter()
             try:
                 response = await self._http.post(
@@ -259,6 +297,9 @@ class HyperliquidInfoClient:
                 await self._sleep(self._backoff(retries))
                 retries += 1
                 continue
+            except (httpx.RequestError, httpx.InvalidURL):
+                self._log(request_type, "none", started, retries)
+                raise ExchangeDown("hyperliquid info is unavailable") from None
             self._log(request_type, response.status_code, started, retries)
             if 300 <= response.status_code < 400:
                 raise ExchangeRejected(
@@ -267,6 +308,7 @@ class HyperliquidInfoClient:
                     str(response.status_code),
                 )
             if response.status_code == 429:
+                await self._limiter.penalize(self._cooldown)
                 raise RateLimited("hyperliquid info rate limit was hit")
             if 500 <= response.status_code <= 599:
                 if retries >= _MAX_RETRIES:
