@@ -59,12 +59,12 @@ Interface:
 
 - Connection: validate credentials, read permissions, ping.
 - Reference data: list instruments (tick, lot, minimum notional, maximum leverage, contract multiplier).
-- Account: balances, positions, open orders, order by client order ID, fills since, funding payments since.
+- Account: balances, positions, open orders, order by client order ID, order by venue order ID, fills since, funding payments since. An order or fill may have no Pluri client id. A lookup result of None, or a venue status of unknownOid, is never proof that an order was not placed.
 - Trading: place order, cancel, cancel all, close position (reduce-only), set leverage, set margin mode, set TP/SL.
 - Streams: public and private subscriptions with reconnect and gap recovery.
 - Meta: capabilities, rate-limit policy, error mapper.
 
-Error taxonomy: ValidationError, InsufficientMargin, RateLimited, AuthFailed, ExchangeRejected(code), UnknownOutcome, ExchangeDown.
+Error taxonomy: ValidationError, InsufficientMargin, RateLimited, AuthFailed, ExchangeRejected(code), UnknownOutcome, ExchangeDown, NotSupported. NotSupported means the adapter does not implement that operation.
 
 ### Scaling risk
 

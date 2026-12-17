@@ -39,6 +39,7 @@ class ExchangeCapabilities(DomainModel):
     credential_style: CredentialStyle
     withdrawal_permission_detectable: bool
     requires_kyc_for_trading: bool
+    read_only: bool = False
     max_open_orders_per_account: PositiveInt | None = None
     matrix_reviewed_on: date
     notes: _Notes | None = None

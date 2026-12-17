@@ -1,6 +1,7 @@
 """Adapter contract suite. Parametrized by harness so another venue can reuse it."""
 
 import asyncio
+from collections.abc import AsyncIterator, Awaitable
 from datetime import UTC, datetime
 from decimal import ROUND_UP, Decimal
 
@@ -10,6 +11,8 @@ from tests.exchanges.contract.harness_list import HARNESSES
 
 from pluri_api.domain.enums import (
     ConnectionEventKind,
+    CredentialStyle,
+    ExchangeEnvironment,
     MarginMode,
     MarketOrderStyle,
     OrderSide,
@@ -25,15 +28,26 @@ from pluri_api.domain.errors import (
     ExchangeDown,
     ExchangeRejected,
     InsufficientMargin,
+    NotSupported,
     RateLimited,
     TradingError,
     UnknownOutcome,
     ValidationFailed,
 )
-from pluri_api.domain.models import Instrument, OrderIntent, Position
+from pluri_api.domain.models import (
+    Balance,
+    ExchangeOrder,
+    Fill,
+    FundingPayment,
+    Instrument,
+    OrderIntent,
+    Position,
+)
 from pluri_api.domain.money import round_price_to_tick
-from pluri_api.exchanges.base import ExchangeAdapter
+from pluri_api.exchanges.base import CredentialCheck, ExchangeAdapter
+from pluri_api.exchanges.capabilities import ExchangeCapabilities
 from pluri_api.exchanges.events import AccountEvent, ConnectionEvent, FillEvent, OrderUpdate
+from pluri_api.exchanges.rate_limits import RateLimitConfig
 from pluri_api.exchanges.session import AdapterSession
 
 MID = Decimal("100")
@@ -48,6 +62,7 @@ OPERATIONS = [
     "get_positions",
     "get_open_orders",
     "get_order_by_client_id",
+    "get_order_by_venue_id",
     "get_fills",
     "get_funding_payments",
     "place_order",
@@ -67,6 +82,47 @@ ERROR_KINDS = [
     ("EXCHANGE_DOWN", ExchangeDown),
 ]
 
+_TRADING_OPERATIONS = frozenset(
+    {"place_order", "cancel_order", "cancel_all", "close_position"}
+)
+
+# Tests whose body places, cancels, or closes. Skipped only when read_only is true.
+_TRADING_TESTS = frozenset(
+    {
+        "test_cancelled_place_order_is_not_swallowed",
+        "test_place_order_keeps_a_single_order_for_one_client_id",
+        "test_simultaneous_same_client_order_id_creates_one_order",
+        "test_rejected_order_leaves_nothing",
+        "test_unknown_outcomes_are_not_retried",
+        "test_timeout_after_send_on_a_resting_limit",
+        "test_timeout_after_send_on_close_position",
+        "test_missing_order_lookup_returns_none",
+        "test_stale_lookup_none_must_be_rechecked",
+        "test_order_lookup_by_venue_id_finds_the_placed_order",
+        "test_cancel_of_a_terminal_order_returns_its_final_state",
+        "test_cancel_all_returns_every_order_that_was_open",
+        "test_close_position_closes_the_open_size_without_flipping",
+        "test_close_position_can_be_partial_and_hedge_sides_stay_separate",
+        "test_reduce_only_that_does_not_reduce_is_rejected",
+        "test_open_orders_fills_and_positions_are_complete",
+        "test_returned_numbers_are_decimals",
+        "test_private_stream_reports_activity_and_a_gap",
+        "test_dropped_events_stream_still_shows_the_fill",
+        "test_aclose_blocks_later_calls_and_can_be_repeated",
+        "test_accounts_stay_isolated_under_concurrent_orders",
+        "test_one_account_trades_while_the_other_is_delayed",
+        "test_a_fault_for_one_account_does_not_affect_the_other",
+        "test_insufficient_margin_creates_nothing",
+        "test_take_profit_on_the_intent_follows_the_venue_style",
+        "test_post_only_cross_is_rejected",
+    }
+)
+
+
+def skips_because_read_only(read_only: bool, places_or_cancels: bool) -> bool:
+    """Skip a place, cancel, or close test only when the adapter is read-only."""
+    return places_or_cancels and read_only is True
+
 
 @pytest.fixture(params=HARNESSES, ids=[name for name, _build in HARNESSES])
 def harness(request: pytest.FixtureRequest) -> ContractHarness:
@@ -82,6 +138,18 @@ def _skip_when_faults_are_unavailable(
     marked = request.node.get_closest_marker("needs_faults") is not None
     if marked and harness.fault_injector is None:
         pytest.skip("this adapter cannot simulate faults")
+
+
+@pytest.fixture(autouse=True)
+def _skip_trading_when_read_only(
+    request: pytest.FixtureRequest,
+    harness: ContractHarness,
+) -> None:
+    name = request.node.originalname or request.node.name
+    if name not in _TRADING_TESTS:
+        return
+    if skips_because_read_only(harness.make_adapter().capabilities.read_only, True):
+        pytest.skip("read-only adapter does not place, cancel, or close")
 
 
 def _since() -> datetime:
@@ -229,6 +297,8 @@ async def _call(
         await adapter.get_open_orders(session)
     elif operation == "get_order_by_client_id":
         await adapter.get_order_by_client_id(session, instrument, "missing")
+    elif operation == "get_order_by_venue_id":
+        await adapter.get_order_by_venue_id(session, instrument, "missing-venue-id")
     elif operation == "get_fills":
         await adapter.get_fills(session, _since())
     elif operation == "get_funding_payments":
@@ -347,6 +417,11 @@ async def test_public_methods_raise_only_trading_errors(
     kind that the harness supports and check the exception type).
     """
     injector = _faults(harness)
+    if skips_because_read_only(
+        harness.make_adapter().capabilities.read_only,
+        operation in _TRADING_OPERATIONS,
+    ):
+        pytest.skip("read-only adapter does not place, cancel, or close")
     if kind not in injector.supported_kinds(operation):
         pytest.skip(f"{operation} does not support fault kind {kind}")
     adapter, session, instrument = _ready(harness)
@@ -713,7 +788,9 @@ async def test_open_orders_fills_and_positions_are_complete(harness: ContractHar
     fills = await adapter.get_fills(session, _since())
     by_client: dict[str, list[Decimal]] = {}
     for fill in fills:
-        by_client.setdefault(fill.client_order_id, []).append(fill.quantity)
+        client_id = fill.client_order_id
+        assert client_id is not None
+        by_client.setdefault(client_id, []).append(fill.quantity)
     assert by_client == {"filled": [full], "partial": [half]}
     positions = await adapter.get_positions(session)
     assert len(positions) == 1
@@ -1075,3 +1152,228 @@ async def test_post_only_cross_is_rejected(harness: ContractHarness) -> None:
         )
     assert await adapter.get_order_by_client_id(session, instrument, "cross") is None
     assert await adapter.get_positions(session) == []
+
+
+async def test_order_lookup_by_venue_id_finds_the_placed_order(
+    harness: ContractHarness,
+) -> None:
+    """get_order_by_venue_id returns the placed order, and each fill carries that id."""
+    adapter, session, instrument = _ready(harness)
+    placed = await adapter.place_order(session, _intent(instrument, "by-venue"))
+    assert placed.exchange_order_id is not None
+    found = await adapter.get_order_by_venue_id(session, instrument, placed.exchange_order_id)
+    assert found is not None
+    assert found.exchange_order_id == placed.exchange_order_id
+    assert found.client_order_id == "by-venue"
+    fills = [
+        fill
+        for fill in await adapter.get_fills(session, _since())
+        if fill.client_order_id == "by-venue"
+    ]
+    assert fills
+    assert {fill.exchange_order_id for fill in fills} == {placed.exchange_order_id}
+
+
+async def test_missing_venue_order_lookup_returns_none(harness: ContractHarness) -> None:
+    """None means the venue reports no such order. It is not proof the order was not placed."""
+    adapter, session, instrument = _ready(harness)
+    assert await adapter.get_order_by_venue_id(session, instrument, "missing-venue-id") is None
+
+
+def test_read_only_false_cannot_skip_trading_tests(harness: ContractHarness) -> None:
+    """A harness that is not read-only still runs place, cancel, and close tests."""
+    read_only = harness.make_adapter().capabilities.read_only
+    assert read_only is False
+    assert skips_because_read_only(read_only, True) is False
+
+
+class _ReadOnlyStub(ExchangeAdapter):
+    """Test-only adapter. It does not trade and it does not invent market data."""
+
+    @property
+    def exchange_code(self) -> str:
+        return "readonly"
+
+    @property
+    def capabilities(self) -> ExchangeCapabilities:
+        return ExchangeCapabilities.model_validate(
+            {
+                "exchange_code": "readonly",
+                "supported_order_types": [OrderType.LIMIT],
+                "supported_time_in_force": [TimeInForce.GTC],
+                "supports_reduce_only": False,
+                "supports_post_only": False,
+                "tp_sl_style": TpSlStyle.NONE,
+                "position_modes": [PositionMode.ONE_WAY],
+                "margin_modes": [MarginMode.CROSS],
+                "supports_leverage_per_side": False,
+                "supports_client_order_id": True,
+                "supports_order_lookup_by_client_id": True,
+                "max_orders_per_batch": 1,
+                "has_testnet": True,
+                "market_order_style": MarketOrderStyle.NATIVE_MARKET,
+                "enforce_price_tick_in_engine": True,
+                "credential_style": CredentialStyle.AGENT_WALLET,
+                "withdrawal_permission_detectable": False,
+                "requires_kyc_for_trading": False,
+                "read_only": True,
+                "matrix_reviewed_on": "2020-01-15",
+                "notes": "test-only read-only stub",
+            }
+        )
+
+    @property
+    def rate_limits(self) -> RateLimitConfig:
+        return RateLimitConfig(policies=[], default_request_weights={})
+
+    async def validate_credentials(self, session: AdapterSession) -> CredentialCheck:
+        raise NotSupported("validate_credentials")
+
+    async def ping(self, session: AdapterSession) -> None:
+        return None
+
+    async def list_instruments(self, session: AdapterSession) -> list[Instrument]:
+        return []
+
+    async def get_balances(self, session: AdapterSession) -> list[Balance]:
+        return []
+
+    async def get_positions(self, session: AdapterSession) -> list[Position]:
+        return []
+
+    async def get_open_orders(self, session: AdapterSession) -> list[ExchangeOrder]:
+        return []
+
+    async def get_order_by_client_id(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        client_order_id: str,
+    ) -> ExchangeOrder | None:
+        return None
+
+    async def get_order_by_venue_id(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        venue_order_id: str,
+    ) -> ExchangeOrder | None:
+        return None
+
+    async def get_fills(self, session: AdapterSession, since: datetime) -> list[Fill]:
+        return []
+
+    async def get_funding_payments(
+        self,
+        session: AdapterSession,
+        since: datetime,
+    ) -> list[FundingPayment]:
+        return []
+
+    async def place_order(self, session: AdapterSession, intent: OrderIntent) -> ExchangeOrder:
+        raise NotSupported("place_order")
+
+    async def cancel_order(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        client_order_id: str,
+    ) -> ExchangeOrder:
+        raise NotSupported("cancel_order")
+
+    async def cancel_all(
+        self,
+        session: AdapterSession,
+        instrument: Instrument | None,
+    ) -> list[ExchangeOrder]:
+        raise NotSupported("cancel_all")
+
+    async def close_position(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        quantity: Decimal | None,
+        client_order_id: str,
+        position_side: PositionSide | None = None,
+    ) -> ExchangeOrder:
+        raise NotSupported("close_position")
+
+    async def set_leverage(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        leverage: int,
+        margin_mode: MarginMode,
+    ) -> None:
+        raise NotSupported("set_leverage")
+
+    async def set_tp_sl(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        take_profit: Decimal | None,
+        stop_loss: Decimal | None,
+        tp_client_order_id: str | None = None,
+        sl_client_order_id: str | None = None,
+    ) -> list[ExchangeOrder]:
+        raise NotSupported("set_tp_sl")
+
+    async def subscribe_private(self, session: AdapterSession) -> AsyncIterator[AccountEvent]:
+        if False:
+            yield  # pragma: no cover
+
+    async def aclose(self) -> None:
+        return None
+
+    def map_error(self, exc: Exception) -> TradingError:
+        if isinstance(exc, TradingError):
+            return exc
+        return TradingError("unrecognised exchange failure")
+
+
+async def test_read_only_stub_writes_raise_not_supported() -> None:
+    """A read-only adapter refuses every write, and only those tests are skipped."""
+    adapter = _ReadOnlyStub()
+    assert adapter.capabilities.read_only is True
+    assert skips_because_read_only(adapter.capabilities.read_only, True) is True
+    assert skips_because_read_only(adapter.capabilities.read_only, False) is False
+    session = AdapterSession(
+        account_ref="acct-1",
+        exchange_code="readonly",
+        environment=ExchangeEnvironment.TESTNET,
+        secrets={},
+    )
+    instrument = Instrument.model_validate(
+        {
+            "canonical_symbol": "BTC-USD",
+            "exchange_code": "readonly",
+            "venue_symbol": "BTC",
+            "tick_size": "0.1",
+            "lot_size": "0.001",
+            "min_notional": "0",
+            "max_leverage": 5,
+            "contract_multiplier": "1",
+            "margin_asset": "USDC",
+            "api_tradable": True,
+        }
+    )
+    intent = _intent(instrument, "not-sent")
+
+    async def _expect(operation: str, call: Awaitable[object]) -> None:
+        with pytest.raises(NotSupported) as caught:
+            await call
+        assert caught.value.operation == operation
+        assert caught.value.message == f"{operation} is not supported"
+
+    await _expect("place_order", adapter.place_order(session, intent))
+    await _expect("cancel_order", adapter.cancel_order(session, instrument, "not-sent"))
+    await _expect("cancel_all", adapter.cancel_all(session, instrument))
+    await _expect(
+        "close_position",
+        adapter.close_position(session, instrument, None, "not-sent"),
+    )
+    await _expect(
+        "set_leverage",
+        adapter.set_leverage(session, instrument, 2, MarginMode.CROSS),
+    )
+    await _expect("set_tp_sl", adapter.set_tp_sl(session, instrument, None, None))

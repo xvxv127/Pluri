@@ -338,16 +338,21 @@ class FakeExchangeAdapter(ExchangeAdapter):
         fault = self._plan.take("get_order_by_client_id", session.account_ref)
         await self._immediate(fault)
         order = account.orders.get(client_order_id)
-        if order is not None and instrument.canonical_symbol != order.instrument.canonical_symbol:
-            raise ValidationFailed("simulated order is for a different instrument")
-        if fault is not None and fault.kind is FaultKind.STALE_LOOKUP:
-            account.stale_left += fault.stale_lookups
-        if order is None:
-            return None
-        if account.stale_left > 0:
-            account.stale_left -= 1
-            return None
-        return self._order_view(order)
+        return self._finish_lookup(account, instrument, fault, order)
+
+    @_translate
+    async def get_order_by_venue_id(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        venue_order_id: str,
+    ) -> ExchangeOrder | None:
+        self._require_session(session)
+        account = self._account(session)
+        fault = self._plan.take("get_order_by_venue_id", session.account_ref)
+        await self._immediate(fault)
+        order = self._order_for_venue_id(account, venue_order_id)
+        return self._finish_lookup(account, instrument, fault, order)
 
     @_translate
     async def get_fills(self, session: AdapterSession, since: datetime) -> list[Fill]:
@@ -817,6 +822,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
         fill = Fill.model_validate(
             {
                 "exchange_trade_id": f"FAKE-t{account.trade_seq}",
+                "exchange_order_id": order.exchange_order_id,
                 "client_order_id": order.client_order_id,
                 "price": price,
                 "quantity": qty,
@@ -1044,6 +1050,36 @@ class FakeExchangeAdapter(ExchangeAdapter):
         if pos.side is PositionSide.LONG:
             return (mark - pos.entry) * pos.size * mult
         return (pos.entry - mark) * pos.size * mult
+
+    def _order_for_venue_id(self, account: _Account, venue_order_id: str) -> _Order | None:
+        found = [
+            order
+            for order in account.orders.values()
+            if order.exchange_order_id == venue_order_id and venue_order_id != ""
+        ]
+        if len(found) > 1:
+            raise ValidationFailed("simulated venue order id is not unique")
+        if not found:
+            return None
+        return found[0]
+
+    def _finish_lookup(
+        self,
+        account: _Account,
+        instrument: Instrument,
+        fault: Fault | None,
+        order: _Order | None,
+    ) -> ExchangeOrder | None:
+        if order is not None and instrument.canonical_symbol != order.instrument.canonical_symbol:
+            raise ValidationFailed("simulated order is for a different instrument")
+        if fault is not None and fault.kind is FaultKind.STALE_LOOKUP:
+            account.stale_left += fault.stale_lookups
+        if order is None:
+            return None
+        if account.stale_left > 0:
+            account.stale_left -= 1
+            return None
+        return self._order_view(order)
 
     def _order_view(self, order: _Order) -> ExchangeOrder:
         return ExchangeOrder.model_validate(

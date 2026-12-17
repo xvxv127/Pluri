@@ -5,7 +5,7 @@ Supported kinds, also enforced by FaultPlan.arm:
 - validate_credentials, ping, list_instruments, get_balances, get_positions,
   get_open_orders, get_fills, get_funding_payments: DELAY, REJECT,
   RATE_LIMITED, EXCHANGE_DOWN, AUTH_FAILED, TIMEOUT_BEFORE_SEND.
-- get_order_by_client_id: those, plus STALE_LOOKUP.
+- get_order_by_client_id, get_order_by_venue_id: those, plus STALE_LOOKUP.
 - place_order, close_position: those, plus TIMEOUT_AFTER_SEND and PARTIAL_FILL.
 - cancel_order: those, plus TIMEOUT_AFTER_SEND and FILL_BEFORE_CANCEL_RACE.
 - cancel_all, set_leverage, set_tp_sl: those, plus TIMEOUT_AFTER_SEND.
@@ -78,8 +78,8 @@ class Fault:
     consecutive matching calls fire from there. None keeps firing until the
     plan is cleared. account_ref limits the count to one account.
 
-    STALE_LOOKUP is a deliberate hazard for engine tests: get_order_by_client_id
-    returns None for the next stale_lookups lookups even though the order exists.
+    STALE_LOOKUP is a deliberate hazard for engine tests: order lookup returns
+    None for the next stale_lookups lookups even though the order exists.
     """
 
     kind: FaultKind
@@ -129,6 +129,7 @@ SUPPORTED_KINDS: dict[str, frozenset[FaultKind]] = {
     "get_fills": _COMMON_KINDS,
     "get_funding_payments": _COMMON_KINDS,
     "get_order_by_client_id": _COMMON_KINDS | frozenset({FaultKind.STALE_LOOKUP}),
+    "get_order_by_venue_id": _COMMON_KINDS | frozenset({FaultKind.STALE_LOOKUP}),
     "place_order": _COMMON_KINDS
     | frozenset({FaultKind.TIMEOUT_AFTER_SEND, FaultKind.PARTIAL_FILL}),
     "close_position": _COMMON_KINDS

@@ -231,6 +231,7 @@ def test_supported_kinds_follows_the_table() -> None:
     assert plan.supported_kinds() == every
     assert plan.supported_kinds("ping") == SUPPORTED_KINDS["ping"]
     assert FaultKind.STALE_LOOKUP in plan.supported_kinds("get_order_by_client_id")
+    assert FaultKind.STALE_LOOKUP in plan.supported_kinds("get_order_by_venue_id")
     assert FaultKind.STALE_LOOKUP not in plan.supported_kinds("ping")
     assert plan.supported_kinds("not-an-operation") == frozenset()
 

@@ -105,7 +105,8 @@ class OrderIntent(DomainModel):
 
 class ExchangeOrder(DomainModel):
     exchange_order_id: Text | None = None
-    client_order_id: ShortId
+    # None when the venue order was not placed by Pluri and has no client id.
+    client_order_id: ShortId | None = None
     status: OrderStatus
     quantity: PositiveDecimal
     filled_quantity: NonNegativeDecimal
@@ -123,7 +124,10 @@ class ExchangeOrder(DomainModel):
 
 class Fill(DomainModel):
     exchange_trade_id: ShortId
-    client_order_id: ShortId
+    # The venue's own order id, so a fill can be matched without a client id.
+    exchange_order_id: Text
+    # None when the fill's order was not placed by Pluri and has no client id.
+    client_order_id: ShortId | None = None
     price: PositiveDecimal
     quantity: PositiveDecimal
     # Fee may be negative when the venue pays a maker rebate.
