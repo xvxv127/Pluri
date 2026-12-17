@@ -184,6 +184,83 @@ def test_invalid_master_address_is_not_echoed(monkeypatch: pytest.MonkeyPatch) -
     assert leaked not in f"{caught.value} {caught.value!r}"
 
 
+def test_valid_json_of_any_type_is_stored_unchanged() -> None:
+    module = _script()
+    string_payload, string_wrapped = module.interpret_response(200, b'"default"')
+    assert string_payload == "default"
+    assert string_wrapped is False
+    list_payload, list_wrapped = module.interpret_response(200, b"[1, 2]")
+    assert list_payload == [1, 2]
+    assert list_wrapped is False
+    object_payload, object_wrapped = module.interpret_response(200, b'{"coin": "BTC"}')
+    assert object_payload == {"coin": "BTC"}
+    assert object_wrapped is False
+    null_payload, null_wrapped = module.interpret_response(200, b"null")
+    assert null_payload is None
+    assert null_wrapped is False
+
+
+def test_plain_text_and_errors_are_wrapped() -> None:
+    module = _script()
+    text_payload, text_wrapped = module.interpret_response(200, b"not json")
+    assert text_wrapped is True
+    assert text_payload == {"http_status": 200, "body": "not json", "not_json": True}
+    error_payload, error_wrapped = module.interpret_response(500, b'{"error": "no"}')
+    assert error_wrapped is True
+    assert error_payload == {"http_status": 500, "body": {"error": "no"}}
+    assert "not_json" not in error_payload
+
+
+def test_raw_file_keeps_exact_200_bytes_and_writes_wrappers(tmp_path: Path) -> None:
+    module = _script()
+    raw = b'"default"\n'
+    payload, wrapped = module.interpret_response(200, raw)
+    exact = tmp_path / "exact.json"
+    module._write_raw(exact, raw, payload, wrapped)
+    assert exact.read_bytes() == raw
+    text_payload, text_wrapped = module.interpret_response(200, b"not json")
+    wrapped_path = tmp_path / "wrapped.json"
+    module._write_raw(wrapped_path, b"not json", text_payload, text_wrapped)
+    assert json.loads(wrapped_path.read_text(encoding="utf-8"))["not_json"] is True
+
+
+def test_item_count_follows_the_stored_shape() -> None:
+    module = _script()
+    assert module.item_count([1, 2, 3]) == 3
+    assert module.item_count({"http_status": 500, "body": [1, 2]}) == 0
+    assert module.item_count({"coin": "BTC"}) == 1
+    assert module.item_count("default") == 1
+    assert module.item_count(None) == 0
+
+
+def test_manifest_entry_records_whether_the_response_was_wrapped() -> None:
+    module = _script()
+    entry = module.manifest_entry(
+        "userAbstraction",
+        {"type": "userAbstraction", "user": "0x" + ("1" * 40)},
+        200,
+        "2026-12-17T00:00:00+00:00",
+        "default",
+        False,
+    )
+    assert entry["wrapped"] is False
+    assert entry["item_count"] == 1
+    assert entry["file"] == "userAbstraction.json"
+
+
+def test_guard_runs_before_sanitized_files_are_written(tmp_path: Path) -> None:
+    module = _script()
+    leaked = json.dumps(_MASTER)
+    with pytest.raises(module.SanitizedOutputRefused) as caught:
+        module.write_sanitized_capture(tmp_path, [("userAbstraction", leaked)], "{}\n", _MASTER)
+    assert list(tmp_path.iterdir()) == []
+    assert _MASTER.lower() not in str(caught.value).lower()
+    safe = tmp_path / "safe"
+    module.write_sanitized_capture(safe, [("userAbstraction", '"default"\n')], "{}\n", _MASTER)
+    assert (safe / "userAbstraction.json").is_file()
+    assert (safe / "manifest.json").is_file()
+
+
 def test_capture_script_does_not_name_the_private_key() -> None:
     text = _SCRIPT.read_text(encoding="utf-8")
     assert "HL_TESTNET_AGENT_PRIVATE_KEY" not in text
