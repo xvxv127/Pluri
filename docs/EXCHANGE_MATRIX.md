@@ -94,6 +94,8 @@ These methods are deliberately missing and raise `NotSupported`: `validate_crede
 
 `unknownOid` is returned as no order. Any other unresolved venue state is returned as status `UNKNOWN` with the venue text in `raw_status`. Neither result proves an order was never placed.
 
+OrderType must be extended to cover trigger orders before the placement work; until then accounts with trigger orders cannot be read by this adapter.
+
 ## How to use this file
 
 - Before building any adapter feature, find its row. If it says VERIFY, confirm it first and update the row with the date and source.

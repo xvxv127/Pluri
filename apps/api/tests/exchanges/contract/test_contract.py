@@ -309,7 +309,7 @@ async def _call(
     elif operation == "get_order_by_client_id":
         await adapter.get_order_by_client_id(session, instrument, "missing")
     elif operation == "get_order_by_venue_id":
-        await adapter.get_order_by_venue_id(session, instrument, "missing-venue-id")
+        await adapter.get_order_by_venue_id(session, instrument, "9000000000001")
     elif operation == "get_fills":
         await adapter.get_fills(session, _since())
     elif operation == "get_funding_payments":
@@ -1245,7 +1245,7 @@ async def test_order_lookup_by_venue_id_finds_the_placed_order(
 async def test_missing_venue_order_lookup_returns_none(harness: ContractHarness) -> None:
     """None means the venue reports no such order. It is not proof the order was not placed."""
     adapter, session, instrument = _ready(harness)
-    assert await adapter.get_order_by_venue_id(session, instrument, "missing-venue-id") is None
+    assert await adapter.get_order_by_venue_id(session, instrument, "9000000000001") is None
 
 
 def test_read_only_false_cannot_skip_trading_tests(harness: ContractHarness) -> None:

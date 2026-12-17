@@ -1,8 +1,8 @@
 """Read-only Hyperliquid adapter. It holds no private key and places no orders."""
 
 import asyncio
-from collections.abc import AsyncIterator
-from datetime import datetime, timedelta
+from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Protocol
 
@@ -54,7 +54,19 @@ from pluri_api.exchanges.hyperliquid.instruments import parse_universe
 from pluri_api.exchanges.rate_limits import RateLimitConfig, RateLimitPolicy
 from pluri_api.exchanges.session import AdapterSession
 
+# VERIFY: docs/EXCHANGE_MATRIX.md does not record these sizes. The numbers are the
+# fallback until the official info-endpoint page is checked.
+_USER_FILLS_BY_TIME_PAGE_SIZE = 2000
+_USER_FILLS_BY_TIME_MAX_ROWS = 10_000
+_USER_FUNDING_PAGE_SIZE = 500
+# No total is recorded for userFunding, so this adapter applies no total cap there.
+_USER_FUNDING_MAX_ROWS: int | None = None
+_HISTORY_LIMITS: dict[str, tuple[int, int | None]] = {
+    "userFillsByTime": (_USER_FILLS_BY_TIME_PAGE_SIZE, _USER_FILLS_BY_TIME_MAX_ROWS),
+    "userFunding": (_USER_FUNDING_PAGE_SIZE, _USER_FUNDING_MAX_ROWS),
+}
 _MAX_HISTORY_PAGES = 20
+_ACCOUNT_MODE_TTL = timedelta(seconds=60)
 _ACCOUNT_MODE_MESSAGE = "account mode is not supported yet"
 _ORDER_TYPES = {"Limit": OrderType.LIMIT, "Market": OrderType.MARKET}
 _TIME_IN_FORCE = {"Gtc": TimeInForce.GTC, "Ioc": TimeInForce.IOC, "Alo": TimeInForce.ALO}
@@ -85,6 +97,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         network: HyperliquidNetwork,
         master_address: str,
         info_client: InfoClient,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not isinstance(network, HyperliquidNetwork):
             raise ValidationFailed("hyperliquid network is not supported")
@@ -96,6 +109,9 @@ class HyperliquidAdapter(ExchangeAdapter):
         self._master_address = master_address
         self._info = info_client
         self._closed = False
+        self._clock = clock if clock is not None else _utc_now
+        # Placement code must bypass this cache.
+        self._unified_until: datetime | None = None
         self._by_coin: dict[str, Instrument] = {}
         self._instruments: list[Instrument] = []
         self._capabilities = _capabilities()
@@ -229,6 +245,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         venue_order_id: str,
     ) -> ExchangeOrder | None:
         self._session(session)
+        oid = _oid_param(venue_order_id)
         await self._require_unified_account()
         parsed = self._parse(
             "orderStatus",
@@ -236,7 +253,7 @@ class HyperliquidAdapter(ExchangeAdapter):
             await self._post(
                 "orderStatus",
                 user=self._master_address,
-                oid=_oid_param(venue_order_id),
+                oid=oid,
             ),
         )
         if parsed.state is VenueOrderState.UNKNOWN_OID:
@@ -264,6 +281,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         self._session(session)
         await self._require_unified_account()
         rows = await self._history("userFillsByTime", since, parse_fills, lambda row: str(row.tid))
+        rows.sort(key=lambda item: (item.time, item.tid))
         instruments = await self._coins([item.coin for item in rows])
         fills: list[Fill] = []
         for item in rows:
@@ -302,6 +320,7 @@ class HyperliquidAdapter(ExchangeAdapter):
             parse_funding,
             lambda row: f"{row.hash}:{row.time.isoformat()}:{row.coin}",
         )
+        rows.sort(key=lambda item: item.time)
         instruments = await self._coins([item.coin for item in rows])
         return [
             self._model(
@@ -400,6 +419,10 @@ class HyperliquidAdapter(ExchangeAdapter):
             raise ValidationFailed("session network does not match the adapter")
 
     async def _require_unified_account(self) -> None:
+        # Placement code must bypass this cache.
+        now = self._clock()
+        if self._unified_until is not None and now < self._unified_until:
+            return
         raw = await self._post("userAbstraction", user=self._master_address)
         try:
             mode = parse_account_abstraction(raw)
@@ -414,7 +437,9 @@ class HyperliquidAdapter(ExchangeAdapter):
                 "hyperliquid userAbstraction response could not be read"
             ) from None
         if mode is not AccountMode.UNIFIED:
+            self._unified_until = None
             raise ValidationFailed(_ACCOUNT_MODE_MESSAGE)
+        self._unified_until = now + _ACCOUNT_MODE_TTL
 
     async def _load_universe(self) -> None:
         raw = await self._post("meta")
@@ -438,21 +463,27 @@ class HyperliquidAdapter(ExchangeAdapter):
         return found
 
     async def _history(self, request_type: str, since: datetime, parser, identity):
+        page_size, max_rows = _HISTORY_LIMITS[request_type]
         start_ms = _millis(since)
         seen: set[str] = set()
         kept: list = []
         for _page in range(_MAX_HISTORY_PAGES):
             try:
-                raw = await self._post(
+                raw = await self._info.post_info(
                     request_type,
                     user=self._master_address,
                     startTime=start_ms,
                 )
             except asyncio.CancelledError:
                 raise
+            except TradingError:
+                raise
             except Exception:
-                raise ExchangeDown(f"hyperliquid {request_type} history is incomplete") from None
+                raise ExchangeDown(
+                    f"hyperliquid {request_type} history is incomplete"
+                ) from None
             rows = self._parse(request_type, parser, raw)
+            raw_count = len(raw) if isinstance(raw, list) else len(rows)
             added = []
             newest: datetime | None = None
             for row in rows:
@@ -463,11 +494,18 @@ class HyperliquidAdapter(ExchangeAdapter):
                 if key not in seen:
                     seen.add(key)
                     added.append(row)
-            if not added:
-                return kept
+            if raw_count >= page_size and not added:
+                raise ExchangeDown(f"hyperliquid {request_type} history is incomplete")
             kept.extend(added)
-            if newest is None:
+            if max_rows is not None and len(kept) >= max_rows:
+                raise ExchangeDown(
+                    f"hyperliquid {request_type} history exceeds what the venue serves "
+                    "for the requested range"
+                )
+            if raw_count < page_size:
                 return kept
+            if newest is None:
+                raise ExchangeDown(f"hyperliquid {request_type} history is incomplete")
             start_ms = _millis(newest)
         raise ExchangeDown(f"hyperliquid {request_type} history is incomplete")
 
@@ -557,16 +595,21 @@ def _flatten(orders: list[VenueOrder]) -> list[VenueOrder]:
     return flat
 
 
-def _oid_param(venue_order_id: str) -> object:
-    if venue_order_id.isdigit():
-        return int(venue_order_id)
-    return venue_order_id
+def _oid_param(venue_order_id: str) -> int:
+    if not isinstance(venue_order_id, str) or not venue_order_id.isdigit():
+        raise ValidationFailed("hyperliquid order id is not a venue order id")
+    return int(venue_order_id)
 
 
 def _millis(value: datetime) -> int:
     if value.tzinfo is None or value.utcoffset() != timedelta(0):
         raise ValidationFailed("timestamp must be timezone-aware UTC")
-    return int(value.timestamp() * 1000)
+    elapsed = value - datetime(1970, 1, 1, tzinfo=UTC)
+    return elapsed // timedelta(milliseconds=1)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 def _coin_label(coin: str) -> str:

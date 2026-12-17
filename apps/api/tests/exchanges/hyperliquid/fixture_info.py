@@ -32,6 +32,7 @@ class FixtureInfo:
         self.fill_pages: list[object] | None = None
         self.funding_pages: list[object] | None = None
         self.fail_after: dict[str, int] = {}
+        self.fail_error: Exception | None = None
         self._fill_page = 0
         self._funding_page = 0
 
@@ -40,6 +41,8 @@ class FixtureInfo:
         seen = sum(1 for name, _values in self.calls if name == request_type)
         limit = self.fail_after.get(request_type)
         if limit is not None and seen > limit:
+            if self.fail_error is not None:
+                raise self.fail_error
             raise RuntimeError("fixture info page failed")
         if request_type == "meta":
             return self.meta

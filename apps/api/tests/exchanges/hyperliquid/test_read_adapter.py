@@ -3,7 +3,7 @@
 import asyncio
 import copy
 import inspect
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -18,9 +18,16 @@ from pluri_api.domain.enums import (
     PositionSide,
     TimeInForce,
 )
-from pluri_api.domain.errors import ExchangeDown, NotSupported, ValidationFailed
+from pluri_api.domain.errors import ExchangeDown, NotSupported, RateLimited, ValidationFailed
 from pluri_api.exchanges.hyperliquid import adapter as adapter_module
-from pluri_api.exchanges.hyperliquid.adapter import HyperliquidAdapter
+from pluri_api.exchanges.hyperliquid.adapter import (
+    _USER_FILLS_BY_TIME_MAX_ROWS,
+    _USER_FILLS_BY_TIME_PAGE_SIZE,
+    _USER_FUNDING_MAX_ROWS,
+    _USER_FUNDING_PAGE_SIZE,
+    HyperliquidAdapter,
+    _millis,
+)
 from pluri_api.exchanges.hyperliquid.info_client import HyperliquidNetwork
 from pluri_api.exchanges.hyperliquid.instruments import parse_universe
 from pluri_api.exchanges.session import AdapterSession
@@ -135,7 +142,7 @@ async def test_order_lookup_covers_recorded_states_and_an_unresolved_status() ->
     body = triggered["order"]
     assert isinstance(body, dict)
     body["status"] = "triggered"
-    info.order_status["67322170136-other"] = triggered
+    info.order_status["67322170199"] = triggered
     canceled = copy.deepcopy(info.order_status["67322170136"])
     assert isinstance(canceled, dict)
     canceled_body = canceled["order"]
@@ -164,11 +171,11 @@ async def test_order_lookup_covers_recorded_states_and_an_unresolved_status() ->
     assert filled.time_in_force is None
     assert filled.order_side is OrderSide.SELL
     assert filled.client_order_id is None
-    other = await adapter.get_order_by_venue_id(session, btc, "67322170136-other")
+    other = await adapter.get_order_by_venue_id(session, btc, "67322170199")
     assert other is not None
     assert other.status is OrderStatus.UNKNOWN
     assert other.raw_status == "triggered"
-    assert await adapter.get_order_by_venue_id(session, btc, "missing-venue-id") is None
+    assert await adapter.get_order_by_venue_id(session, btc, "9000000000001") is None
     cancelled = await adapter.get_order_by_venue_id(session, btc, "80")
     assert cancelled is not None
     assert cancelled.status is OrderStatus.CANCELLED
@@ -208,11 +215,16 @@ async def test_non_unified_account_mode_is_rejected() -> None:
     assert caught.value.message == "account mode is not supported yet"
 
 
-async def test_fills_page_until_no_new_trade_ids() -> None:
+def _full_fill_page(tid: int, when: int) -> list[dict[str, object]]:
+    """A venue page of the recorded fill page size. Repeated rows share one trade id."""
+    return [_fill(tid, when)] * _USER_FILLS_BY_TIME_PAGE_SIZE
+
+
+async def test_a_short_fill_page_is_the_last_page() -> None:
     info = FixtureInfo()
     info.fill_pages = [
-        [_fill(1, 1_000), _fill(2, 2_000)],
-        [_fill(2, 2_000)],
+        [_fill(2, 2_000), _fill(1, 1_000)],
+        [_fill(3, 3_000)],
     ]
     adapter, client = _adapter(info)
     fills = await adapter.get_fills(_session(), datetime(1970, 1, 1, tzinfo=UTC))
@@ -220,28 +232,71 @@ async def test_fills_page_until_no_new_trade_ids() -> None:
     assert fills[0].is_maker is True
     assert fills[0].client_order_id is None
     assert fills[0].order_side is OrderSide.BUY
-    assert sum(1 for name, _values in client.calls if name == "userFillsByTime") == 2
+    assert sum(1 for name, _values in client.calls if name == "userFillsByTime") == 1
 
 
-async def test_fill_page_cap_does_not_return_a_partial_list() -> None:
+async def test_a_full_page_of_identical_timestamps_is_incomplete() -> None:
     info = FixtureInfo()
-    info.fill_pages = [[_fill(index + 1, 1_000 + index)] for index in range(25)]
+    stuck = [_fill(index + 1, 5_000) for index in range(_USER_FILLS_BY_TIME_PAGE_SIZE)]
+    info.fill_pages = [stuck, stuck]
     adapter, _client = _adapter(info)
     with pytest.raises(ExchangeDown) as caught:
         await adapter.get_fills(_session(), datetime(1970, 1, 1, tzinfo=UTC))
     assert caught.value.message == "hyperliquid userFillsByTime history is incomplete"
+
+
+async def test_fill_history_over_the_venue_maximum_is_not_returned() -> None:
+    info = FixtureInfo()
+    page_count = _USER_FILLS_BY_TIME_MAX_ROWS // _USER_FILLS_BY_TIME_PAGE_SIZE
+    info.fill_pages = [
+        [
+            _fill(page * _USER_FILLS_BY_TIME_PAGE_SIZE + offset + 1, page * 10 + offset)
+            for offset in range(_USER_FILLS_BY_TIME_PAGE_SIZE)
+        ]
+        for page in range(page_count)
+    ]
+    adapter, client = _adapter(info)
+    with pytest.raises(ExchangeDown) as caught:
+        await adapter.get_fills(_session(), datetime(1970, 1, 1, tzinfo=UTC))
+    expected = (
+        "hyperliquid userFillsByTime history exceeds what the venue serves "
+        "for the requested range"
+    )
+    assert caught.value.message == expected
+    assert sum(1 for name, _values in client.calls if name == "userFillsByTime") == page_count
+
+
+async def test_fill_page_cap_does_not_return_a_partial_list() -> None:
+    info = FixtureInfo()
+    info.fill_pages = [_full_fill_page(index + 1, 1_000 + index) for index in range(20)]
+    adapter, client = _adapter(info)
+    with pytest.raises(ExchangeDown) as caught:
+        await adapter.get_fills(_session(), datetime(1970, 1, 1, tzinfo=UTC))
+    assert caught.value.message == "hyperliquid userFillsByTime history is incomplete"
     assert "1" not in caught.value.message
+    assert sum(1 for name, _values in client.calls if name == "userFillsByTime") == 20
 
 
 async def test_a_failing_fill_page_does_not_return_earlier_rows() -> None:
     info = FixtureInfo()
-    info.fill_pages = [[_fill(1, 1_000)], [_fill(2, 2_000)]]
+    info.fill_pages = [_full_fill_page(1, 1_000), [_fill(2, 2_000)]]
     info.fail_after["userFillsByTime"] = 1
     adapter, _client = _adapter(info)
     with pytest.raises(ExchangeDown) as caught:
         await adapter.get_fills(_session(), datetime(1970, 1, 1, tzinfo=UTC))
     assert "page failed" not in caught.value.message
     assert caught.value.message == "hyperliquid userFillsByTime history is incomplete"
+
+
+async def test_rate_limited_history_is_not_rewritten() -> None:
+    info = FixtureInfo()
+    info.fill_pages = [_full_fill_page(1, 1_000), [_fill(2, 2_000)]]
+    info.fail_after["userFillsByTime"] = 1
+    info.fail_error = RateLimited("slow down")
+    adapter, _client = _adapter(info)
+    with pytest.raises(RateLimited) as caught:
+        await adapter.get_fills(_session(), datetime(1970, 1, 1, tzinfo=UTC))
+    assert caught.value.message == "slow down"
 
 
 async def test_one_bad_fill_fails_the_whole_history() -> None:
@@ -336,3 +391,117 @@ async def test_recorded_fills_use_the_fixture_and_ping_is_one_info_call() -> Non
     assert all(fill.client_order_id is None for fill in fills)
     assert all(fill.is_maker is False for fill in fills)
     assert sum(1 for name, _values in info.calls if name == "allMids") == 1
+
+
+def test_history_limits_use_the_recorded_fallback() -> None:
+    assert _USER_FILLS_BY_TIME_PAGE_SIZE == 2000
+    assert _USER_FILLS_BY_TIME_MAX_ROWS == 10_000
+    assert _USER_FUNDING_PAGE_SIZE == 500
+    assert _USER_FUNDING_MAX_ROWS is None
+
+
+def test_millis_uses_integer_arithmetic() -> None:
+    moment = datetime(2024, 1, 2, 3, 4, 5, 123000, tzinfo=UTC)
+    assert _millis(moment) == 1_704_164_645_123
+
+
+async def test_a_non_digit_order_id_is_rejected_before_any_request() -> None:
+    adapter, client = _adapter()
+    session = _session()
+    instrument = (await adapter.list_instruments(session))[0]
+    before = len(client.calls)
+    with pytest.raises(ValidationFailed) as caught:
+        await adapter.get_order_by_venue_id(session, instrument, "0xabc")
+    assert caught.value.message == "hyperliquid order id is not a venue order id"
+    assert "0x" not in caught.value.message
+    assert "abc" not in caught.value.message
+    assert client.calls[before:] == []
+
+
+async def test_unified_account_mode_is_cached_for_sixty_seconds() -> None:
+    class Clock:
+        def __init__(self) -> None:
+            self.now = datetime(2026, 12, 17, tzinfo=UTC)
+
+        def __call__(self) -> datetime:
+            return self.now
+
+    clock = Clock()
+    info = FixtureInfo()
+    adapter = HyperliquidAdapter(HyperliquidNetwork.TESTNET, _ADDRESS, info, clock)
+    session = _session()
+    await adapter.get_balances(session)
+    await adapter.get_positions(session)
+    assert sum(1 for name, _values in info.calls if name == "userAbstraction") == 1
+    clock.now += timedelta(seconds=60)
+    await adapter.get_positions(session)
+    assert sum(1 for name, _values in info.calls if name == "userAbstraction") == 2
+
+
+async def test_a_non_unified_account_mode_is_not_cached() -> None:
+    class Clock:
+        def __init__(self) -> None:
+            self.now = datetime(2026, 12, 17, tzinfo=UTC)
+
+        def __call__(self) -> datetime:
+            return self.now
+
+    clock = Clock()
+    info = FixtureInfo()
+    info.abstraction = "portfolio"
+    adapter = HyperliquidAdapter(HyperliquidNetwork.TESTNET, _ADDRESS, info, clock)
+    session = _session()
+    with pytest.raises(ValidationFailed):
+        await adapter.get_balances(session)
+    clock.now += timedelta(seconds=1)
+    with pytest.raises(ValidationFailed):
+        await adapter.get_balances(session)
+    assert sum(1 for name, _values in info.calls if name == "userAbstraction") == 2
+
+
+async def test_a_trigger_order_cannot_be_read() -> None:
+    info = FixtureInfo()
+    orders = copy.deepcopy(info.open_orders)
+    assert isinstance(orders, list)
+    entry = orders[0]
+    assert isinstance(entry, dict)
+    entry["orderType"] = "Take Profit Market"
+    entry["isTrigger"] = True
+    info.open_orders = orders
+    adapter, _client = _adapter(info)
+    with pytest.raises(ValidationFailed) as caught:
+        await adapter.get_open_orders(_session())
+    assert caught.value.message == "hyperliquid frontendOpenOrders response could not be read"
+    assert "Take Profit" not in caught.value.message
+    assert "Stop" not in caught.value.message
+
+
+def _funding_row(when: int, name: str) -> dict[str, object]:
+    return {
+        "time": when,
+        "hash": name,
+        "delta": {
+            "type": "funding",
+            "coin": "ETH",
+            "usdc": "-0.000111",
+            "szi": "0.0062",
+            "fundingRate": "0.0000125",
+            "nSamples": None,
+        },
+    }
+
+
+async def test_fills_and_funding_are_returned_in_time_order() -> None:
+    info = FixtureInfo()
+    info.fill_pages = [[_fill(10, 5_000), _fill(2, 5_000), _fill(3, 4_000)]]
+    info.funding_pages = [[_funding_row(2_000, "later"), _funding_row(1_000, "earlier")]]
+    adapter, _client = _adapter(info)
+    session = _session()
+    since = datetime(1970, 1, 1, tzinfo=UTC)
+    fills = await adapter.get_fills(session, since)
+    assert [fill.exchange_trade_id for fill in fills] == ["3", "2", "10"]
+    payments = await adapter.get_funding_payments(session, since)
+    assert [payment.timestamp for payment in payments] == [
+        datetime.fromtimestamp(1, UTC),
+        datetime.fromtimestamp(2, UTC),
+    ]
