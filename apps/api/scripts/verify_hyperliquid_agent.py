@@ -5,12 +5,19 @@ sign exchange actions. The only URL it will call is the testnet info endpoint.
 """
 
 import sys
+from pathlib import Path
 
-import httpx
-from eth_account import Account
-from pydantic import ValidationError
+# Dev script only. Lets `python scripts/verify_hyperliquid_agent.py` work from
+# apps/api without PYTHONPATH. The path comes from this file, not the working directory.
+_SRC = Path(__file__).resolve().parents[1] / "src"
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
 
-from pluri_api.settings import HyperliquidTestnetSecrets
+import httpx  # noqa: E402
+from eth_account import Account  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
+
+from pluri_api.settings import HyperliquidTestnetSecrets  # noqa: E402
 
 TESTNET_INFO_URL = "https://api.hyperliquid-testnet.xyz/info"
 ALLOWED_URLS = frozenset({TESTNET_INFO_URL})
@@ -54,9 +61,10 @@ def main() -> None:
     settings = _load_settings()
     derived = _derived_address(settings)
     configured = settings.hl_testnet_agent_address
+    mismatch = derived.lower() != configured.lower()
     print(derived)
     print(configured)
-    print("MATCH" if derived.lower() == configured.lower() else "MISMATCH")
+    print("MISMATCH" if mismatch else "MATCH")
 
     url = TESTNET_INFO_URL
     _require_allowed(url)
@@ -78,6 +86,8 @@ def main() -> None:
         print("agent address appears in the response")
     else:
         print("agent address does not appear in the response")
+    if mismatch:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
