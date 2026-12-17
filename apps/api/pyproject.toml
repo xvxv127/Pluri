@@ -8,6 +8,7 @@ dependencies = [
     "uvicorn",
     "pydantic-settings",
     "httpx",
+    "eth-account",
 ]
 
 [project.optional-dependencies]

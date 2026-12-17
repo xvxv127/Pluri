@@ -16,7 +16,7 @@ py -3.13 -m venv .venv
 3. Install the libraries this project is allowed to use:
 
 ```
-.venv\Scripts\python.exe -m pip install fastapi uvicorn pydantic-settings httpx pytest pytest-asyncio ruff hypothesis
+.venv\Scripts\python.exe -m pip install fastapi uvicorn pydantic-settings httpx eth-account pytest pytest-asyncio ruff hypothesis
 ```
 
 On macOS or Linux, use `.venv/bin/python` instead of `.venv\Scripts\python.exe`.
@@ -65,6 +65,28 @@ From `apps/api`, using this project's virtual environment:
 
 This asks the public Hyperliquid testnet and mainnet info endpoints for market data and saves the answers as test files. It does not send keys or account data. CI never runs it.
 
-## Settings
+## Hyperliquid testnet secrets
 
-`.env.example` lists setting names only. Secrets are never committed. You do not need a `.env` file to run the health check. The browser is allowed to call this API from `http://localhost:3000` unless you change `CORS_ORIGINS`.
+These three values are for the Hyperliquid testnet only. The real values go in `apps/api/.env.local`. They never go in `.env.example` and they are never committed.
+
+From `apps/api`, copy the example file:
+
+```
+copy .env.example .env.local
+```
+
+Then open `.env.local` and fill in:
+
+- `HL_TESTNET_MASTER_ADDRESS`: the testnet master account address.
+- `HL_TESTNET_AGENT_ADDRESS`: the testnet API wallet address that the master account approved.
+- `HL_TESTNET_AGENT_PRIVATE_KEY`: the private key for that testnet API wallet.
+
+Check that the key belongs to the approved address. From `apps/api`:
+
+```
+.venv\Scripts\python.exe scripts\verify_hyperliquid_agent.py
+```
+
+The script does not place orders. It prints the derived address, the approved address, and whether they match, then asks the public testnet info endpoint which API wallets the master account has approved. CI never runs this script, and CI never has the private key.
+
+You do not need `.env.local` to run the health check or the tests. The health check allows the browser at `http://localhost:3000`.
