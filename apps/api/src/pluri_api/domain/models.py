@@ -57,7 +57,9 @@ class Balance(DomainModel):
     asset: Text
     equity: DecimalValue
     # Available margin may be negative when the account is in deficit.
-    available_margin: DecimalValue
+    # None means the venue does not report it reliably; callers needing it must
+    # handle None explicitly, never treat it as zero.
+    available_margin: DecimalValue | None = None
     used_margin: NonNegativeDecimal
 
 
@@ -107,11 +109,26 @@ class ExchangeOrder(DomainModel):
     exchange_order_id: Text | None = None
     # None when the venue order was not placed by Pluri and has no client id.
     client_order_id: ShortId | None = None
+    instrument_symbol: Text
+    order_side: OrderSide
+    order_type: OrderType
+    reduce_only: bool
+    limit_price: PositiveDecimal | None = None
+    # None when the venue did not report a time in force.
+    time_in_force: TimeInForce | None = None
+    created_at: datetime | None = None
     status: OrderStatus
     quantity: PositiveDecimal
     filled_quantity: NonNegativeDecimal
     average_price: PositiveDecimal | None = None
     raw_status: Annotated[str, Field(max_length=128)]
+
+    @field_validator("created_at")
+    @classmethod
+    def created_at_is_utc(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        return _utc_timestamp(value)
 
     @model_validator(mode="after")
     def filled_quantity_matches_status(self) -> "ExchangeOrder":
@@ -128,6 +145,8 @@ class Fill(DomainModel):
     exchange_order_id: Text
     # None when the fill's order was not placed by Pluri and has no client id.
     client_order_id: ShortId | None = None
+    instrument_symbol: Text
+    order_side: OrderSide
     price: PositiveDecimal
     quantity: PositiveDecimal
     # Fee may be negative when the venue pays a maker rebate.

@@ -100,6 +100,20 @@ def test_balance_allows_negative_equity_and_available_margin() -> None:
     assert balance.model_dump(mode="json")["equity"] == "-1.5"
     assert balance.available_margin == Decimal("-1")
     assert balance.used_margin == Decimal("2")
+    missing = Balance.model_validate(
+        {"account_ref": "acct-1", "asset": "USDC", "equity": "10", "used_margin": "0"}
+    )
+    assert missing.available_margin is None
+    with pytest.raises(ValidationError):
+        Balance.model_validate(
+            {
+                "account_ref": "acct-1",
+                "asset": "USDC",
+                "equity": "10",
+                "available_margin": 1.5,
+                "used_margin": "0",
+            }
+        )
     with pytest.raises(ValidationError):
         Balance.model_validate(
             {
@@ -203,112 +217,81 @@ def test_limit_order_requires_a_price_and_market_forbids_one() -> None:
         )
 
 
+def _reported_order(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "instrument_symbol": "BTC-USD",
+        "order_side": "BUY",
+        "order_type": "LIMIT",
+        "reduce_only": False,
+        "client_order_id": "abc123",
+        "status": "OPEN",
+        "quantity": "1",
+        "filled_quantity": "0",
+        "raw_status": "resting",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _reported_fill(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "exchange_trade_id": "t-1",
+        "exchange_order_id": "oid-1",
+        "instrument_symbol": "BTC-USD",
+        "order_side": "BUY",
+        "client_order_id": "abc123",
+        "price": "100",
+        "quantity": "0.01",
+        "fee": "0",
+        "fee_asset": "USDC",
+        "is_maker": False,
+        "timestamp": "2026-12-06T08:00:00Z",
+    }
+    payload.update(overrides)
+    return payload
+
+
 def test_exchange_order_and_fill() -> None:
     order = ExchangeOrder.model_validate(
-        {
-            "exchange_order_id": None,
-            "client_order_id": "abc123",
-            "status": "OPEN",
-            "quantity": "1",
-            "filled_quantity": "0",
-            "average_price": None,
-            "raw_status": "resting",
-        }
+        _reported_order(exchange_order_id=None, average_price=None, limit_price="100")
     )
+    assert order.instrument_symbol == "BTC-USD"
+    assert order.order_side is OrderSide.BUY
+    assert order.limit_price == Decimal("100")
+    assert order.time_in_force is None
+    assert order.created_at is None
     assert order.filled_quantity == Decimal("0")
     assert order.model_dump(mode="json")["filled_quantity"] == "0"
     with pytest.raises(ValidationError):
-        ExchangeOrder.model_validate(
-            {
-                "client_order_id": "abc123",
-                "status": "OPEN",
-                "quantity": "1",
-                "filled_quantity": "-1",
-                "raw_status": "bad",
-            }
-        )
+        ExchangeOrder.model_validate(_reported_order(filled_quantity="-1", raw_status="bad"))
     with pytest.raises(ValidationError):
+        ExchangeOrder.model_validate(_reported_order(filled_quantity=0.5, raw_status="bad"))
+    with pytest.raises(ValidationError, match="timezone-aware UTC"):
         ExchangeOrder.model_validate(
-            {
-                "client_order_id": "abc123",
-                "status": "OPEN",
-                "quantity": "1",
-                "filled_quantity": 0.5,
-                "raw_status": "bad",
-            }
+            _reported_order(created_at=datetime(2026, 12, 6, 8, 0))
         )
 
     fill = Fill.model_validate(
-        {
-            "exchange_trade_id": "t-1",
-            "exchange_order_id": "oid-1",
-            "client_order_id": "abc123",
-            "price": "100.5",
-            "quantity": "0.01",
-            "fee": "0.02",
-            "fee_asset": "USDC",
-            "is_maker": True,
-            "timestamp": "2026-12-06T08:00:00Z",
-        }
+        _reported_fill(price="100.5", fee="0.02", is_maker=True)
     )
     rebate = Fill.model_validate(
-        {
-            "exchange_trade_id": "t-1",
-            "exchange_order_id": "oid-1",
-            "client_order_id": "abc123",
-            "price": "100.5",
-            "quantity": "0.01",
-            "fee": "-0.01",
-            "fee_asset": "USDC",
-            "is_maker": True,
-            "timestamp": "2026-12-06T08:00:00Z",
-        }
+        _reported_fill(price="100.5", fee="-0.01", is_maker=True)
     )
+    assert fill.instrument_symbol == "BTC-USD"
+    assert fill.order_side is OrderSide.BUY
     assert rebate.fee == Decimal("-0.01")
     assert fill.timestamp == datetime(2026, 12, 6, 8, 0, tzinfo=UTC)
     assert fill.model_dump(mode="json")["price"] == "100.5"
     with pytest.raises(ValidationError, match="timezone-aware UTC"):
-        Fill.model_validate(
-            {
-                "exchange_trade_id": "t-1",
-                "exchange_order_id": "oid-1",
-                "client_order_id": "abc123",
-                "price": "100",
-                "quantity": "0.01",
-                "fee": "0",
-                "fee_asset": "USDC",
-                "is_maker": False,
-                "timestamp": "2026-12-06T08:00:00",
-            }
-        )
+        Fill.model_validate(_reported_fill(timestamp="2026-12-06T08:00:00"))
     with pytest.raises(ValidationError, match="timezone-aware UTC"):
         Fill.model_validate(
-            {
-                "exchange_trade_id": "t-1",
-                "exchange_order_id": "oid-1",
-                "client_order_id": "abc123",
-                "price": "100",
-                "quantity": "0.01",
-                "fee": "0",
-                "fee_asset": "USDC",
-                "is_maker": False,
-                "timestamp": datetime(2026, 12, 6, 8, 0, tzinfo=timezone(timedelta(hours=1))),
-            }
+            _reported_fill(
+                timestamp=datetime(2026, 12, 6, 8, 0, tzinfo=timezone(timedelta(hours=1)))
+            )
         )
     with pytest.raises(ValidationError):
-        Fill.model_validate(
-            {
-                "exchange_trade_id": "t-1",
-                "exchange_order_id": "oid-1",
-                "client_order_id": "abc123",
-                "price": "0",
-                "quantity": "0.01",
-                "fee": "0",
-                "fee_asset": "USDC",
-                "is_maker": False,
-                "timestamp": "2026-12-06T08:00:00Z",
-            }
-        )
+        Fill.model_validate(_reported_fill(price="0"))
 
 
 def test_extra_fields_are_rejected() -> None:
@@ -324,19 +307,7 @@ def test_short_ids_reject_bad_values(client_order_id: object) -> None:
     with pytest.raises(ValidationError):
         OrderIntent.model_validate(_intent(client_order_id=client_order_id))
     with pytest.raises(ValidationError):
-        Fill.model_validate(
-            {
-                "exchange_trade_id": client_order_id,
-                "exchange_order_id": "oid-1",
-                "client_order_id": "abc123",
-                "price": "100",
-                "quantity": "0.01",
-                "fee": "0",
-                "fee_asset": "USDC",
-                "is_maker": False,
-                "timestamp": "2026-12-06T08:00:00Z",
-            }
-        )
+        Fill.model_validate(_reported_fill(exchange_trade_id=client_order_id))
 
 
 def test_short_id_accepts_64_characters() -> None:
@@ -346,64 +317,18 @@ def test_short_id_accepts_64_characters() -> None:
 
 def test_reported_orders_and_fills_may_omit_the_client_id() -> None:
     order = ExchangeOrder.model_validate(
-        {
-            "exchange_order_id": "oid-1",
-            "client_order_id": None,
-            "status": "OPEN",
-            "quantity": "1",
-            "filled_quantity": "0",
-            "raw_status": "resting",
-        }
+        _reported_order(exchange_order_id="oid-1", client_order_id=None)
     )
     assert order.client_order_id is None
-    fill = Fill.model_validate(
-        {
-            "exchange_trade_id": "t-1",
-            "exchange_order_id": "oid-1",
-            "client_order_id": None,
-            "price": "100",
-            "quantity": "0.01",
-            "fee": "0",
-            "fee_asset": "USDC",
-            "is_maker": False,
-            "timestamp": "2026-12-06T08:00:00Z",
-        }
-    )
+    fill = Fill.model_validate(_reported_fill(client_order_id=None))
     assert fill.client_order_id is None
     assert fill.exchange_order_id == "oid-1"
     with pytest.raises(ValidationError):
-        ExchangeOrder.model_validate(
-            {
-                "client_order_id": "",
-                "status": "OPEN",
-                "quantity": "1",
-                "filled_quantity": "0",
-                "raw_status": "resting",
-            }
-        )
+        ExchangeOrder.model_validate(_reported_order(client_order_id=""))
     with pytest.raises(ValidationError):
-        ExchangeOrder.model_validate(
-            {
-                "client_order_id": "bad id",
-                "status": "OPEN",
-                "quantity": "1",
-                "filled_quantity": "0",
-                "raw_status": "resting",
-            }
-        )
+        ExchangeOrder.model_validate(_reported_order(client_order_id="bad id"))
     with pytest.raises(ValidationError):
-        Fill.model_validate(
-            {
-                "exchange_trade_id": "t-1",
-                "client_order_id": None,
-                "price": "100",
-                "quantity": "0.01",
-                "fee": "0",
-                "fee_asset": "USDC",
-                "is_maker": False,
-                "timestamp": "2026-12-06T08:00:00Z",
-            }
-        )
+        Fill.model_validate(_reported_fill(client_order_id=None, exchange_order_id=None))
     with pytest.raises(ValidationError):
         OrderIntent.model_validate(_intent(client_order_id=None))
 
@@ -415,42 +340,16 @@ def test_text_over_128_characters_is_rejected() -> None:
 
 def test_exchange_order_filled_quantity_rules() -> None:
     filled = ExchangeOrder.model_validate(
-        {
-            "client_order_id": "abc123",
-            "status": "FILLED",
-            "quantity": "1",
-            "filled_quantity": "1",
-            "raw_status": "done",
-        }
+        _reported_order(status="FILLED", filled_quantity="1", raw_status="done")
     )
     assert filled.status is OrderStatus.FILLED
     with pytest.raises(ValidationError, match="cannot exceed quantity"):
         ExchangeOrder.model_validate(
-            {
-                "client_order_id": "abc123",
-                "status": "OPEN",
-                "quantity": "1",
-                "filled_quantity": "1.1",
-                "raw_status": "bad",
-            }
+            _reported_order(filled_quantity="1.1", raw_status="bad")
         )
     with pytest.raises(ValidationError, match="equal to quantity"):
         ExchangeOrder.model_validate(
-            {
-                "client_order_id": "abc123",
-                "status": "FILLED",
-                "quantity": "1",
-                "filled_quantity": "0.4",
-                "raw_status": "bad",
-            }
+            _reported_order(status="FILLED", filled_quantity="0.4", raw_status="bad")
         )
     with pytest.raises(ValidationError):
-        ExchangeOrder.model_validate(
-            {
-                "client_order_id": "abc123",
-                "status": "OPEN",
-                "quantity": "1",
-                "filled_quantity": "0",
-                "raw_status": "x" * 129,
-            }
-        )
+        ExchangeOrder.model_validate(_reported_order(raw_status="x" * 129))

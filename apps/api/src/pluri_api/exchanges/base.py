@@ -59,6 +59,10 @@ class ExchangeAdapter(ABC):
     id is still a real order. get_order_by_venue_id looks it up by the venue's
     own id. None from either lookup is not proof that an order was not placed.
 
+    A read-only adapter declares capabilities.read_only and raises NotSupported
+    from every write method and from subscribe_private. The trading engine must
+    never send orders to a read-only adapter.
+
     For a venue whose market_order_style is IOC_LIMIT_WITH_SLIPPAGE, the adapter
     derives the protective limit price from live venue data and the intent's
     max_slippage_bps, rounds it per the venue's rules, and raises ValidationFailed
