@@ -2,6 +2,8 @@
 
 Input is already-decoded JSON. No network, no clock, and no adapter wiring.
 Coins stay plain strings. Mapping them to instruments is the adapter's job.
+
+OTHER and UNKNOWN_OID are unresolved. Callers must never treat them as final.
 """
 
 import math
@@ -12,8 +14,6 @@ from enum import StrEnum
 from pluri_api.domain.errors import ValidationFailed
 from pluri_api.domain.models import DomainModel
 from pluri_api.domain.money import parse_decimal
-
-_TERMINAL_STATES = frozenset({"FILLED", "CANCELED", "REJECTED"})
 
 
 class AccountMode(StrEnum):
@@ -38,14 +38,22 @@ class LeverageType(StrEnum):
 
 
 class VenueOrderState(StrEnum):
-    """Mapped order state. UNKNOWN_OID means the id is not on this account."""
+    """Mapped order state.
+
+    OTHER and UNKNOWN_OID are unresolved. Callers must never treat them as final.
+    UNKNOWN_OID means the id is not on this account.
+    """
 
     OPEN = "OPEN"
     PARTIALLY_FILLED = "PARTIALLY_FILLED"
     FILLED = "FILLED"
     CANCELED = "CANCELED"
     REJECTED = "REJECTED"
+    OTHER = "OTHER"
     UNKNOWN_OID = "UNKNOWN_OID"
+
+
+_LIVE_STATES = frozenset({VenueOrderState.OPEN, VenueOrderState.PARTIALLY_FILLED})
 
 
 class TokenBalance(DomainModel):
@@ -66,7 +74,18 @@ class SpotBalances(DomainModel):
     """
 
     balances: tuple[TokenBalance, ...]
-    available_after_maintenance: dict[int, Decimal]
+    available_after_maintenance: tuple[tuple[int, Decimal], ...]
+
+    def amount_for(self, token: int) -> Decimal | None:
+        """Maintenance amount for one token index, or None when it is absent."""
+        if isinstance(token, bool) or not isinstance(token, int):
+            raise ValidationFailed(
+                "spotClearinghouseState.tokenToAvailableAfterMaintenance: expected an integer"
+            )
+        for index, amount in self.available_after_maintenance:
+            if index == token:
+                return amount
+        return None
 
 
 class MarginSummary(DomainModel):
@@ -139,9 +158,14 @@ class VenueOrder(DomainModel):
 
 
 class OrderStatusResult(DomainModel):
-    """A known order plus its mapped state, or an explicit unknown order id."""
+    """A known order plus its mapped state, or an explicit unknown order id.
+
+    raw_status is the exchange's exact string, or None for UNKNOWN_OID.
+    filled_size is the original size minus the remaining size.
+    """
 
     state: VenueOrderState
+    raw_status: str | None = None
     order: VenueOrder | None = None
     status_time: datetime | None = None
     filled_size: Decimal | None = None
@@ -289,12 +313,21 @@ def parse_perp_state(raw: object) -> PerpState:
 
 
 def parse_open_orders(raw: object) -> list[VenueOrder]:
-    """Parse frontendOpenOrders. The thinner openOrders payload is not accepted."""
+    """Parse frontendOpenOrders. The thinner openOrders payload is not accepted.
+
+    A resting order must still have size left. Remaining size zero is refused.
+    """
     rows = _list(raw, "frontendOpenOrders")
-    return [
+    orders = [
         _venue_order(item, f"frontendOpenOrders[{index}]")
         for index, item in enumerate(rows)
     ]
+    for index, order in enumerate(orders):
+        if order.remaining_size <= 0:
+            raise ValidationFailed(
+                f"frontendOpenOrders[{index}].sz: expected a positive remaining size"
+            )
+    return orders
 
 
 def parse_order_status(raw: object) -> OrderStatusResult:
@@ -307,27 +340,25 @@ def parse_order_status(raw: object) -> OrderStatusResult:
         raise ValidationFailed("orderStatus.status: order status is not supported yet")
     body = _object(_required(entry, "order", "orderStatus"), "orderStatus.order")
     order = _venue_order(_required(body, "order", "orderStatus.order"), "orderStatus.order.order")
-    state = _order_state(
+    return _status_result(
         _required(body, "status", "orderStatus.order"),
         order,
         "orderStatus.order.status",
-    )
-    return OrderStatusResult(
-        state=state,
-        order=order,
-        status_time=_millis(
+        _millis(
             _required(body, "statusTimestamp", "orderStatus.order"),
             "orderStatus.order.statusTimestamp",
         ),
-        filled_size=_filled_size(order),
     )
 
 
 def parse_historical_orders(raw: object) -> list[OrderStatusResult]:
-    """One state per oid. A terminal state beats open, even at the same timestamp.
+    """One state per oid. Anything except OPEN or PARTIALLY_FILLED beats a live row.
 
     Rows are a log, not a unique list. Market orders repeat an oid with the
     same statusTimestamp, so timestamps are never used to order those rows.
+    Among the rows that beat a live row, the latest statusTimestamp wins.
+    Two different such states at the same timestamp are an error.
+    OTHER beats a live row, but it is unresolved and must not be treated as final.
     Newest winning timestamp first. Equal timestamps use the higher oid.
     """
     rows = _list(raw, "historicalOrders")
@@ -379,14 +410,17 @@ def parse_rate_limit(raw: object) -> RateLimit:
         requests_used=_whole(
             _required(entry, "nRequestsUsed", "userRateLimit"),
             "userRateLimit.nRequestsUsed",
+            minimum=0,
         ),
         requests_cap=_whole(
             _required(entry, "nRequestsCap", "userRateLimit"),
             "userRateLimit.nRequestsCap",
+            minimum=0,
         ),
         requests_surplus=_whole(
             _required(entry, "nRequestsSurplus", "userRateLimit"),
             "userRateLimit.nRequestsSurplus",
+            minimum=0,
         ),
     )
 
@@ -436,26 +470,28 @@ def _token_balance(raw: object, path: str) -> TokenBalance:
     entry = _object(raw, path)
     return TokenBalance(
         coin=_text(_required(entry, "coin", path), f"{path}.coin"),
-        token_index=_whole(_required(entry, "token", path), f"{path}.token"),
+        token_index=_whole(_required(entry, "token", path), f"{path}.token", minimum=0),
         total=_decimal(_required(entry, "total", path), f"{path}.total"),
         hold=_decimal(_required(entry, "hold", path), f"{path}.hold"),
         entry_ntl=_decimal(_required(entry, "entryNtl", path), f"{path}.entryNtl"),
     )
 
 
-def _available_after_maintenance(raw: object) -> dict[int, Decimal]:
+def _available_after_maintenance(raw: object) -> tuple[tuple[int, Decimal], ...]:
     rows = _list(raw, "spotClearinghouseState.tokenToAvailableAfterMaintenance")
-    found: dict[int, Decimal] = {}
+    found: list[tuple[int, Decimal]] = []
+    seen: set[int] = set()
     for index, item in enumerate(rows):
         path = f"spotClearinghouseState.tokenToAvailableAfterMaintenance[{index}]"
         pair = _list(item, path)
         if len(pair) != 2:
             raise ValidationFailed(f"{path}: expected a token and an amount")
-        token = _whole(pair[0], f"{path}[0]")
-        if token in found:
+        token = _whole(pair[0], f"{path}[0]", minimum=0)
+        if token in seen:
             raise ValidationFailed(f"{path}: repeated token")
-        found[token] = _decimal(pair[1], f"{path}[1]")
-    return found
+        seen.add(token)
+        found.append((token, _decimal(pair[1], f"{path}[1]")))
+    return tuple(found)
 
 
 def _margin_summary(raw: object, path: str) -> MarginSummary:
@@ -479,56 +515,72 @@ def _perp_position(raw: object, path: str) -> PerpPosition | None:
     position = _object(_required(entry, "position", path), f"{path}.position")
     prefix = f"{path}.position"
     szi = _decimal(_required(position, "szi", prefix), f"{prefix}.szi")
-    if szi == 0:
-        return None
     leverage = _object(_required(position, "leverage", prefix), f"{prefix}.leverage")
     funding = _object(_required(position, "cumFunding", prefix), f"{prefix}.cumFunding")
     liquidation = _required(position, "liquidationPx", prefix)
+    coin = _text(_required(position, "coin", prefix), f"{prefix}.coin")
+    entry_price = _decimal(_required(position, "entryPx", prefix), f"{prefix}.entryPx")
+    position_value = _decimal(
+        _required(position, "positionValue", prefix),
+        f"{prefix}.positionValue",
+    )
+    unrealized_pnl = _decimal(
+        _required(position, "unrealizedPnl", prefix),
+        f"{prefix}.unrealizedPnl",
+    )
+    return_on_equity = _decimal(
+        _required(position, "returnOnEquity", prefix),
+        f"{prefix}.returnOnEquity",
+    )
+    liquidation_price = (
+        None if liquidation is None else _decimal(liquidation, f"{prefix}.liquidationPx")
+    )
+    margin_used = _decimal(_required(position, "marginUsed", prefix), f"{prefix}.marginUsed")
+    max_leverage = _whole(
+        _required(position, "maxLeverage", prefix),
+        f"{prefix}.maxLeverage",
+        minimum=1,
+    )
+    leverage_mode = _leverage_type(
+        _required(leverage, "type", f"{prefix}.leverage"),
+        f"{prefix}.leverage.type",
+    )
+    leverage_value = _whole(
+        _required(leverage, "value", f"{prefix}.leverage"),
+        f"{prefix}.leverage.value",
+        minimum=1,
+    )
+    cum_funding_paid = CumFundingPaid(
+        all_time=_decimal(
+            _required(funding, "allTime", f"{prefix}.cumFunding"),
+            f"{prefix}.cumFunding.allTime",
+        ),
+        since_open=_decimal(
+            _required(funding, "sinceOpen", f"{prefix}.cumFunding"),
+            f"{prefix}.cumFunding.sinceOpen",
+        ),
+        since_change=_decimal(
+            _required(funding, "sinceChange", f"{prefix}.cumFunding"),
+            f"{prefix}.cumFunding.sinceChange",
+        ),
+    )
+    if szi == 0:
+        return None
     return PerpPosition(
-        coin=_text(_required(position, "coin", prefix), f"{prefix}.coin"),
+        coin=coin,
         szi=szi,
         side=PositionDirection.LONG if szi > 0 else PositionDirection.SHORT,
         size=abs(szi),
-        entry_price=_decimal(_required(position, "entryPx", prefix), f"{prefix}.entryPx"),
-        position_value=_decimal(
-            _required(position, "positionValue", prefix),
-            f"{prefix}.positionValue",
-        ),
-        unrealized_pnl=_decimal(
-            _required(position, "unrealizedPnl", prefix),
-            f"{prefix}.unrealizedPnl",
-        ),
-        return_on_equity=_decimal(
-            _required(position, "returnOnEquity", prefix),
-            f"{prefix}.returnOnEquity",
-        ),
-        liquidation_price=(
-            None if liquidation is None else _decimal(liquidation, f"{prefix}.liquidationPx")
-        ),
-        margin_used=_decimal(_required(position, "marginUsed", prefix), f"{prefix}.marginUsed"),
-        max_leverage=_whole(_required(position, "maxLeverage", prefix), f"{prefix}.maxLeverage"),
-        leverage_mode=_leverage_type(
-            _required(leverage, "type", f"{prefix}.leverage"),
-            f"{prefix}.leverage.type",
-        ),
-        leverage_value=_whole(
-            _required(leverage, "value", f"{prefix}.leverage"),
-            f"{prefix}.leverage.value",
-        ),
-        cum_funding_paid=CumFundingPaid(
-            all_time=_decimal(
-                _required(funding, "allTime", f"{prefix}.cumFunding"),
-                f"{prefix}.cumFunding.allTime",
-            ),
-            since_open=_decimal(
-                _required(funding, "sinceOpen", f"{prefix}.cumFunding"),
-                f"{prefix}.cumFunding.sinceOpen",
-            ),
-            since_change=_decimal(
-                _required(funding, "sinceChange", f"{prefix}.cumFunding"),
-                f"{prefix}.cumFunding.sinceChange",
-            ),
-        ),
+        entry_price=entry_price,
+        position_value=position_value,
+        unrealized_pnl=unrealized_pnl,
+        return_on_equity=return_on_equity,
+        liquidation_price=liquidation_price,
+        margin_used=margin_used,
+        max_leverage=max_leverage,
+        leverage_mode=leverage_mode,
+        leverage_value=leverage_value,
+        cum_funding_paid=cum_funding_paid,
     )
 
 
@@ -547,7 +599,7 @@ def _venue_order(raw: object, path: str) -> VenueOrder:
     limit_price = _decimal(_required(entry, "limitPx", path), f"{path}.limitPx")
     remaining_size = _decimal(_required(entry, "sz", path), f"{path}.sz")
     original_size = _decimal(_required(entry, "origSz", path), f"{path}.origSz")
-    oid = _whole(_required(entry, "oid", path), f"{path}.oid")
+    oid = _whole(_required(entry, "oid", path), f"{path}.oid", minimum=0)
     timestamp = _millis(_required(entry, "timestamp", path), f"{path}.timestamp")
     order_type = _text(_required(entry, "orderType", path), f"{path}.orderType")
     tif = _text(_required(entry, "tif", path), f"{path}.tif")
@@ -563,6 +615,12 @@ def _venue_order(raw: object, path: str) -> VenueOrder:
         _required(entry, "isPositionTpsl", path),
         f"{path}.isPositionTpsl",
     )
+    _non_negative_decimal(limit_price, f"{path}.limitPx")
+    _non_negative_decimal(trigger_px, f"{path}.triggerPx")
+    _non_negative_decimal(remaining_size, f"{path}.sz")
+    _non_negative_decimal(original_size, f"{path}.origSz")
+    if remaining_size > original_size:
+        raise ValidationFailed(f"{path}.sz: remaining size is above the original size")
     children_raw = _list(_required(entry, "children", path), f"{path}.children")
     children = tuple(
         _venue_order(child, f"{path}.children[{index}]")
@@ -604,55 +662,62 @@ def _cloid(value: object, path: str) -> str | None:
     raise ValidationFailed(f"{path}: expected text or null")
 
 
-def _order_state(value: object, order: VenueOrder, path: str) -> VenueOrderState:
-    _check_sizes(order, path)
+def _order_state(value: object, order: VenueOrder, path: str) -> tuple[VenueOrderState, str]:
+    if not isinstance(value, str):
+        raise ValidationFailed(f"{path}: expected text")
     if value == "open":
         if order.remaining_size == 0:
             raise ValidationFailed(f"{path}: open order has no remaining size")
         if order.remaining_size < order.original_size:
-            return VenueOrderState.PARTIALLY_FILLED
-        return VenueOrderState.OPEN
+            return VenueOrderState.PARTIALLY_FILLED, value
+        return VenueOrderState.OPEN, value
     if value == "filled":
-        return VenueOrderState.FILLED
-    if value == "canceled":
-        return VenueOrderState.CANCELED
-    if value == "minTradeNtlRejected":
-        return VenueOrderState.REJECTED
-    raise ValidationFailed(f"{path}: order status is not supported yet")
-
-
-def _check_sizes(order: VenueOrder, path: str) -> None:
-    if (
-        order.remaining_size < 0
-        or order.original_size < 0
-        or order.remaining_size > order.original_size
-    ):
-        raise ValidationFailed(f"{path}: size is inconsistent")
+        return VenueOrderState.FILLED, value
+    if value == "canceled" or value == "scheduledCancel" or value.endswith("Canceled"):
+        return VenueOrderState.CANCELED, value
+    if value == "rejected" or value.endswith("Rejected"):
+        return VenueOrderState.REJECTED, value
+    return VenueOrderState.OTHER, value
 
 
 def _filled_size(order: VenueOrder) -> Decimal:
     return order.original_size - order.remaining_size
 
 
-def _historical_row(raw: object, path: str) -> OrderStatusResult:
-    entry = _object(raw, path)
-    order = _venue_order(_required(entry, "order", path), f"{path}.order")
-    state = _order_state(_required(entry, "status", path), order, f"{path}.status")
+def _status_result(
+    raw_status: object,
+    order: VenueOrder,
+    path: str,
+    status_time: datetime,
+) -> OrderStatusResult:
+    state, exact = _order_state(raw_status, order, path)
     return OrderStatusResult(
         state=state,
+        raw_status=exact,
         order=order,
-        status_time=_millis(_required(entry, "statusTimestamp", path), f"{path}.statusTimestamp"),
+        status_time=status_time,
         filled_size=_filled_size(order),
     )
 
 
+def _historical_row(raw: object, path: str) -> OrderStatusResult:
+    entry = _object(raw, path)
+    order = _venue_order(_required(entry, "order", path), f"{path}.order")
+    return _status_result(
+        _required(entry, "status", path),
+        order,
+        f"{path}.status",
+        _millis(_required(entry, "statusTimestamp", path), f"{path}.statusTimestamp"),
+    )
+
+
 def _winning_row(group: list[OrderStatusResult]) -> OrderStatusResult:
-    terminals = [row for row in group if row.state.value in _TERMINAL_STATES]
-    pool = terminals if terminals else group
+    settled = [row for row in group if row.state not in _LIVE_STATES]
+    pool = settled if settled else group
     latest = max(row.status_time for row in pool if row.status_time is not None)
     winners = [row for row in pool if row.status_time == latest]
     states = {row.state for row in winners}
-    if len(states) > 1 and all(state.value in _TERMINAL_STATES for state in states):
+    if len(states) > 1 and settled:
         raise ValidationFailed(
             "historicalOrders: two terminal statuses for one order share a timestamp"
         )
@@ -668,6 +733,7 @@ def _winning_row(group: list[OrderStatusResult]) -> OrderStatusResult:
 def _same_status(left: OrderStatusResult, right: OrderStatusResult) -> bool:
     return (
         left.state is right.state
+        and left.raw_status == right.raw_status
         and left.order == right.order
         and left.filled_size == right.filled_size
     )
@@ -692,12 +758,12 @@ def _fill(raw: object, path: str) -> Fill:
         direction=_text(_required(entry, "dir", path), f"{path}.dir"),
         closed_pnl=_decimal(_required(entry, "closedPnl", path), f"{path}.closedPnl"),
         hash=_text(_required(entry, "hash", path), f"{path}.hash"),
-        oid=_whole(_required(entry, "oid", path), f"{path}.oid"),
+        oid=_whole(_required(entry, "oid", path), f"{path}.oid", minimum=0),
         is_taker=_boolean(_required(entry, "crossed", path), f"{path}.crossed"),
         fee=_decimal(_required(entry, "fee", path), f"{path}.fee"),
         fee_token=_text(_required(entry, "feeToken", path), f"{path}.feeToken"),
-        tid=_whole(_required(entry, "tid", path), f"{path}.tid"),
-        twap_id=None if twap is None else _whole(twap, f"{path}.twapId"),
+        tid=_whole(_required(entry, "tid", path), f"{path}.tid", minimum=0),
+        twap_id=None if twap is None else _whole(twap, f"{path}.twapId", minimum=0),
     )
 
 
@@ -717,7 +783,7 @@ def _funding(raw: object, path: str) -> FundingPayment:
             _required(delta, "fundingRate", f"{path}.delta"),
             f"{path}.delta.fundingRate",
         ),
-        n_samples=None if samples is None else _whole(samples, f"{path}.delta.nSamples"),
+        n_samples=None if samples is None else _whole(samples, f"{path}.delta.nSamples", minimum=0),
     )
 
 
@@ -759,14 +825,24 @@ def _decimal(value: object, path: str) -> Decimal:
     if not isinstance(value, str):
         raise ValidationFailed(f"{path}: expected a decimal string")
     try:
-        return parse_decimal(value)
+        number = parse_decimal(value)
     except (TypeError, ValueError):
         raise ValidationFailed(f"{path}: expected a decimal string") from None
+    if not number.is_finite():
+        raise ValidationFailed(f"{path}: expected a decimal string")
+    return number
 
 
-def _whole(value: object, path: str) -> int:
+def _non_negative_decimal(number: Decimal, path: str) -> None:
+    if number < 0:
+        raise ValidationFailed(f"{path}: expected a non-negative decimal")
+
+
+def _whole(value: object, path: str, *, minimum: int | None = None) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValidationFailed(f"{path}: expected an integer")
+    if minimum is not None and value < minimum:
+        raise ValidationFailed(f"{path}: expected an integer of at least {minimum}")
     return value
 
 

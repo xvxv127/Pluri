@@ -46,6 +46,30 @@ def _utc_ms(millis: int) -> datetime:
     return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=millis)
 
 
+def _frontend_order() -> dict[str, object]:
+    raw = _load("frontendOpenOrders.json")
+    assert isinstance(raw, list)
+    return json.loads(json.dumps(raw[0]))
+
+
+def _status_with(status: str, **order_fields: object) -> dict[str, object]:
+    raw = _load("orderStatus_open_oid.json")
+    assert isinstance(raw, dict)
+    cloned = json.loads(json.dumps(raw))
+    cloned["order"]["status"] = status
+    for key, value in order_fields.items():
+        cloned["order"]["order"][key] = value
+    return cloned
+
+
+def _history_with(status: str, **order_fields: object) -> dict[str, object]:
+    cloned = json.loads(json.dumps(_HISTORICAL[-1]))
+    cloned["status"] = status
+    for key, value in order_fields.items():
+        cloned["order"][key] = value
+    return cloned
+
+
 def test_recorded_unified_equity_is_the_usdc_total_not_the_perps_view() -> None:
     mode = parse_account_abstraction(_load("userAbstraction.json"))
     assert mode is AccountMode.UNIFIED
@@ -56,7 +80,9 @@ def test_recorded_unified_equity_is_the_usdc_total_not_the_perps_view() -> None:
     assert usdc.total == Decimal("998.962361")
     assert usdc.hold == Decimal("1.891702")
     assert usdc.entry_ntl == Decimal("0")
-    assert spot.available_after_maintenance == {0: Decimal("998.783888")}
+    assert spot.available_after_maintenance == ((0, Decimal("998.783888")),)
+    assert spot.amount_for(0) == Decimal("998.783888")
+    assert spot.amount_for(1) is None
     equity = unified_equity_usdc(spot, mode)
     assert equity == usdc.total
     assert equity != usdc.total - usdc.hold
@@ -145,6 +171,7 @@ def test_recorded_open_order_fills_funding_fees_and_limits() -> None:
 def test_recorded_order_status_and_grouped_history() -> None:
     unknown = parse_order_status(_load("orderStatus_unknown_oid.json"))
     assert unknown.state is VenueOrderState.UNKNOWN_OID
+    assert unknown.raw_status is None
     assert unknown.order is None
     assert unknown.filled_size is None
 
@@ -186,8 +213,12 @@ def test_recorded_order_status_and_grouped_history() -> None:
     assert by_oid[67322194505].order is not None
     assert by_oid[67322194505].order.coin == "ETH"
     assert by_oid[67322206846].state is VenueOrderState.REJECTED
+    assert by_oid[67322206846].raw_status == "minTradeNtlRejected"
+    assert by_oid[67322215478].raw_status == "filled"
     assert by_oid[67322170136].state is VenueOrderState.OPEN
+    assert by_oid[67322170136].raw_status == "open"
     assert by_oid[67322159675].state is VenueOrderState.CANCELED
+    assert by_oid[67322159675].raw_status == "canceled"
     assert by_oid[67322156764].state is VenueOrderState.CANCELED
     assert parse_historical_orders(list(reversed(_HISTORICAL))) == grouped
 
@@ -294,10 +325,9 @@ def test_rejections_name_the_path_and_do_not_echo_the_payload() -> None:
     status = _load("orderStatus_open_oid.json")
     assert isinstance(status, dict)
     status["order"]["status"] = _SECRET
-    with pytest.raises(ValidationFailed) as caught:
-        parse_order_status(status)
-    assert str(caught.value) == "orderStatus.order.status: order status is not supported yet"
-    assert _SECRET not in str(caught.value)
+    unknown_status = parse_order_status(status)
+    assert unknown_status.state is VenueOrderState.OTHER
+    assert unknown_status.raw_status == _SECRET
 
     first = _HISTORICAL[0]
     second = json.loads(json.dumps(_HISTORICAL[1]))
@@ -383,3 +413,192 @@ def test_rules_the_recording_does_not_cover_by_itself() -> None:
     fills[0]["fee"] = "-0.01"
     assert parse_fills(fills)[0].fee == Decimal("-0.01")
     assert len(parse_fills([fills[1], json.loads(json.dumps(fills[1]))])) == 1
+
+
+@pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity", "sNaN"])
+def test_non_finite_decimal_strings_are_rejected(text: str) -> None:
+    perp = _load("clearinghouseState.json")
+    assert isinstance(perp, dict)
+    perp["assetPositions"][0]["position"]["szi"] = text
+    with pytest.raises(ValidationFailed) as caught:
+        parse_perp_state(perp)
+    assert str(caught.value) == "assetPositions[0].position.szi: expected a decimal string"
+    assert text not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("raw_status", "state"),
+    [
+        ("iocCancelRejected", VenueOrderState.REJECTED),
+        ("marginCanceled", VenueOrderState.CANCELED),
+        ("siblingFilledCanceled", VenueOrderState.CANCELED),
+        ("scheduledCancel", VenueOrderState.CANCELED),
+        ("reduceOnlyRejected", VenueOrderState.REJECTED),
+        ("triggered", VenueOrderState.OTHER),
+        ("someFutureStatus", VenueOrderState.OTHER),
+    ],
+)
+def test_status_strings_map_the_same_way_on_both_parsers(
+    raw_status: str,
+    state: VenueOrderState,
+) -> None:
+    parsed = parse_order_status(_status_with(raw_status))
+    assert parsed.state is state
+    assert parsed.raw_status == raw_status
+    grouped = parse_historical_orders([_history_with(raw_status)])
+    assert len(grouped) == 1
+    assert grouped[0].state is state
+    assert grouped[0].raw_status == raw_status
+
+
+def test_canceled_and_rejected_keep_a_partial_fill() -> None:
+    canceled = parse_order_status(_status_with("marginCanceled", sz="0.00020"))
+    rejected = parse_order_status(_status_with("reduceOnlyRejected", sz="0.00020"))
+    assert canceled.state is VenueOrderState.CANCELED
+    assert rejected.state is VenueOrderState.REJECTED
+    assert canceled.filled_size == Decimal("0.00034")
+    assert rejected.filled_size == Decimal("0.00034")
+    assert canceled.raw_status == "marginCanceled"
+    assert rejected.raw_status == "reduceOnlyRejected"
+
+
+def test_margin_cancel_beats_an_open_row_for_the_same_order() -> None:
+    live = _history_with("open")
+    canceled = _history_with("marginCanceled")
+    canceled["order"]["oid"] = live["order"]["oid"]
+    canceled["statusTimestamp"] = live["statusTimestamp"]
+    forward = parse_historical_orders([live, canceled])
+    backward = parse_historical_orders([canceled, live])
+    assert forward == backward
+    assert len(forward) == 1
+    assert forward[0].state is VenueOrderState.CANCELED
+    assert forward[0].raw_status == "marginCanceled"
+
+
+def test_open_with_no_remaining_size_still_raises() -> None:
+    with pytest.raises(ValidationFailed) as caught:
+        parse_order_status(_status_with("open", sz="0"))
+    assert str(caught.value) == "orderStatus.order.status: open order has no remaining size"
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("limitPx", "frontendOpenOrders[0].limitPx: expected a non-negative decimal"),
+        ("triggerPx", "frontendOpenOrders[0].triggerPx: expected a non-negative decimal"),
+        ("sz", "frontendOpenOrders[0].sz: expected a non-negative decimal"),
+        ("origSz", "frontendOpenOrders[0].origSz: expected a non-negative decimal"),
+    ],
+)
+def test_negative_order_amounts_are_rejected(field: str, message: str) -> None:
+    order = _frontend_order()
+    order[field] = "-1"
+    if field == "origSz":
+        order["sz"] = "0"
+    with pytest.raises(ValidationFailed) as caught:
+        parse_open_orders([order])
+    assert str(caught.value) == message
+
+
+def test_remaining_size_cannot_exceed_the_original_or_be_zero_on_an_open_order() -> None:
+    too_large = _frontend_order()
+    too_large["sz"] = "2"
+    too_large["origSz"] = "1"
+    with pytest.raises(ValidationFailed) as caught:
+        parse_open_orders([too_large])
+    assert str(caught.value) == (
+        "frontendOpenOrders[0].sz: remaining size is above the original size"
+    )
+
+    empty = _frontend_order()
+    empty["sz"] = "0"
+    with pytest.raises(ValidationFailed) as caught:
+        parse_open_orders([empty])
+    assert str(caught.value) == "frontendOpenOrders[0].sz: expected a positive remaining size"
+
+    status = _status_with("filled", limitPx="-1")
+    with pytest.raises(ValidationFailed) as caught:
+        parse_order_status(status)
+    assert str(caught.value) == "orderStatus.order.order.limitPx: expected a non-negative decimal"
+
+    row = _history_with("filled", limitPx="-1")
+    with pytest.raises(ValidationFailed) as caught:
+        parse_historical_orders([row])
+    assert str(caught.value) == "historicalOrders[0].order.limitPx: expected a non-negative decimal"
+
+
+def test_ids_counts_and_leverage_reject_values_below_their_minimum() -> None:
+    order = _frontend_order()
+    order["oid"] = -1
+    with pytest.raises(ValidationFailed) as caught:
+        parse_open_orders([order])
+    assert str(caught.value) == "frontendOpenOrders[0].oid: expected an integer of at least 0"
+    order["oid"] = 0
+    assert parse_open_orders([order])[0].oid == 0
+
+    fills = _load("userFills.json")
+    assert isinstance(fills, list)
+    fills[0]["tid"] = -1
+    with pytest.raises(ValidationFailed) as caught:
+        parse_fills(fills)
+    assert str(caught.value) == "fills[0].tid: expected an integer of at least 0"
+    fills[0]["tid"] = 1
+    fills[0]["twapId"] = -1
+    with pytest.raises(ValidationFailed) as caught:
+        parse_fills(fills)
+    assert str(caught.value) == "fills[0].twapId: expected an integer of at least 0"
+
+    spot = _load("spotClearinghouseState.json")
+    assert isinstance(spot, dict)
+    spot["balances"][0]["token"] = -1
+    with pytest.raises(ValidationFailed) as caught:
+        parse_spot_balances(spot)
+    assert str(caught.value) == (
+        "spotClearinghouseState.balances[0].token: expected an integer of at least 0"
+    )
+
+    funding = _load("userFunding.json")
+    assert isinstance(funding, list)
+    funding[0]["delta"]["nSamples"] = -1
+    with pytest.raises(ValidationFailed) as caught:
+        parse_funding(funding)
+    assert str(caught.value) == "userFunding[0].delta.nSamples: expected an integer of at least 0"
+
+    limit = _load("userRateLimit.json")
+    assert isinstance(limit, dict)
+    for field in ("nRequestsUsed", "nRequestsCap", "nRequestsSurplus"):
+        payload = json.loads(json.dumps(limit))
+        payload[field] = -1
+        with pytest.raises(ValidationFailed) as caught:
+            parse_rate_limit(payload)
+        assert str(caught.value) == f"userRateLimit.{field}: expected an integer of at least 0"
+
+    perp = _load("clearinghouseState.json")
+    assert isinstance(perp, dict)
+    perp["assetPositions"][0]["position"]["leverage"]["value"] = 0
+    with pytest.raises(ValidationFailed) as caught:
+        parse_perp_state(perp)
+    assert str(caught.value) == (
+        "assetPositions[0].position.leverage.value: expected an integer of at least 1"
+    )
+    perp = _load("clearinghouseState.json")
+    assert isinstance(perp, dict)
+    perp["assetPositions"][0]["position"]["maxLeverage"] = 0
+    with pytest.raises(ValidationFailed) as caught:
+        parse_perp_state(perp)
+    assert str(caught.value) == (
+        "assetPositions[0].position.maxLeverage: expected an integer of at least 1"
+    )
+
+
+def test_zero_size_position_with_a_bad_leverage_type_raises() -> None:
+    perp = _load("clearinghouseState.json")
+    assert isinstance(perp, dict)
+    perp["assetPositions"][0]["position"]["szi"] = "0"
+    perp["assetPositions"][0]["position"]["leverage"]["type"] = _SECRET
+    with pytest.raises(ValidationFailed) as caught:
+        parse_perp_state(perp)
+    assert str(caught.value) == (
+        "assetPositions[0].position.leverage.type: leverage type is not supported yet"
+    )
+    assert _SECRET not in str(caught.value)
