@@ -259,50 +259,99 @@ def order_status_queries(frontend_open_orders: Any, fills: Any) -> list[tuple[st
 
 
 def item_count(payload: Any) -> int:
+    """List length, 1 for a normal object or string, 0 for null or a wrapper."""
+    if payload is None:
+        return 0
     if isinstance(payload, list):
         return len(payload)
-    if isinstance(payload, dict) and payload.get("http_status") not in (None, 200):
-        body = payload.get("body")
-        return len(body) if isinstance(body, list) else 0
-    if isinstance(payload, dict) and set(payload) == {"http_status", "body"}:
-        return 0
-    if isinstance(payload, dict):
+    if isinstance(payload, str):
         return 1
-    return 0
+    if isinstance(payload, dict):
+        if "http_status" in payload:
+            return 0
+        return 1
+    return 1
 
 
-def _parse_body(response: httpx.Response) -> Any:
+def _json_or_text(raw: bytes) -> Any:
     try:
-        return response.json()
-    except json.JSONDecodeError:
-        return response.text
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return raw.decode("utf-8", errors="replace")
+
+
+def interpret_response(status: int | None, raw: bytes | None) -> tuple[Any, bool]:
+    """Return the stored payload and whether it is a wrapper.
+
+    A 200 response with valid JSON of any type is stored unchanged. Wrappers are
+    only for failures, non-200 statuses, and 200 responses that are not JSON.
+    """
+    if status is None:
+        return {"http_status": None, "body": "request failed"}, True
+    body = raw or b""
+    if status != 200:
+        return {"http_status": status, "body": _json_or_text(body)}, True
+    try:
+        return json.loads(body.decode("utf-8")), False
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        text = body.decode("utf-8", errors="replace")
+        return {"http_status": status, "body": text, "not_json": True}, True
 
 
 def _capture_one(
     client: httpx.Client, body: dict[str, Any]
-) -> tuple[int | None, Any, bytes | None]:
+) -> tuple[int | None, Any, bytes | None, bool]:
     _require_allowed(TESTNET_INFO_URL)
     try:
         response = client.post(TESTNET_INFO_URL, json=body)
     except httpx.HTTPError:
-        payload = {"http_status": None, "body": "request failed"}
-        return None, payload, None
-    if response.status_code != 200:
-        payload = {"http_status": response.status_code, "body": _parse_body(response)}
-        return response.status_code, payload, response.content
-    parsed = _parse_body(response)
-    if isinstance(parsed, str):
-        payload = {"http_status": response.status_code, "body": parsed}
-        return response.status_code, payload, response.content
-    return response.status_code, parsed, response.content
+        payload, wrapped = interpret_response(None, None)
+        return None, payload, None, wrapped
+    payload, wrapped = interpret_response(response.status_code, response.content)
+    return response.status_code, payload, response.content, wrapped
 
 
-def _write_raw(path: Path, raw: bytes | None, payload: Any) -> None:
+def _write_raw(path: Path, raw: bytes | None, payload: Any, wrapped: bool) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if raw is not None and not (isinstance(payload, dict) and "http_status" in payload):
+    if not wrapped and raw is not None:
         path.write_bytes(raw)
         return
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def manifest_entry(
+    name: str,
+    body: dict[str, Any],
+    status: int | None,
+    captured_at: str,
+    payload: Any,
+    wrapped: bool,
+) -> dict[str, Any]:
+    return {
+        "request_type": name,
+        "request_body": body,
+        "http_status": status,
+        "captured_at": captured_at,
+        "item_count": item_count(payload),
+        "wrapped": wrapped,
+        "file": f"{name}.json",
+    }
+
+
+def write_sanitized_capture(
+    directory: Path,
+    files: list[tuple[str, str]],
+    manifest_text: str,
+    master: str,
+) -> None:
+    """Write sanitized files only after the independent guard accepts them."""
+    combined = "".join(text for _, text in files) + manifest_text
+    if final_guard_finds_secret(combined, master):
+        raise SanitizedOutputRefused("refusing to write sanitized output")
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, text in files:
+        (directory / f"{name}.json").write_text(text, encoding="utf-8")
+    (directory / "manifest.json").write_text(manifest_text, encoding="utf-8")
 
 
 def _load_master() -> str:
@@ -323,62 +372,60 @@ def main() -> None:
     master = _load_master()
     start_ms = start_time_ms(datetime.now(UTC))
     planned = account_requests(master, start_ms)
-    captured: list[tuple[str, dict[str, Any], int | None, Any]] = []
+    captured: list[tuple[str, dict[str, Any], int | None, Any, bool]] = []
     with httpx.Client(timeout=TIMEOUT_SECONDS, follow_redirects=False) as client:
         for index, (name, body) in enumerate(planned):
             if index > 0:
                 time.sleep(PAUSE_SECONDS)
-            status, payload, raw = _capture_one(client, body)
-            _write_raw(RAW_DIR / f"{name}.json", raw, payload)
+            status, payload, raw, wrapped = _capture_one(client, body)
+            _write_raw(RAW_DIR / f"{name}.json", raw, payload, wrapped)
             print(f"{name}: HTTP {status}, {item_count(payload)} items")
-            captured.append((name, body, status, payload))
+            captured.append((name, body, status, payload, wrapped))
 
-        by_name = {name: payload for name, _, _, payload in captured}
+        by_name = {name: payload for name, _, _, payload, _ in captured}
         follow_ups = order_status_queries(
             by_name.get("frontendOpenOrders"), by_name.get("userFills")
         )
         for name, oid in follow_ups:
             time.sleep(PAUSE_SECONDS)
             body = order_status_body(master, oid)
-            status, payload, raw = _capture_one(client, body)
-            _write_raw(RAW_DIR / f"{name}.json", raw, payload)
+            status, payload, raw, wrapped = _capture_one(client, body)
+            _write_raw(RAW_DIR / f"{name}.json", raw, payload, wrapped)
             print(f"{name}: HTTP {status}, {item_count(payload)} items")
-            captured.append((name, body, status, payload))
+            captured.append((name, body, status, payload, wrapped))
 
     agents = agent_addresses_in(by_name.get("extraAgents"), master)
-    names = [name for name, _, _, _ in captured]
-    payloads = [payload for _, _, _, payload in captured]
-    bodies = [body for _, body, _, _ in captured]
+    names = [name for name, _, _, _, _ in captured]
+    payloads = [payload for _, _, _, payload, _ in captured]
+    bodies = [body for _, body, _, _, _ in captured]
     sanitized_payloads = sanitize_account_payload(payloads, master, agents)
     sanitized_bodies = sanitize_account_payload(bodies, master, agents)
-    rendered = [
-        json.dumps(payload, indent=2) + "\n" for payload in sanitized_payloads
-    ]
+    rendered = [json.dumps(payload, indent=2) + "\n" for payload in sanitized_payloads]
     captured_at = datetime.now(UTC).isoformat()
     manifest = {
         "captures": [
-            {
-                "request_type": name,
-                "request_body": body,
-                "http_status": status,
-                "captured_at": captured_at,
-                "item_count": item_count(payload),
-                "file": f"{name}.json",
-            }
-            for name, body, status, payload in zip(
-                names, sanitized_bodies, [item[2] for item in captured], payloads, strict=True
+            manifest_entry(name, body, status, captured_at, payload, wrapped)
+            for name, body, status, payload, wrapped in zip(
+                names,
+                sanitized_bodies,
+                [item[2] for item in captured],
+                payloads,
+                [item[4] for item in captured],
+                strict=True,
             )
         ]
     }
     manifest_text = json.dumps(manifest, indent=2) + "\n"
-    combined = "".join(rendered) + manifest_text
-    if final_guard_finds_secret(combined, master):
+    try:
+        write_sanitized_capture(
+            FIXTURE_DIR,
+            list(zip(names, rendered, strict=True)),
+            manifest_text,
+            master,
+        )
+    except SanitizedOutputRefused:
         print("refusing to write sanitized files")
-        raise SystemExit(1)
-    FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
-    for name, text in zip(names, rendered, strict=True):
-        (FIXTURE_DIR / f"{name}.json").write_text(text, encoding="utf-8")
-    (FIXTURE_DIR / "manifest.json").write_text(manifest_text, encoding="utf-8")
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
