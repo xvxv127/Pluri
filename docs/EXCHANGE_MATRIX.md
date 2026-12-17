@@ -53,6 +53,16 @@ These notes come from the sanitized files in `apps/api/tests/fixtures/hyperliqui
 - **OBSERVED.** Large integers fit in a 64-bit integer. Order ids in this recording are 11 digits and trade ids are 15 digits.
 - **OBSERVED.** Both fills paid a 0.045 percent taker fee. That matches `userFees` `feeSchedule.cross` of 0.00045.
 
+## Rate limits (official, VERIFY details)
+
+Hyperliquid documents one REST budget shared by every request from an IP. The figures below still need a line-by-line check of the official rate-limit page.
+
+- 1200 weight per minute per IP, shared by all REST requests from that IP. The info client keeps a local budget of 1000 of that 1200 so a burst does not sit on the official ceiling.
+- Paged info types add extra weight of ceil(item count / 20) after the response is known: `userFills`, `userFillsByTime`, `historicalOrders`, and `userFunding`. **VERIFY.**
+- Weights charged before that extra: `clearinghouseState`, `spotClearinghouseState`, `l2Book`, `allMids`, and `orderStatus` are 2. Every other allowlisted info type is 20. **VERIFY.** These are a conservative stand-in, not a copy of the official table.
+- Address-based limits apply to actions only (the `/exchange` endpoint). The info client does not send actions.
+- **OBSERVED** on testnet: `userRateLimit` cap was 10030 with cumulative volume 30.85. That is consistent with a 10,000 buffer plus 1 request per USDC traded. **VERIFY** the official formula.
+
 ## MEXC (futures)
 
 Official docs: https://www.mexc.com/api-docs/futures/integration-guide and https://www.mexc.com/api-docs/futures/update-log

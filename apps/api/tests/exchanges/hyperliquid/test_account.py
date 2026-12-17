@@ -451,6 +451,17 @@ def test_status_strings_map_the_same_way_on_both_parsers(
     assert grouped[0].raw_status == raw_status
 
 
+def test_filled_with_remaining_size_is_unresolved() -> None:
+    parsed = parse_order_status(_status_with("filled", sz="0.00020"))
+    assert parsed.state is VenueOrderState.OTHER
+    assert parsed.raw_status == "filled"
+    assert parsed.filled_size == Decimal("0.00034")
+    grouped = parse_historical_orders([_history_with("filled", sz="0.00020")])
+    assert grouped[0].state is VenueOrderState.OTHER
+    assert grouped[0].raw_status == "filled"
+    assert grouped[0].filled_size == Decimal("0.00034")
+
+
 def test_canceled_and_rejected_keep_a_partial_fill() -> None:
     canceled = parse_order_status(_status_with("marginCanceled", sz="0.00020"))
     rejected = parse_order_status(_status_with("reduceOnlyRejected", sz="0.00020"))

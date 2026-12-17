@@ -101,4 +101,14 @@ From `apps/api`:
 
 Unsanitized responses are written to `apps/api/captures_raw`. That folder is not committed and Cursor does not read it. Sanitized copies, with addresses and transaction hashes replaced, are written to `apps/api/tests/fixtures/hyperliquid/testnet_account`. CI never runs this script.
 
+Show a short testnet account summary. This also reads only `HL_TESTNET_MASTER_ADDRESS`. It does not read the private key, it does not place orders, and it prints no address and no raw response.
+
+From `apps/api`:
+
+```
+.venv\Scripts\python.exe scripts\show_testnet_account.py
+```
+
+You do not need to set PYTHONPATH. CI never runs this script.
+
 You do not need `.env.local` to run the health check or the tests. The health check allows the browser at `http://localhost:3000`.

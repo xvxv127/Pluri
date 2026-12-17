@@ -66,6 +66,10 @@ Interface:
 
 Error taxonomy: ValidationError, InsufficientMargin, RateLimited, AuthFailed, ExchangeRejected(code), UnknownOutcome, ExchangeDown.
 
+### Scaling risk
+
+Hyperliquid rate limits are per IP. At most 10 unique users can be streamed over WebSockets per IP (VERIFY). Serving many users from one server IP will not scale. Before launch, decide whether Pluri uses several egress IPs or an arrangement with the exchange.
+
 Every adapter passes one shared contract test suite. A clearly labelled fake exchange adapter with injectable failures (latency, timeouts, partial fills, rejections) is used in tests.
 
 ## 7. Multi-account execution engine
