@@ -1,0 +1,25 @@
+{
+  "status": "order",
+  "order": {
+    "order": {
+      "coin": "ETH",
+      "side": "A",
+      "limitPx": "1327.0",
+      "sz": "0.0069",
+      "oid": 67322206846,
+      "timestamp": 1797511801107,
+      "triggerCondition": "N/A",
+      "isTrigger": false,
+      "triggerPx": "0.0",
+      "children": [],
+      "isPositionTpsl": false,
+      "reduceOnly": false,
+      "orderType": "Market",
+      "origSz": "0.0069",
+      "tif": "FrontendMarket",
+      "cloid": null
+    },
+    "status": "minTradeNtlRejected",
+    "statusTimestamp": 1797511801107
+  }
+}

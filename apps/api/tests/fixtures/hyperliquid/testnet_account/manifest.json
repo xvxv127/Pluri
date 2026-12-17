@@ -221,6 +221,32 @@
       "item_count": 1,
       "wrapped": false,
       "file": "orderStatus_unknown_oid.json"
+    },
+    {
+      "request_type": "orderStatus_canceled_oid",
+      "request_body": {
+        "type": "orderStatus",
+        "user": "0x1111111111111111111111111111111111111111",
+        "oid": 67322159675
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T16:11:53.104818+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "orderStatus_canceled_oid.json"
+    },
+    {
+      "request_type": "orderStatus_rejected_oid",
+      "request_body": {
+        "type": "orderStatus",
+        "user": "0x1111111111111111111111111111111111111111",
+        "oid": 67322206846
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-17T16:11:53.104818+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "orderStatus_rejected_oid.json"
     }
   ]
 }
