@@ -86,6 +86,16 @@ Official docs: https://www.mexc.com/api-docs/futures/integration-guide and https
 
 Decision rule: if client order IDs are not supported, MEXC moves to a later phase and Bybit, OKX or Bitget (each to be verified from official documentation) becomes the second exchange.
 
+## Hyperliquid read-only adapter, 2026-12-17
+
+`HyperliquidAdapter` reads through the info client. It stores no private key. These methods are implemented: `ping`, `list_instruments`, `get_balances`, `get_positions`, `get_open_orders`, `get_order_by_venue_id`, `get_fills`, `get_funding_payments`, `aclose`, and `map_error`.
+
+These methods are deliberately missing and raise `NotSupported`: `validate_credentials` (there is no key), `get_order_by_client_id` (the reversible client-id mapping is not defined yet), `place_order`, `cancel_order`, `cancel_all`, `close_position`, `set_leverage`, `set_tp_sl`, and `subscribe_private`.
+
+`unknownOid` is returned as no order. Any other unresolved venue state is returned as status `UNKNOWN` with the venue text in `raw_status`. Neither result proves an order was never placed.
+
+OrderType must be extended to cover trigger orders before the placement work; until then accounts with trigger orders cannot be read by this adapter.
+
 ## How to use this file
 
 - Before building any adapter feature, find its row. If it says VERIFY, confirm it first and update the row with the date and source.

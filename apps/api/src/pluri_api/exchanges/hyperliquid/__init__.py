@@ -1,4 +1,4 @@
-"""Hyperliquid helpers built from recorded responses. No adapter and no network."""
+"""Hyperliquid helpers and the read-only adapter. The adapter holds no private key."""
 
 from pluri_api.exchanges.hyperliquid.instruments import (
     HyperliquidPerpetual,
