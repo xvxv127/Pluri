@@ -66,6 +66,8 @@ Interface:
 
 Error taxonomy: ValidationError, InsufficientMargin, RateLimited, AuthFailed, ExchangeRejected(code), UnknownOutcome, ExchangeDown, NotSupported. NotSupported means the adapter does not implement that operation.
 
+A read-only adapter declares `read_only` and raises NotSupported from every write method and from the private stream. The trading engine must never send orders to a read-only adapter. The engine does not exist yet; this is the rule it has to follow.
+
 ### Scaling risk
 
 Hyperliquid rate limits are per IP. At most 10 unique users can be streamed over WebSockets per IP (VERIFY). Serving many users from one server IP will not scale. Before launch, decide whether Pluri uses several egress IPs or an arrangement with the exchange.

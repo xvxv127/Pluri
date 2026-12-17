@@ -375,6 +375,9 @@ def test_can_close_positions_follows_reduce_only() -> None:
         {**_CAPABILITIES, "supports_reduce_only": False}
     )
     assert blocked.can_close_positions is False
+    read_only = ExchangeCapabilities.model_validate({**_CAPABILITIES, "read_only": True})
+    assert read_only.supports_reduce_only is True
+    assert read_only.can_close_positions is False
 
 
 def test_matrix_reviewed_on_cannot_be_in_the_future() -> None:
@@ -441,6 +444,10 @@ def _order() -> ExchangeOrder:
     return ExchangeOrder.model_validate(
         {
             "client_order_id": "abc123",
+            "instrument_symbol": "BTC-USD",
+            "order_side": "BUY",
+            "order_type": "LIMIT",
+            "reduce_only": False,
             "status": "OPEN",
             "quantity": "1",
             "filled_quantity": "0",
@@ -454,6 +461,8 @@ def _fill() -> Fill:
         {
             "exchange_trade_id": "t-1",
             "exchange_order_id": "oid-1",
+            "instrument_symbol": "BTC-USD",
+            "order_side": "BUY",
             "client_order_id": "abc123",
             "price": "100",
             "quantity": "0.01",

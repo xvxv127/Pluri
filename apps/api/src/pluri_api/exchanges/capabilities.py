@@ -49,10 +49,10 @@ class ExchangeCapabilities(DomainModel):
     def can_close_positions(self) -> bool:
         """Whether this venue may be used to close a position.
 
-        True only when reduce-only orders are supported. A venue with
-        supports_reduce_only False must not be used to close positions.
+        True only when reduce-only orders are supported and the adapter is not
+        read-only. A read-only adapter must not be used to close positions.
         """
-        return self.supports_reduce_only
+        return self.supports_reduce_only and not self.read_only
 
     @model_validator(mode="after")
     def lookup_requires_client_order_id(self) -> "ExchangeCapabilities":

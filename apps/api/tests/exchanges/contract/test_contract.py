@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from decimal import ROUND_UP, Decimal
 
 import pytest
+from pydantic import ValidationError
 from tests.exchanges.contract.harness import ContractHarness, FaultInjector
 from tests.exchanges.contract.harness_list import HARNESSES
 
@@ -115,6 +116,7 @@ _TRADING_TESTS = frozenset(
         "test_insufficient_margin_creates_nothing",
         "test_take_profit_on_the_intent_follows_the_venue_style",
         "test_post_only_cross_is_rejected",
+        "test_orders_and_fills_carry_instrument_and_side",
     }
 )
 
@@ -352,14 +354,14 @@ def _arm(injector: FaultInjector, operation: str, kind: str) -> None:
 
 async def test_exchange_code_and_capabilities_are_consistent(harness: ContractHarness) -> None:
     """exchange_code is lowercase and matches capabilities.exchange_code;
-    capabilities are internally consistent; can_close_positions is True
-    for any adapter that is used for trading.
+    capabilities are internally consistent; can_close_positions follows
+    reduce-only support and is false when the adapter is read-only.
     """
     adapter = harness.make_adapter()
     caps = adapter.capabilities
     assert adapter.exchange_code == adapter.exchange_code.lower()
     assert adapter.exchange_code == caps.exchange_code
-    assert caps.can_close_positions is True
+    assert caps.can_close_positions is (caps.supports_reduce_only and not caps.read_only)
     has_alo = TimeInForce.ALO in caps.supported_time_in_force
     assert caps.supports_post_only is has_alo
     if caps.supports_order_lookup_by_client_id:
@@ -1154,6 +1156,59 @@ async def test_post_only_cross_is_rejected(harness: ContractHarness) -> None:
     assert await adapter.get_positions(session) == []
 
 
+async def test_orders_and_fills_carry_instrument_and_side(harness: ContractHarness) -> None:
+    """Orders and fills use the instrument's canonical symbol and the order side."""
+    adapter, session, instrument = _ready(harness)
+    placed = await adapter.place_order(session, _intent(instrument, "labelled"))
+    assert placed.instrument_symbol == instrument.canonical_symbol
+    assert placed.order_side is OrderSide.BUY
+    found = await adapter.get_order_by_client_id(session, instrument, "labelled")
+    assert found is not None
+    assert found.instrument_symbol == instrument.canonical_symbol
+    assert found.order_side is OrderSide.BUY
+    fills = [
+        fill
+        for fill in await adapter.get_fills(session, _since())
+        if fill.client_order_id == "labelled"
+    ]
+    assert fills
+    assert {fill.instrument_symbol for fill in fills} == {instrument.canonical_symbol}
+    assert {fill.order_side for fill in fills} == {OrderSide.BUY}
+
+
+def test_balance_available_margin_may_be_missing() -> None:
+    """None means the venue did not report available margin. A float is rejected."""
+    missing = Balance.model_validate(
+        {
+            "account_ref": "acct-1",
+            "asset": "USDC",
+            "equity": "10",
+            "used_margin": "0",
+        }
+    )
+    assert missing.available_margin is None
+    explicit = Balance.model_validate(
+        {
+            "account_ref": "acct-1",
+            "asset": "USDC",
+            "equity": "10",
+            "available_margin": None,
+            "used_margin": "0",
+        }
+    )
+    assert explicit.available_margin is None
+    with pytest.raises(ValidationError):
+        Balance.model_validate(
+            {
+                "account_ref": "acct-1",
+                "asset": "USDC",
+                "equity": "10",
+                "available_margin": 1.5,
+                "used_margin": "0",
+            }
+        )
+
+
 async def test_order_lookup_by_venue_id_finds_the_placed_order(
     harness: ContractHarness,
 ) -> None:
@@ -1319,8 +1374,8 @@ class _ReadOnlyStub(ExchangeAdapter):
         raise NotSupported("set_tp_sl")
 
     async def subscribe_private(self, session: AdapterSession) -> AsyncIterator[AccountEvent]:
-        if False:
-            yield  # pragma: no cover
+        raise NotSupported("subscribe_private")
+        yield  # pragma: no cover
 
     async def aclose(self) -> None:
         return None
@@ -1377,3 +1432,8 @@ async def test_read_only_stub_writes_raise_not_supported() -> None:
         adapter.set_leverage(session, instrument, 2, MarginMode.CROSS),
     )
     await _expect("set_tp_sl", adapter.set_tp_sl(session, instrument, None, None))
+    with pytest.raises(NotSupported) as caught:
+        async for _event in adapter.subscribe_private(session):
+            pass
+    assert caught.value.operation == "subscribe_private"
+    assert caught.value.message == "subscribe_private is not supported"

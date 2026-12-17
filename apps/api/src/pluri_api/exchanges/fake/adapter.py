@@ -125,6 +125,7 @@ class _Order:
     leverage: int
     margin_mode: MarginMode
     exchange_order_id: str
+    created_at: datetime
     filled_quantity: Decimal = Decimal("0")
     average_price: Decimal | None = None
     status: OrderStatus = OrderStatus.OPEN
@@ -618,6 +619,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
             leverage=leverage,
             margin_mode=mode,
             exchange_order_id="",
+            created_at=self._now(),
         )
 
     def _replay(self, account: _Account, intent: OrderIntent) -> ExchangeOrder | None:
@@ -824,6 +826,8 @@ class FakeExchangeAdapter(ExchangeAdapter):
                 "exchange_trade_id": f"FAKE-t{account.trade_seq}",
                 "exchange_order_id": order.exchange_order_id,
                 "client_order_id": order.client_order_id,
+                "instrument_symbol": order.instrument.canonical_symbol,
+                "order_side": order.side,
                 "price": price,
                 "quantity": qty,
                 "fee": fee,
@@ -1086,6 +1090,13 @@ class FakeExchangeAdapter(ExchangeAdapter):
             {
                 "exchange_order_id": order.exchange_order_id,
                 "client_order_id": order.client_order_id,
+                "instrument_symbol": order.instrument.canonical_symbol,
+                "order_side": order.side,
+                "order_type": order.order_type,
+                "reduce_only": order.reduce_only,
+                "limit_price": order.limit_price,
+                "time_in_force": order.time_in_force,
+                "created_at": order.created_at,
                 "status": order.status,
                 "quantity": order.quantity,
                 "filled_quantity": order.filled_quantity,
