@@ -672,6 +672,9 @@ def _order_state(value: object, order: VenueOrder, path: str) -> tuple[VenueOrde
             return VenueOrderState.PARTIALLY_FILLED, value
         return VenueOrderState.OPEN, value
     if value == "filled":
+        # A filled row that still has size left contradicts itself. Leave it unresolved.
+        if order.remaining_size > 0:
+            return VenueOrderState.OTHER, value
         return VenueOrderState.FILLED, value
     if value == "canceled" or value == "scheduledCancel" or value.endswith("Canceled"):
         return VenueOrderState.CANCELED, value
