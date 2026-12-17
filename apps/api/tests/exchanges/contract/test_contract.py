@@ -84,7 +84,14 @@ ERROR_KINDS = [
 ]
 
 _TRADING_OPERATIONS = frozenset(
-    {"place_order", "cancel_order", "cancel_all", "close_position"}
+    {
+        "place_order",
+        "cancel_order",
+        "cancel_all",
+        "close_position",
+        "set_leverage",
+        "set_tp_sl",
+    }
 )
 
 # Tests whose body places, cancels, or closes. Skipped only when read_only is true.
@@ -117,12 +124,14 @@ _TRADING_TESTS = frozenset(
         "test_take_profit_on_the_intent_follows_the_venue_style",
         "test_post_only_cross_is_rejected",
         "test_orders_and_fills_carry_instrument_and_side",
+        "test_leverage_above_the_maximum_is_rejected",
+        "test_leverage_and_tp_sl_do_not_succeed_when_unclear",
     }
 )
 
 
 def skips_because_read_only(read_only: bool, places_or_cancels: bool) -> bool:
-    """Skip a place, cancel, or close test only when the adapter is read-only."""
+    """Skip place, cancel, close, leverage, and take-profit tests only when read-only."""
     return places_or_cancels and read_only is True
 
 
@@ -130,16 +139,6 @@ def skips_because_read_only(read_only: bool, places_or_cancels: bool) -> bool:
 def harness(request: pytest.FixtureRequest) -> ContractHarness:
     _name, build = request.param
     return build()
-
-
-@pytest.fixture(autouse=True)
-def _skip_when_faults_are_unavailable(
-    request: pytest.FixtureRequest,
-    harness: ContractHarness,
-) -> None:
-    marked = request.node.get_closest_marker("needs_faults") is not None
-    if marked and harness.fault_injector is None:
-        pytest.skip("this adapter cannot simulate faults")
 
 
 @pytest.fixture(autouse=True)
@@ -151,7 +150,17 @@ def _skip_trading_when_read_only(
     if name not in _TRADING_TESTS:
         return
     if skips_because_read_only(harness.make_adapter().capabilities.read_only, True):
-        pytest.skip("read-only adapter does not place, cancel, or close")
+        pytest.skip("read-only adapter does not place, cancel, close, or set leverage")
+
+
+@pytest.fixture(autouse=True)
+def _skip_when_faults_are_unavailable(
+    request: pytest.FixtureRequest,
+    harness: ContractHarness,
+) -> None:
+    marked = request.node.get_closest_marker("needs_faults") is not None
+    if marked and harness.fault_injector is None:
+        pytest.skip("this adapter cannot simulate faults")
 
 
 def _since() -> datetime:
@@ -380,6 +389,8 @@ async def test_secrets_never_appear_in_session_or_credential_results(
     never reveal secrets; error messages from failed calls never contain
     the session secrets.
     """
+    if harness.make_adapter().capabilities.read_only:
+        pytest.skip("read-only adapter has no key, so credential checks are NotSupported")
     adapter, session, _instrument_row = _ready(harness)
     visible = " ".join(
         [repr(session), str(session), str(session.model_dump()), session.model_dump_json()]
@@ -423,7 +434,7 @@ async def test_public_methods_raise_only_trading_errors(
         harness.make_adapter().capabilities.read_only,
         operation in _TRADING_OPERATIONS,
     ):
-        pytest.skip("read-only adapter does not place, cancel, or close")
+        pytest.skip("read-only adapter does not place, cancel, close, or set leverage")
     if kind not in injector.supported_kinds(operation):
         pytest.skip(f"{operation} does not support fault kind {kind}")
     adapter, session, instrument = _ready(harness)
@@ -1089,6 +1100,8 @@ async def test_harness_instruments_match_the_adapter(harness: ContractHarness) -
 
 def test_fake_harness_provides_a_fault_injector(harness: ContractHarness) -> None:
     """The fake harness provides a fault injector, so a skip cannot hide the fake's coverage."""
+    if not harness.name.startswith("fake"):
+        pytest.skip("this check is only for the fake harness")
     assert harness.name.startswith("fake")
     assert harness.fault_injector is not None
     assert harness.fault_injector.supported_kinds()
@@ -1236,10 +1249,13 @@ async def test_missing_venue_order_lookup_returns_none(harness: ContractHarness)
 
 
 def test_read_only_false_cannot_skip_trading_tests(harness: ContractHarness) -> None:
-    """A harness that is not read-only still runs place, cancel, and close tests."""
+    """A trading harness is not skipped. A read-only harness is skipped only by that flag."""
     read_only = harness.make_adapter().capabilities.read_only
+    assert skips_because_read_only(read_only, True) is read_only
+    assert skips_because_read_only(read_only, False) is False
+    if read_only:
+        return
     assert read_only is False
-    assert skips_because_read_only(read_only, True) is False
 
 
 class _ReadOnlyStub(ExchangeAdapter):
