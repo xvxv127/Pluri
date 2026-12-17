@@ -38,6 +38,12 @@ _AGENT_FAKE = "0x" + ("2" * 40)
 _TOKEN = re.compile(r"(?i)0x[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?(?![0-9a-fA-F])")
 _FAKE_OTHER = re.compile(r"0x3{36}[0-9a-fA-F]{4}")
 _FAKE_HASH = re.compile(r"0x0{60}[0-9a-fA-F]{4}")
+# Independent of _TOKEN. Only the fake values we ourselves write.
+_FAKE_VALUE = re.compile(
+    r"(?i)0x(?:1{40}|2{40}|3{36}[0-9a-f]{4}|0{60}[0-9a-f]{4})(?![0-9a-f])"
+)
+# A run of 40 or more hex characters, with or without a 0x prefix.
+_LONG_HEX = re.compile(r"(?i)(?<![0-9a-f])(?:0x)?[0-9a-f]{40,}(?![0-9a-f])")
 
 
 class SanitizedOutputRefused(Exception):
@@ -183,8 +189,21 @@ def forbidden_tokens(text: str, master: str) -> list[str]:
     return bad
 
 
+def final_guard_finds_secret(text: str, master: str) -> bool:
+    """Last check before writing. Does not use the token regex.
+
+    Fake values are removed first. What remains is flagged when it has a run of
+    40 or more hex characters, or the real master address. The result is only
+    true or false, so a refusal never carries the offending text.
+    """
+    cleaned = _FAKE_VALUE.sub("", text)
+    if master and re.search(re.escape(master), cleaned, flags=re.IGNORECASE):
+        return True
+    return _LONG_HEX.search(cleaned) is not None
+
+
 def write_sanitized_text(path: Path, text: str, master: str) -> None:
-    if forbidden_tokens(text, master):
+    if final_guard_finds_secret(text, master):
         raise SanitizedOutputRefused("refusing to write sanitized output")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -200,24 +219,42 @@ def _present(value: Any) -> bool:
     return value is not None and value != ""
 
 
-def order_status_queries(open_orders: Any, fills: Any) -> list[tuple[str, Any]]:
-    """Oid and cloid from the first open order, otherwise from the first fill.
+def _records(payload: Any) -> list[dict[str, Any]]:
+    if not isinstance(payload, list):
+        return []
+    return [item for item in payload if isinstance(item, dict)]
 
-    Official orderStatus sends either value in the oid field. A null cloid is skipped.
+
+def order_status_body(user: str, oid: Any) -> dict[str, Any]:
+    """Documented orderStatus body. oid is an order id or a client order id string."""
+    return {"type": "orderStatus", "user": user, "oid": oid}
+
+
+def order_status_queries(frontend_open_orders: Any, fills: Any) -> list[tuple[str, Any]]:
+    """Lookups after the main requests.
+
+    The first frontendOpenOrders row supplies the open oid, and its cloid when
+    that value is present and not null. userFills then supplies up to three
+    distinct oids, in the order they first appear. oid 1 is always requested
+    and is expected to be unknown for this account.
     """
-    order = _first_record(open_orders)
-    fill = _first_record(fills)
     queries: list[tuple[str, Any]] = []
-    oid = order.get("oid") if order else None
-    if not _present(oid) and fill is not None:
-        oid = fill.get("oid")
-    if _present(oid):
-        queries.append(("orderStatus_oid", oid))
-    cloid = order.get("cloid") if order else None
-    if not _present(cloid) and fill is not None:
-        cloid = fill.get("cloid")
-    if _present(cloid):
-        queries.append(("orderStatus_cloid", cloid))
+    order = _first_record(frontend_open_orders)
+    if order is not None and _present(order.get("oid")):
+        queries.append(("orderStatus_open_oid", order["oid"]))
+    if order is not None and _present(order.get("cloid")):
+        queries.append(("orderStatus_open_cloid", order["cloid"]))
+    seen: list[Any] = []
+    for record in _records(fills):
+        oid = record.get("oid")
+        if not _present(oid) or oid in seen:
+            continue
+        seen.append(oid)
+        if len(seen) == 3:
+            break
+    for index, oid in enumerate(seen, start=1):
+        queries.append((f"orderStatus_filled_{index}", oid))
+    queries.append(("orderStatus_unknown_oid", 1))
     return queries
 
 
@@ -297,10 +334,12 @@ def main() -> None:
             captured.append((name, body, status, payload))
 
         by_name = {name: payload for name, _, _, payload in captured}
-        follow_ups = order_status_queries(by_name.get("openOrders"), by_name.get("userFills"))
+        follow_ups = order_status_queries(
+            by_name.get("frontendOpenOrders"), by_name.get("userFills")
+        )
         for name, oid in follow_ups:
             time.sleep(PAUSE_SECONDS)
-            body = {"type": "orderStatus", "user": master, "oid": oid}
+            body = order_status_body(master, oid)
             status, payload, raw = _capture_one(client, body)
             _write_raw(RAW_DIR / f"{name}.json", raw, payload)
             print(f"{name}: HTTP {status}, {item_count(payload)} items")
@@ -333,7 +372,7 @@ def main() -> None:
     }
     manifest_text = json.dumps(manifest, indent=2) + "\n"
     combined = "".join(rendered) + manifest_text
-    if forbidden_tokens(combined, master):
+    if final_guard_finds_secret(combined, master):
         print("refusing to write sanitized files")
         raise SystemExit(1)
     FIXTURE_DIR.mkdir(parents=True, exist_ok=True)

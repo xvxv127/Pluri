@@ -1,6 +1,7 @@
 """Account capture sanitizer. No network and no real address."""
 
 import importlib.util
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -60,6 +61,8 @@ def test_sanitizer_replaces_addresses_and_hashes_and_keeps_the_rest() -> None:
     assert sanitized["nested"][0]["cloid"] == _CLOID
     assert sanitized["nested"][0]["px"] == "1.5"
     assert module.forbidden_tokens(str(sanitized), _MASTER) == []
+    rendered = json.dumps(sanitized)
+    assert module.final_guard_finds_secret(rendered, _MASTER) is False
 
 
 def test_sanitizer_mappings_are_consistent() -> None:
@@ -80,9 +83,59 @@ def test_sanitizer_mappings_are_consistent() -> None:
 def test_refuses_to_write_when_the_master_address_remains(tmp_path: Path) -> None:
     module = _script()
     target = tmp_path / "leaked.json"
-    with pytest.raises(module.SanitizedOutputRefused):
-        module.write_sanitized_text(target, '{"user": "' + _MASTER + '"}', _MASTER)
+    leaked = '{"user": "' + _MASTER + '"}'
+    with pytest.raises(module.SanitizedOutputRefused) as caught:
+        module.write_sanitized_text(target, leaked, _MASTER)
     assert not target.exists()
+    assert _MASTER.lower() not in str(caught.value).lower()
+    assert str(caught.value) == "refusing to write sanitized output"
+
+
+def test_final_guard_flags_long_hex_and_the_master_but_not_fakes() -> None:
+    module = _script()
+    guard = module.final_guard_finds_secret
+    assert guard("0x" + ("ab" * 25), _MASTER) is True
+    assert guard("ab" * 32, _MASTER) is True
+    assert guard("cd" * 35, _MASTER) is True
+    assert guard("account " + _MASTER.lower() + " is here", _MASTER) is True
+    assert guard("0x" + ("1" * 40), _MASTER) is False
+    assert guard(("0x" + ("2" * 40)).upper(), _MASTER) is False
+    assert guard("0x" + ("3" * 36) + "0001", _MASTER) is False
+    assert guard("0x" + ("0" * 60) + "00ab", _MASTER) is False
+
+
+def test_order_status_queries_use_frontend_orders_and_fills() -> None:
+    module = _script()
+    cloid = "0x" + ("ab" * 16)
+    frontend = [
+        {"coin": "BTC", "oid": 10, "cloid": cloid},
+        {"coin": "ETH", "oid": 11, "cloid": None},
+    ]
+    fills = [
+        {"coin": "BTC", "oid": 20},
+        {"coin": "BTC", "oid": 20},
+        {"coin": "ETH", "oid": 21},
+        {"oid": None},
+        {"coin": "SOL", "oid": 22},
+        {"coin": "DOGE", "oid": 23},
+    ]
+    assert module.order_status_queries(frontend, fills) == [
+        ("orderStatus_open_oid", 10),
+        ("orderStatus_open_cloid", cloid),
+        ("orderStatus_filled_1", 20),
+        ("orderStatus_filled_2", 21),
+        ("orderStatus_filled_3", 22),
+        ("orderStatus_unknown_oid", 1),
+    ]
+    no_cloid = module.order_status_queries([{"oid": 5, "cloid": None}], [])
+    assert ("orderStatus_open_oid", 5) in no_cloid
+    assert all(name != "orderStatus_open_cloid" for name, _oid in no_cloid)
+    assert no_cloid[-1] == ("orderStatus_unknown_oid", 1)
+    assert module.order_status_body(_MASTER, cloid) == {
+        "type": "orderStatus",
+        "user": _MASTER,
+        "oid": cloid,
+    }
 
 
 def test_script_allows_only_the_testnet_info_url() -> None:
