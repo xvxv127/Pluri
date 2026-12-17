@@ -3,6 +3,7 @@
 import importlib.util
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,11 @@ _EXAMPLE = Path(__file__).resolve().parents[1] / ".env.example"
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "verify_hyperliquid_agent.py"
 _ADDRESS = "0x" + ("ab" * 20)
 _KEY = "0x" + ("cd" * 32)
-# No 0x-prefixed 64-hex string is allowed in a tracked file. There are no exceptions.
+# The only allowed 0x + 64-hex strings are fake hashes: 0x, then 60 zeros, then 4 hex
+# digits. They are allowed only inside the testnet_account fixtures folder. Nothing else.
 _ALLOWED_OX64: frozenset[str] = frozenset()
+_ACCOUNT_FIXTURES = "apps/api/tests/fixtures/hyperliquid/testnet_account/"
+_FAKE_HASH = re.compile(r"(?i)0x0{60}[0-9a-fA-F]{4}")
 _OX64 = re.compile(r"(?i)(?<![0-9a-fA-F])0x[0-9a-fA-F]{64}(?![0-9a-fA-F])")
 _HEX64 = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
 _REAL_ADDRESS = re.compile(r"(?i)(?<![0-9a-fA-F])0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")
@@ -87,6 +91,46 @@ def test_derive_agent_address_matches_eth_account() -> None:
     assert derived.lower() == account.address.lower()
 
 
+def test_mismatch_exits_with_status_1(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _script()
+    monkeypatch.setattr(sys, "argv", ["verify_hyperliquid_agent.py"])
+
+    class _Settings:
+        hl_testnet_master_address = "0x" + ("11" * 20)
+        hl_testnet_agent_address = "0x" + ("22" * 20)
+
+    class _Response:
+        status_code = 200
+        text = "[]"
+
+    class _Client:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> object:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def post(self, url: str, json: object) -> _Response:
+            assert url == "https://api.hyperliquid-testnet.xyz/info"
+            return _Response()
+
+    monkeypatch.setattr(module, "_load_settings", lambda: _Settings())
+    monkeypatch.setattr(module, "_derived_address", lambda _settings: "0x" + ("33" * 20))
+    monkeypatch.setattr(module.httpx, "Client", _Client)
+    with pytest.raises(SystemExit) as caught:
+        module.main()
+    assert caught.value.code == 1
+    output = capsys.readouterr().out
+    assert "MISMATCH" in output
+    assert "agent address does not appear in the response" in output
+    assert "HTTP" not in output or "200" in output
+
+
 def test_script_allows_only_the_testnet_info_url() -> None:
     module = _script()
     assert module.ALLOWED_URLS == frozenset({"https://api.hyperliquid-testnet.xyz/info"})
@@ -102,12 +146,15 @@ def test_git_tracked_files_have_no_0x_private_keys() -> None:
         if not raw:
             continue
         relative = raw.decode()
+        normalized = relative.replace("\\", "/")
         path = _REPO_ROOT / relative
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
         for match in _OX64.findall(text):
-            if match.lower() not in allowed:
+            in_account_fixtures = normalized.startswith(_ACCOUNT_FIXTURES)
+            fake_hash_here = in_account_fixtures and _FAKE_HASH.fullmatch(match)
+            if match.lower() not in allowed and not fake_hash_here:
                 found.append(relative)
     assert found == []

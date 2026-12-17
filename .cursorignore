@@ -4,3 +4,4 @@
 .env.*.local
 .env.*
 !.env.example
+apps/api/captures_raw/

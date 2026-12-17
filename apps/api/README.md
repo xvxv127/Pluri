@@ -87,6 +87,18 @@ Check that the key belongs to the approved address. From `apps/api`:
 .venv\Scripts\python.exe scripts\verify_hyperliquid_agent.py
 ```
 
-The script does not place orders. It prints the derived address, the approved address, and whether they match, then asks the public testnet info endpoint which API wallets the master account has approved. CI never runs this script, and CI never has the private key.
+Run that from `apps/api` in PowerShell. You do not need to set PYTHONPATH. The script does not place orders. It prints the derived address, the approved address, and whether they match, then asks the public testnet info endpoint which API wallets the master account has approved. If the addresses do not match, the command ends with an error. CI never runs this script, and CI never has the private key.
+
+## Record Hyperliquid testnet account responses
+
+This reads only `HL_TESTNET_MASTER_ADDRESS` from the environment or from `.env.local`. It does not read the API wallet private key, it does not place orders, and it talks only to the testnet.
+
+From `apps/api`:
+
+```
+.venv\Scripts\python.exe scripts\capture_hyperliquid_account.py
+```
+
+Unsanitized responses are written to `apps/api/captures_raw`. That folder is not committed and Cursor does not read it. Sanitized copies, with addresses and transaction hashes replaced, are written to `apps/api/tests/fixtures/hyperliquid/testnet_account`. CI never runs this script.
 
 You do not need `.env.local` to run the health check or the tests. The health check allows the browser at `http://localhost:3000`.
