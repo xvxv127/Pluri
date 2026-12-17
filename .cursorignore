@@ -1,0 +1,6 @@
+﻿# Keep secrets out of Cursor AI features. .env.example is a template and stays visible.
+.env
+.env.local
+.env.*.local
+.env.*
+!.env.example
