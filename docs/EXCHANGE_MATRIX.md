@@ -35,6 +35,23 @@ Official docs: https://hyperliquid.gitbook.io/hyperliquid-docs
 
 Design consequences: atomic nonce counter per agent wallet; one agent wallet per account; plan for several egress IPs because private streaming and info reads look IP-limited; small or new accounts have small address budgets, so batching and cancel handling must be careful.
 
+## Hyperliquid account responses, observed on testnet 2026-12-17
+
+These notes come from the sanitized files in `apps/api/tests/fixtures/hyperliquid/testnet_account/`. **OBSERVED** means the recorded testnet files show it. **VERIFY** means it is not yet proven on mainnet or in the official docs.
+
+- **OBSERVED.** Account type comes from the info request `userAbstraction`. The recorded value is the bare string `unifiedAccount`. In a unified account, spendable equity is in `spotClearinghouseState` (USDC total about 998.96 and hold about 1.89). `clearinghouseState.marginSummary.accountValue` is only the perps view (about 1.87). A parser must not use `marginSummary.accountValue` as total equity for unified accounts. **VERIFY** for other account types.
+- **OBSERVED.** `historicalOrders` is a log of status changes. The same oid appears several times (open, then filled or canceled). Market orders have the same `statusTimestamp` on the open row and the filled row, so group by oid and let a terminal status win. Never rely on timestamps to order those rows. Observed statuses: open, filled, canceled, minTradeNtlRejected.
+- **OBSERVED.** An order worth about 9.95 USDC was rejected with `minTradeNtlRejected`, and one worth about 10.96 USDC was accepted. That is consistent with a 10 USDC minimum. **VERIFY** the exact rule.
+- **OBSERVED.** Website market orders are stored as `orderType` Market and `tif` FrontendMarket, with `limitPx` about 8 percent beyond the price (1557.7 for a buy that filled at 1442.5, and 1327.0 for a sell that filled at 1442.0).
+- **OBSERVED.** `orderStatus` for a known order is `{"status":"order","order":{"order":{...},"status":"filled","statusTimestamp":...}}`. An order id that does not exist for the account is `{"status":"unknownOid"}`.
+- **OBSERVED.** `openOrders` does not include `cloid`, `orderType`, `tif`, or `reduceOnly`. `frontendOpenOrders` does. `cloid` is null for orders placed on the website.
+- **OBSERVED.** The funding sign is opposite in two places. `userFunding` `delta.usdc` is negative when the account paid (-0.000111). `clearinghouseState` `cumFunding` is positive when the account paid (0.000111). The amount matches size times price times rate.
+- **OBSERVED.** `userRateLimit` returns `cumVlm`, `nRequestsUsed`, `nRequestsCap`, and `nRequestsSurplus`. This recording used 13 of a cap of 10030. **VERIFY** how the cap is computed in the official rate-limit docs.
+- **OBSERVED.** `extraAgents` returns a list of `{name, address, validUntil}`. `validUntil` is in milliseconds and, in this recording, about 90 days after the order timestamps. API wallets expire, so Pluri must track `validUntil` and warn users before expiry. The request type is not on the current official info pages: **VERIFY**.
+- **OBSERVED.** `subAccounts` is JSON null when there are none. `userAbstraction` is a bare JSON string.
+- **OBSERVED.** Large integers fit in a 64-bit integer. Order ids in this recording are 11 digits and trade ids are 15 digits.
+- **OBSERVED.** Both fills paid a 0.045 percent taker fee. That matches `userFees` `feeSchedule.cross` of 0.00045.
+
 ## MEXC (futures)
 
 Official docs: https://www.mexc.com/api-docs/futures/integration-guide and https://www.mexc.com/api-docs/futures/update-log

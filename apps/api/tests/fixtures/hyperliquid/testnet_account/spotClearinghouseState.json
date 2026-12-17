@@ -1,0 +1,17 @@
+{
+  "balances": [
+    {
+      "coin": "USDC",
+      "token": 0,
+      "total": "998.962361",
+      "hold": "1.891702",
+      "entryNtl": "0.0"
+    }
+  ],
+  "tokenToAvailableAfterMaintenance": [
+    [
+      0,
+      "998.783888"
+    ]
+  ]
+}

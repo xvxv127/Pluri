@@ -1,0 +1,222 @@
+[
+  {
+    "order": {
+      "coin": "ETH",
+      "side": "A",
+      "limitPx": "1327.0",
+      "sz": "0.0",
+      "oid": 67322215478,
+      "timestamp": 1797511813624,
+      "triggerCondition": "N/A",
+      "isTrigger": false,
+      "triggerPx": "0.0",
+      "children": [],
+      "isPositionTpsl": false,
+      "reduceOnly": false,
+      "orderType": "Market",
+      "origSz": "0.0076",
+      "tif": "FrontendMarket",
+      "cloid": null
+    },
+    "status": "filled",
+    "statusTimestamp": 1797511813624
+  },
+  {
+    "order": {
+      "coin": "ETH",
+      "side": "A",
+      "limitPx": "1327.0",
+      "sz": "0.0076",
+      "oid": 67322215478,
+      "timestamp": 1797511813624,
+      "triggerCondition": "N/A",
+      "isTrigger": false,
+      "triggerPx": "0.0",
+      "children": [],
+      "isPositionTpsl": false,
+      "reduceOnly": false,
+      "orderType": "Market",
+      "origSz": "0.0076",
+      "tif": "FrontendMarket",
+      "cloid": null
+    },
+    "status": "open",
+    "statusTimestamp": 1797511813624
+  },
+  {
+    "order": {
+      "coin": "ETH",
+      "side": "A",
+      "limitPx": "1327.0",
+      "sz": "0.0069",
+      "oid": 67322206846,
+      "timestamp": 1797511801107,
+      "triggerCondition": "N/A",
+      "isTrigger": false,
+      "triggerPx": "0.0",
+      "children": [],
+      "isPositionTpsl": false,
+      "reduceOnly": false,
+      "orderType": "Market",
+      "origSz": "0.0069",
+      "tif": "FrontendMarket",
+      "cloid": null
+    },
+    "status": "minTradeNtlRejected",
+    "statusTimestamp": 1797511801107
+  },
+  {
+    "order": {
+      "coin": "ETH",
+      "side": "B",
+      "limitPx": "1557.7",
+      "sz": "0.0",
+      "oid": 67322194505,
+      "timestamp": 1797511781718,
+      "triggerCondition": "N/A",
+      "isTrigger": false,
+      "triggerPx": "0.0",
+      "children": [],
+      "isPositionTpsl": false,
+      "reduceOnly": false,
+      "orderType": "Market",
+      "origSz": "0.0138",
+      "tif": "FrontendMarket",
+      "cloid": null
+    },
+    "status": "filled",
+    "statusTimestamp": 1797511781718
+  },
+  {
+    "order": {
+      "coin": "ETH",
+      "side": "B",
+      "limitPx": "1557.7",
+      "sz": "0.0138",
+      "oid": 67322194505,
+      "timestamp": 1797511781718,
+      "triggerCondition": "N/A",
+      "isTrigger": false,
+      "triggerPx": "0.0",
+      "children": [],
+      "isPositionTpsl": false,
+      "reduceOnly": false,
+      "orderType": "Market",
+      "origSz": "0.0138",
+      "tif": "FrontendMarket",
+      "cloid": null
+    },
+    "status": "open",
+    "statusTimestamp": 1797511781718
+  },
+  {
+    "order": {
+      "coin": "BTC",
+      "side": "B",
+      "limitPx": "36646.0",
+      "sz": "0.00054",
+      "oid": 67322170136,
+      "timestamp": 1797511747392,
+      "triggerCondition": "N/A",
+      "isTrigger": false,
+      "triggerPx": "0.0",
+      "children": [],
+      "isPositionTpsl": false,
+      "reduceOnly": false,
+      "orderType": "Limit",
+      "origSz": "0.00054",
+      "tif": "Gtc",
+      "cloid": null
+    },
+    "status": "open",
+    "statusTimestamp": 1797511747392
+  },
+  {
+    "order": {
+      "coin": "BTC",
+      "side": "B",
+      "limitPx": "36646.0",
+      "sz": "0.00054",
+      "oid": 67322159675,
+      "timestamp": 1797511731313,
+      "triggerCondition": "N/A",
+      "isTrigger": false,
+      "triggerPx": "0.0",
+      "children": [],
+      "isPositionTpsl": false,
+      "reduceOnly": false,
+      "orderType": "Limit",
+      "origSz": "0.00054",
+      "tif": "Gtc",
+      "cloid": null
+    },
+    "status": "canceled",
+    "statusTimestamp": 1797511745196
+  },
+  {
+    "order": {
+      "coin": "BTC",
+      "side": "B",
+      "limitPx": "36646.0",
+      "sz": "0.00054",
+      "oid": 67322156764,
+      "timestamp": 1797511727373,
+      "triggerCondition": "N/A",
+      "isTrigger": false,
+      "triggerPx": "0.0",
+      "children": [],
+      "isPositionTpsl": false,
+      "reduceOnly": false,
+      "orderType": "Limit",
+      "origSz": "0.00054",
+      "tif": "Gtc",
+      "cloid": null
+    },
+    "status": "canceled",
+    "statusTimestamp": 1797511742430
+  },
+  {
+    "order": {
+      "coin": "BTC",
+      "side": "B",
+      "limitPx": "36646.0",
+      "sz": "0.00054",
+      "oid": 67322159675,
+      "timestamp": 1797511731313,
+      "triggerCondition": "N/A",
+      "isTrigger": false,
+      "triggerPx": "0.0",
+      "children": [],
+      "isPositionTpsl": false,
+      "reduceOnly": false,
+      "orderType": "Limit",
+      "origSz": "0.00054",
+      "tif": "Gtc",
+      "cloid": null
+    },
+    "status": "open",
+    "statusTimestamp": 1797511731313
+  },
+  {
+    "order": {
+      "coin": "BTC",
+      "side": "B",
+      "limitPx": "36646.0",
+      "sz": "0.00054",
+      "oid": 67322156764,
+      "timestamp": 1797511727373,
+      "triggerCondition": "N/A",
+      "isTrigger": false,
+      "triggerPx": "0.0",
+      "children": [],
+      "isPositionTpsl": false,
+      "reduceOnly": false,
+      "orderType": "Limit",
+      "origSz": "0.00054",
+      "tif": "Gtc",
+      "cloid": null
+    },
+    "status": "open",
+    "statusTimestamp": 1797511727373
+  }
+]

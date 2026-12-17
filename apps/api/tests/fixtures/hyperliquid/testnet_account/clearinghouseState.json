@@ -1,0 +1,42 @@
+{
+  "marginSummary": {
+    "accountValue": "1.877641",
+    "totalNtlPos": "8.92366",
+    "totalRawUsd": "-7.046019",
+    "totalMarginUsed": "0.446183"
+  },
+  "crossMarginSummary": {
+    "accountValue": "1.877641",
+    "totalNtlPos": "8.92366",
+    "totalRawUsd": "-7.046019",
+    "totalMarginUsed": "0.446183"
+  },
+  "crossMaintenanceMarginUsed": "0.178473",
+  "withdrawable": "0.0",
+  "assetPositions": [
+    {
+      "type": "oneWay",
+      "position": {
+        "coin": "ETH",
+        "szi": "0.0062",
+        "leverage": {
+          "type": "cross",
+          "value": 20
+        },
+        "entryPx": "1442.5",
+        "positionValue": "8.92366",
+        "unrealizedPnl": "-0.01984",
+        "returnOnEquity": "-0.0443674177",
+        "liquidationPx": null,
+        "marginUsed": "0.446183",
+        "maxLeverage": 25,
+        "cumFunding": {
+          "allTime": "0.000111",
+          "sinceOpen": "0.000111",
+          "sinceChange": "0.000111"
+        }
+      }
+    }
+  ],
+  "time": 1797514450937
+}
