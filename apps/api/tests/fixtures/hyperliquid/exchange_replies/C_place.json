@@ -1,0 +1,13 @@
+{
+  "status": "ok",
+  "response": {
+    "type": "order",
+    "data": {
+      "statuses": [
+        {
+          "error": "Post only order would have immediately matched, bbo was 44655@44700. asset=3"
+        }
+      ]
+    }
+  }
+}

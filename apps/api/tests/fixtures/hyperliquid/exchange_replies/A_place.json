@@ -1,0 +1,16 @@
+{
+  "status": "ok",
+  "response": {
+    "type": "order",
+    "data": {
+      "statuses": [
+        {
+          "resting": {
+            "oid": 67399602798,
+            "cloid": "0x69582900fc6a094d9552f0a70876c722"
+          }
+        }
+      ]
+    }
+  }
+}

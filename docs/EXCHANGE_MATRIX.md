@@ -15,7 +15,7 @@ Official docs: https://hyperliquid.gitbook.io/hyperliquid-docs
 | Agent lifecycle | Agent wallets can be deregistered, can expire, and are pruned if the registering account has no funds. Never reuse an agent address. We need an agent_expired state and a renewal flow. | CONFIRMED |
 | Agent cannot withdraw | Required for our no-withdrawal promise. | VERIFY |
 | Client order ID | Optional 128-bit hex string on orders. | CONFIRMED |
-| Order lookup by client order ID | Info endpoint orderStatus accepts an order ID or a client order ID; an unknown order returns unknownOid. | THIRD-PARTY, VERIFY on official page |
+| Order lookup by client order ID | Info endpoint orderStatus accepts an order ID or a client order ID; an unknown order returns unknownOid. Observed live on testnet 2026-12-18: the client id may be sent in the oid field, and the reply returns that client id on the order. | OBSERVED LIVE ON TESTNET 2026-12-18 |
 | Order features | ALO, IOC and GTC limit orders; trigger orders for TP/SL (market or limit); reduce-only; optional builder fee argument. | CONFIRMED |
 | Market orders | Expression of a market order (likely an IOC limit with slippage price). | VERIFY |
 | Builder fee terms | Fee mechanics and terms for revenue sharing. | VERIFY |
@@ -29,8 +29,8 @@ Official docs: https://hyperliquid.gitbook.io/hyperliquid-docs
 | Price 97000.5 with szDecimals 5 | A third-party guide says 97000.5 is valid. The official text says it is invalid, because it is not an integer and it has more than 5 significant figures. Test with a real testnet order later. | VERIFY |
 | k-prefixed coins | Names such as kPEPE start with a lowercase k and an uppercase letter. The multiple of the base unit is unconfirmed officially. | VERIFY |
 | Collateral token 0 | Recorded spotMeta on the testnet and on mainnet both name token index 0 USDC. Recorded meta on both networks sets collateralToken to 0. | Recorded on testnet and mainnet |
-| Minimum order value | $10 appears in third-party guides. It is not stated on the official tick-and-lot page. | VERIFY |
-| Asset index | The perp asset index is the coin's position in the meta universe list. | VERIFY |
+| Minimum order value | A live testnet order below $10 was rejected with "Order must have minimum value of $10. asset=3". | OBSERVED LIVE ON TESTNET 2026-12-18 |
+| Asset index | The perp asset index is the coin's position in the meta universe list. On testnet, BTC was index 3 in the recorded universe. Placement must read the index from the instrument list and never hard-code it. | OBSERVED LIVE ON TESTNET 2026-12-18 |
 | Regional restrictions | Which jurisdictions are restricted for users. | VERIFY with lawyer |
 
 Design consequences: atomic nonce counter per agent wallet; one agent wallet per account; plan for several egress IPs because private streaming and info reads look IP-limited; small or new accounts have small address budgets, so batching and cancel handling must be careful.
@@ -133,12 +133,21 @@ Nonce rules: each new nonce must be unused, above the smallest of the 100 highes
 
 Exchange requests weigh 1 plus floor(batch length / 40). This client charges weight 1 before sending.
 
+OBSERVED LIVE ON TESTNET 2026-12-18, from `apps/api/tests/fixtures/hyperliquid/exchange_replies/`:
+
+- A resting order reply is `{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":...,"cloid":...}}]}}}`. The resting object echoes the client id that was sent.
+- A cancel success reply is `{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}`.
+- A per-order error is a status entry `{"error": "<text>"}`. The recorded minimum-value text is `Order must have minimum value of $10. asset=3`. Recorded errors end with `asset=<index>`.
+- A post-only buy priced through the book was rejected with `Post only order would have immediately matched, bbo was 44655@44700. asset=3`. The text includes the best bid and ask.
+- Cancel of an already cancelled order returned the same error as a never-placed order: `Order was never placed, already canceled, or filled. asset=3`. The engine must confirm state with a status lookup and never assume the cancel result from that text alone.
+- `orderStatus` accepted the client id in the `oid` field and returned that client id on the order.
+- Testnet BTC asset index was 3 in this run. Read the index from the instrument list, never hard-code it.
+- Signatures whose `r` or `s` had a leading zero were accepted in the minimal hex form.
+
 VERIFY:
 
 - The testnet host is still marked third-party in the table above.
-- The exact order and cancel reply shapes have not yet been recorded from a live testnet call.
 - `waitingForFill` is accepted because this task requires it. It has not been observed in a recorded fixture.
-- Looking up an order by client id through `orderStatus` is still THIRD-PARTY, VERIFY.
 - Weight 1 matches a one-order or one-cancel batch. Larger batches are not sent by this client yet.
 
 ## How to use this file

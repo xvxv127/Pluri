@@ -1,0 +1,25 @@
+{
+  "status": "order",
+  "order": {
+    "order": {
+      "coin": "BTC",
+      "side": "B",
+      "limitPx": "31274.0",
+      "sz": "0.00039",
+      "oid": 67399602798,
+      "timestamp": 1797620790678,
+      "triggerCondition": "N/A",
+      "isTrigger": false,
+      "triggerPx": "0.0",
+      "children": [],
+      "isPositionTpsl": false,
+      "reduceOnly": false,
+      "orderType": "Limit",
+      "origSz": "0.00039",
+      "tif": "Alo",
+      "cloid": "0x69582900fc6a094d9552f0a70876c722"
+    },
+    "status": "open",
+    "statusTimestamp": 1797620790678
+  }
+}

@@ -1,0 +1,166 @@
+{
+  "captures": [
+    {
+      "request_type": "A_place",
+      "request_body": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 3,
+            "b": true,
+            "p": "31274",
+            "s": "0.00039",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Alo"
+              }
+            },
+            "c": "0x69582900fc6a094d9552f0a70876c722"
+          }
+        ],
+        "grouping": "na"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:06:37.163324+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "A_place.json"
+    },
+    {
+      "request_type": "A_orderStatus_cloid",
+      "request_body": {
+        "type": "orderStatus",
+        "user": "0x1111111111111111111111111111111111111111",
+        "oid": "0x69582900fc6a094d9552f0a70876c722"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:06:37.163324+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "A_orderStatus_cloid.json"
+    },
+    {
+      "request_type": "A_cancel_cloid",
+      "request_body": {
+        "type": "cancelByCloid",
+        "cancels": [
+          {
+            "asset": 3,
+            "cloid": "0x69582900fc6a094d9552f0a70876c722"
+          }
+        ]
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:06:37.163324+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "A_cancel_cloid.json"
+    },
+    {
+      "request_type": "A_cancel_cloid_again",
+      "request_body": {
+        "type": "cancelByCloid",
+        "cancels": [
+          {
+            "asset": 3,
+            "cloid": "0x69582900fc6a094d9552f0a70876c722"
+          }
+        ]
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:06:37.163324+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "A_cancel_cloid_again.json"
+    },
+    {
+      "request_type": "B_place",
+      "request_body": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 3,
+            "b": true,
+            "p": "31274",
+            "s": "0.00016",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Alo"
+              }
+            },
+            "c": "0x1c258b265a16f94b83d1661a3d06fb30"
+          }
+        ],
+        "grouping": "na"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:06:37.163324+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "B_place.json"
+    },
+    {
+      "request_type": "C_place",
+      "request_body": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 3,
+            "b": true,
+            "p": "46912",
+            "s": "0.00039",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Alo"
+              }
+            },
+            "c": "0x89413d735b585be1d6bd0b45f667316f"
+          }
+        ],
+        "grouping": "na"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:06:37.163324+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "C_place.json"
+    },
+    {
+      "request_type": "D_sig_r",
+      "request_body": {
+        "type": "cancel",
+        "cancels": [
+          {
+            "a": 3,
+            "o": 1
+          }
+        ]
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:06:37.163324+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "D_sig_r.json"
+    },
+    {
+      "request_type": "D_sig_s",
+      "request_body": {
+        "type": "cancel",
+        "cancels": [
+          {
+            "a": 3,
+            "o": 1
+          }
+        ]
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:06:37.163324+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "D_sig_s.json"
+    }
+  ]
+}

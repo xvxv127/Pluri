@@ -329,6 +329,8 @@ def _status_word(raw: object) -> str:
 
 
 def _accepted_cancel(raw: object) -> bool | None:
+    if isinstance(raw, dict) and raw.get("status") == "err":
+        return False
     try:
         outcomes = parse_cancel_response(raw, 1)
     except UnknownOutcome:
