@@ -1,6 +1,7 @@
 """Adapter contract suite. Parametrized by harness so another venue can reuse it."""
 
 import asyncio
+import inspect
 from collections.abc import AsyncIterator, Awaitable
 from datetime import UTC, datetime
 from decimal import ROUND_UP, Decimal
@@ -83,18 +84,7 @@ ERROR_KINDS = [
     ("EXCHANGE_DOWN", ExchangeDown),
 ]
 
-_TRADING_OPERATIONS = frozenset(
-    {
-        "place_order",
-        "cancel_order",
-        "cancel_all",
-        "close_position",
-        "set_leverage",
-        "set_tp_sl",
-    }
-)
-
-# Tests whose body places, cancels, or closes. Skipped only when read_only is true.
+# Tests whose body places, cancels, or closes. Skipped per required capability.
 _TRADING_TESTS = frozenset(
     {
         "test_cancelled_place_order_is_not_swallowed",
@@ -129,9 +119,130 @@ _TRADING_TESTS = frozenset(
     }
 )
 
+# "trading" means the adapter is not read-only: it can place and cancel.
+_TEST_CAPABILITIES: dict[str, frozenset[str]] = {
+    "test_cancelled_place_order_is_not_swallowed": frozenset({"trading"}),
+    "test_place_order_keeps_a_single_order_for_one_client_id": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_simultaneous_same_client_order_id_creates_one_order": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_rejected_order_leaves_nothing": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_unknown_outcomes_are_not_retried": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_timeout_after_send_on_a_resting_limit": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_timeout_after_send_on_close_position": frozenset(
+        {"trading", "can_close_positions", "supports_order_lookup_by_client_id"}
+    ),
+    "test_missing_order_lookup_returns_none": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_stale_lookup_none_must_be_rechecked": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_order_lookup_by_venue_id_finds_the_placed_order": frozenset({"trading"}),
+    "test_cancel_of_a_terminal_order_returns_its_final_state": frozenset({"trading"}),
+    "test_cancel_all_returns_every_order_that_was_open": frozenset(
+        {"trading", "supports_cancel_all"}
+    ),
+    "test_close_position_closes_the_open_size_without_flipping": frozenset(
+        {"trading", "can_close_positions"}
+    ),
+    "test_close_position_can_be_partial_and_hedge_sides_stay_separate": frozenset(
+        {"trading", "can_close_positions"}
+    ),
+    "test_reduce_only_that_does_not_reduce_is_rejected": frozenset(
+        {"trading", "supports_reduce_only", "supports_order_lookup_by_client_id"}
+    ),
+    "test_open_orders_fills_and_positions_are_complete": frozenset({"trading"}),
+    "test_returned_numbers_are_decimals": frozenset({"trading"}),
+    "test_private_stream_reports_activity_and_a_gap": frozenset({"trading"}),
+    "test_dropped_events_stream_still_shows_the_fill": frozenset({"trading"}),
+    "test_aclose_blocks_later_calls_and_can_be_repeated": frozenset({"trading"}),
+    "test_accounts_stay_isolated_under_concurrent_orders": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_one_account_trades_while_the_other_is_delayed": frozenset({"trading"}),
+    "test_a_fault_for_one_account_does_not_affect_the_other": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_insufficient_margin_creates_nothing": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_take_profit_on_the_intent_follows_the_venue_style": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_post_only_cross_is_rejected": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_orders_and_fills_carry_instrument_and_side": frozenset(
+        {"trading", "supports_order_lookup_by_client_id"}
+    ),
+    "test_leverage_above_the_maximum_is_rejected": frozenset(
+        {"trading", "supports_set_leverage"}
+    ),
+    "test_leverage_and_tp_sl_do_not_succeed_when_unclear": frozenset(
+        {"trading", "supports_set_leverage", "supports_tp_sl"}
+    ),
+}
+
+_OPERATION_CAPABILITIES: dict[str, frozenset[str]] = {
+    "place_order": frozenset({"trading"}),
+    "cancel_order": frozenset({"trading"}),
+    "cancel_all": frozenset({"trading", "supports_cancel_all"}),
+    "close_position": frozenset({"trading", "can_close_positions"}),
+    "set_leverage": frozenset({"trading", "supports_set_leverage"}),
+    "set_tp_sl": frozenset({"trading", "supports_tp_sl"}),
+}
+
+_TRADING_SOURCE_MARKERS = (
+    ".place_order(",
+    ".cancel_order(",
+    ".cancel_all(",
+    ".close_position(",
+    ".set_leverage(",
+    ".set_tp_sl(",
+)
+
+_SOURCE_SCAN_ALLOWLIST = frozenset(
+    {
+        "test_public_methods_raise_only_trading_errors",
+        "test_read_only_stub_writes_raise_not_supported",
+        "test_every_trading_test_has_a_capability_mapping",
+        "test_trading_harness_is_not_skipped_for_supported_operations",
+    }
+)
+
+
+def _capability_holds(caps: ExchangeCapabilities, name: str) -> bool:
+    if name == "trading":
+        return caps.read_only is False
+    value = getattr(caps, name)
+    if not isinstance(value, bool):
+        raise AssertionError(f"{name} is not a boolean capability")
+    return value
+
+
+def skips_because_unsupported(
+    caps: ExchangeCapabilities,
+    required: frozenset[str],
+) -> bool:
+    """Skip a trading test when the adapter is read-only or lacks a required capability."""
+    if not required:
+        return False
+    if caps.read_only:
+        return True
+    return any(not _capability_holds(caps, name) for name in required)
+
 
 def skips_because_read_only(read_only: bool, places_or_cancels: bool) -> bool:
-    """Skip place, cancel, close, leverage, and take-profit tests only when read-only."""
+    """Kept for the read-only meaning: no trading at all when read_only is true."""
     return places_or_cancels and read_only is True
 
 
@@ -142,15 +253,17 @@ def harness(request: pytest.FixtureRequest) -> ContractHarness:
 
 
 @pytest.fixture(autouse=True)
-def _skip_trading_when_read_only(
+def _skip_trading_when_unsupported(
     request: pytest.FixtureRequest,
     harness: ContractHarness,
 ) -> None:
     name = request.node.originalname or request.node.name
-    if name not in _TRADING_TESTS:
+    required = _TEST_CAPABILITIES.get(name)
+    if required is None:
         return
-    if skips_because_read_only(harness.make_adapter().capabilities.read_only, True):
-        pytest.skip("read-only adapter does not place, cancel, close, or set leverage")
+    caps = harness.make_adapter().capabilities
+    if skips_because_unsupported(caps, required):
+        pytest.skip("adapter does not support every operation this test needs")
 
 
 @pytest.fixture(autouse=True)
@@ -379,6 +492,10 @@ async def test_exchange_code_and_capabilities_are_consistent(harness: ContractHa
         assert OrderType.LIMIT in caps.supported_order_types
     if caps.supports_leverage_per_side:
         assert PositionMode.HEDGE in caps.position_modes
+    if caps.read_only:
+        assert caps.supports_cancel_all is False
+        assert caps.supports_set_leverage is False
+        assert caps.supports_tp_sl is False
 
 
 async def test_secrets_never_appear_in_session_or_credential_results(
@@ -430,11 +547,9 @@ async def test_public_methods_raise_only_trading_errors(
     kind that the harness supports and check the exception type).
     """
     injector = _faults(harness)
-    if skips_because_read_only(
-        harness.make_adapter().capabilities.read_only,
-        operation in _TRADING_OPERATIONS,
-    ):
-        pytest.skip("read-only adapter does not place, cancel, close, or set leverage")
+    required = _OPERATION_CAPABILITIES.get(operation, frozenset())
+    if skips_because_unsupported(harness.make_adapter().capabilities, required):
+        pytest.skip("adapter does not support this trading operation")
     if kind not in injector.supported_kinds(operation):
         pytest.skip(f"{operation} does not support fault kind {kind}")
     adapter, session, instrument = _ready(harness)
@@ -1248,14 +1363,42 @@ async def test_missing_venue_order_lookup_returns_none(harness: ContractHarness)
     assert await adapter.get_order_by_venue_id(session, instrument, "9000000000001") is None
 
 
-def test_read_only_false_cannot_skip_trading_tests(harness: ContractHarness) -> None:
-    """A trading harness is not skipped. A read-only harness is skipped only by that flag."""
-    read_only = harness.make_adapter().capabilities.read_only
-    assert skips_because_read_only(read_only, True) is read_only
-    assert skips_because_read_only(read_only, False) is False
-    if read_only:
+def test_trading_harness_is_not_skipped_for_supported_operations(
+    harness: ContractHarness,
+) -> None:
+    """A full trading harness runs every mapped test. A read-only harness skips them all."""
+    caps = harness.make_adapter().capabilities
+    if caps.read_only:
+        for required in _TEST_CAPABILITIES.values():
+            assert skips_because_unsupported(caps, required) is True
         return
-    assert read_only is False
+    for required in _TEST_CAPABILITIES.values():
+        assert skips_because_unsupported(caps, required) is False
+
+
+def test_every_trading_test_has_a_capability_mapping() -> None:
+    """Tripwire: every trading test is mapped, and every mapping names a real test."""
+    import tests.exchanges.contract.test_contract as module
+
+    defined = {
+        name
+        for name, value in inspect.getmembers(module, inspect.isfunction)
+        if name.startswith("test_")
+    }
+    missing = sorted(_TRADING_TESTS - set(_TEST_CAPABILITIES))
+    extra = sorted(set(_TEST_CAPABILITIES) - _TRADING_TESTS)
+    unknown = sorted(_TRADING_TESTS - defined)
+    assert missing == []
+    assert extra == []
+    assert unknown == []
+    unmapped: list[str] = []
+    for name in sorted(defined):
+        if name in _TRADING_TESTS or name in _SOURCE_SCAN_ALLOWLIST:
+            continue
+        source = inspect.getsource(getattr(module, name))
+        if any(marker in source for marker in _TRADING_SOURCE_MARKERS):
+            unmapped.append(name)
+    assert unmapped == []
 
 
 class _ReadOnlyStub(ExchangeAdapter):
@@ -1406,6 +1549,7 @@ async def test_read_only_stub_writes_raise_not_supported() -> None:
     """A read-only adapter refuses every write, and only those tests are skipped."""
     adapter = _ReadOnlyStub()
     assert adapter.capabilities.read_only is True
+    assert skips_because_unsupported(adapter.capabilities, frozenset({"trading"})) is True
     assert skips_because_read_only(adapter.capabilities.read_only, True) is True
     assert skips_because_read_only(adapter.capabilities.read_only, False) is False
     session = AdapterSession(

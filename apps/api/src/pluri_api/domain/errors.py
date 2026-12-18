@@ -49,9 +49,24 @@ class ExchangeRejected(TradingError):
 
 
 class UnknownOutcome(TradingError):
-    """The request may or may not have reached the exchange."""
+    """The request may or may not have reached the exchange.
+
+    ``conclusive_after_ms`` is the absolute local epoch time in milliseconds
+    after which a lookup by client id is conclusive. None means no such time
+    was recorded.
+    """
 
     code = "unknown_outcome"
+
+    def __init__(self, message: str, conclusive_after_ms: int | None = None) -> None:
+        if conclusive_after_ms is not None and (
+            isinstance(conclusive_after_ms, bool)
+            or not isinstance(conclusive_after_ms, int)
+            or conclusive_after_ms < 0
+        ):
+            raise ValidationFailed("conclusive_after_ms must be a non-negative whole number")
+        self.conclusive_after_ms = conclusive_after_ms
+        super().__init__(message)
 
 
 class ExchangeDown(TradingError):

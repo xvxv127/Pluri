@@ -32,6 +32,9 @@ class ExchangeCapabilities(DomainModel):
     supports_leverage_per_side: bool
     supports_client_order_id: bool
     supports_order_lookup_by_client_id: bool
+    supports_cancel_all: bool = False
+    supports_set_leverage: bool = False
+    supports_tp_sl: bool = False
     max_orders_per_batch: PositiveInt
     has_testnet: bool
     market_order_style: MarketOrderStyle
@@ -58,6 +61,14 @@ class ExchangeCapabilities(DomainModel):
     def lookup_requires_client_order_id(self) -> "ExchangeCapabilities":
         if self.supports_order_lookup_by_client_id and not self.supports_client_order_id:
             raise ValueError("order lookup by client id requires client order id support")
+        return self
+
+    @model_validator(mode="after")
+    def read_only_supports_no_trading_operations(self) -> "ExchangeCapabilities":
+        if not self.read_only:
+            return self
+        if self.supports_cancel_all or self.supports_set_leverage or self.supports_tp_sl:
+            raise ValueError("a read-only adapter cannot support trading operations")
         return self
 
     @model_validator(mode="after")
