@@ -1,8 +1,9 @@
 """Measure the Hyperliquid testnet clock from one info Date header.
 
-Read-only. No key. Testnet only. Prints only header_present, offset_ms,
-round_trip_ms, and WITHIN_LIMIT or OUTSIDE_LIMIT. Never prints headers,
-bodies or addresses. The application never imports this. CI never runs it.
+Read-only. No key. Testnet only. On success prints header_present yes,
+offset_ms, round_trip_ms, and WITHIN_LIMIT or OUTSIDE_LIMIT. On failure
+prints probe_failed and the reason word only. Never prints headers, bodies
+or addresses. The application never imports this. CI never runs it.
 """
 
 import asyncio
@@ -21,6 +22,8 @@ import httpx  # noqa: E402
 from pluri_api.domain.errors import TradingError  # noqa: E402
 from pluri_api.exchanges.hyperliquid.clock import (  # noqa: E402
     TESTNET_INFO_URL,
+    ClockProbeError,
+    ClockProbeFailure,
     probe_exchange_clock,
 )
 from pluri_api.exchanges.hyperliquid.info_client import HyperliquidNetwork  # noqa: E402
@@ -36,7 +39,7 @@ def _now_ms() -> int:
 
 async def _run() -> int:
     if TESTNET_INFO_URL != _TESTNET_INFO_URL:
-        print("header_present no")
+        print(f"probe_failed {ClockProbeFailure.TRANSPORT.value}")
         return 1
     http = httpx.AsyncClient(timeout=10.0, follow_redirects=False)
     try:
@@ -45,8 +48,11 @@ async def _run() -> int:
             _now_ms,
             HyperliquidNetwork.TESTNET,
         )
+    except ClockProbeError as exc:
+        print(f"probe_failed {exc.reason.value}")
+        return 1
     except TradingError:
-        print("header_present no")
+        print(f"probe_failed {ClockProbeFailure.TRANSPORT.value}")
         return 1
     finally:
         await http.aclose()

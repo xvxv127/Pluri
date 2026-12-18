@@ -1,10 +1,13 @@
 """Hyperliquid exchange clock probe and skew guard. Testnet only. No key.
 
-The Date header has 1 second resolution, so offset_ms carries up to about
-1 second of uncertainty. The guard limit of 2 seconds therefore leaves a
-real worst case of about 3 seconds, which still keeps the exchange clock
-past the signed expiry at the conclusive deadline: deadline + 10 seconds
-local means at least deadline + 7 seconds exchange.
+The Date header is stamped somewhere inside the round trip, so the midpoint
+has up to half the round trip of extra uncertainty. The raw offset, Date
+minus the local midpoint, of a perfect clock lies in about (-1000, 0] ms
+because Date is truncated to whole seconds. The worst case for an exchange
+clock behind the local one is about 2 s plus 1 s, half of the capped round
+trip, which is 3 s. That still keeps the exchange past the signed expiry at
+the local deadline + 10 s, at least deadline + 7 s. An exchange clock ahead
+of ours is harmless for that rule.
 
 The Date header as the clock source is VERIFY until a live probe has run.
 """
@@ -15,6 +18,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from email.utils import parsedate_to_datetime
+from enum import StrEnum
 
 import httpx
 
@@ -30,9 +34,29 @@ Probe = Callable[[], Awaitable["ExchangeClockReading"]]
 PROBE_INFO_TYPE = "allMids"
 PROBE_INFO_WEIGHT = info_weight(PROBE_INFO_TYPE)
 TESTNET_INFO_URL = TESTNET_EXCHANGE_URL.removesuffix("/exchange") + "/info"
+MAX_ROUND_TRIP_MS = 2000
 _TIMEOUT_SECONDS = 10.0
 _UNMEASURED = "exchange clock could not be measured"
 _SKEW = "local clock differs from the exchange clock by more than the allowed limit"
+
+
+class ClockProbeFailure(StrEnum):
+    """Why a clock probe could not produce a reading."""
+
+    NO_HEADER = "NO_HEADER"
+    BAD_HEADER = "BAD_HEADER"
+    HTTP_STATUS = "HTTP_STATUS"
+    TRANSPORT = "TRANSPORT"
+    SLOW_REPLY = "SLOW_REPLY"
+    BAD_LOCAL_CLOCK = "BAD_LOCAL_CLOCK"
+
+
+class ClockProbeError(ExchangeDown):
+    """The exchange clock could not be measured. The message never carries venue text."""
+
+    def __init__(self, reason: ClockProbeFailure) -> None:
+        self.reason = reason
+        super().__init__(_UNMEASURED)
 
 
 class ExchangeClockReading(DomainModel):
@@ -43,7 +67,20 @@ class ExchangeClockReading(DomainModel):
     measured_at_ms: int
 
 
-def _require_ms(clock: Clock) -> int:
+def _positive_ms(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValidationFailed(f"{name} must be a positive whole number")
+    return value
+
+
+def _probe_ms(clock: Clock) -> int:
+    now = clock()
+    if isinstance(now, bool) or not isinstance(now, int):
+        raise ClockProbeError(ClockProbeFailure.BAD_LOCAL_CLOCK)
+    return now
+
+
+def _guard_ms(clock: Clock) -> int:
     now = clock()
     if isinstance(now, bool) or not isinstance(now, int):
         raise ValidationFailed("clock probe clock is invalid")
@@ -52,15 +89,15 @@ def _require_ms(clock: Clock) -> int:
 
 def _exchange_ms(header: str | None) -> int:
     if header is None or header == "":
-        raise ExchangeDown(_UNMEASURED)
+        raise ClockProbeError(ClockProbeFailure.NO_HEADER)
     try:
         parsed = parsedate_to_datetime(header)
     except (TypeError, ValueError, IndexError, OverflowError):
-        raise ExchangeDown(_UNMEASURED) from None
+        raise ClockProbeError(ClockProbeFailure.BAD_HEADER) from None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ExchangeDown(_UNMEASURED)
+        raise ClockProbeError(ClockProbeFailure.BAD_HEADER)
     if parsed.utcoffset() != timedelta(0):
-        raise ExchangeDown(_UNMEASURED)
+        raise ClockProbeError(ClockProbeFailure.BAD_HEADER)
     return int(parsed.timestamp() * 1000)
 
 
@@ -72,13 +109,14 @@ async def probe_exchange_clock(
     """Send one unauthenticated testnet info request and read only the Date header.
 
     Never retries. Missing, malformed or naive Date, any transport error,
-    timeout or non-200 raises ExchangeDown with a fixed message.
+    timeout, non-200 or a round trip above MAX_ROUND_TRIP_MS raises
+    ClockProbeError with a fixed message.
     """
     if network is HyperliquidNetwork.MAINNET:
         raise ValidationFailed("hyperliquid clock probe is testnet only")
     if network is not HyperliquidNetwork.TESTNET:
         raise ValidationFailed("hyperliquid network is not supported")
-    send_ms = _require_ms(clock)
+    send_ms = _probe_ms(clock)
     try:
         response = await http.post(
             TESTNET_INFO_URL,
@@ -86,19 +124,22 @@ async def probe_exchange_clock(
             timeout=_TIMEOUT_SECONDS,
         )
     except httpx.TimeoutException:
-        raise ExchangeDown(_UNMEASURED) from None
+        raise ClockProbeError(ClockProbeFailure.TRANSPORT) from None
     except httpx.TransportError:
-        raise ExchangeDown(_UNMEASURED) from None
-    receive_ms = _require_ms(clock)
+        raise ClockProbeError(ClockProbeFailure.TRANSPORT) from None
+    receive_ms = _probe_ms(clock)
     if response.status_code != 200:
-        raise ExchangeDown(_UNMEASURED)
+        raise ClockProbeError(ClockProbeFailure.HTTP_STATUS)
     exchange_ms = _exchange_ms(response.headers.get("Date"))
     if receive_ms < send_ms:
-        raise ExchangeDown(_UNMEASURED)
+        raise ClockProbeError(ClockProbeFailure.BAD_LOCAL_CLOCK)
+    round_trip_ms = receive_ms - send_ms
+    if round_trip_ms > MAX_ROUND_TRIP_MS:
+        raise ClockProbeError(ClockProbeFailure.SLOW_REPLY)
     midpoint_ms = (send_ms + receive_ms) // 2
     return ExchangeClockReading(
         offset_ms=exchange_ms - midpoint_ms,
-        round_trip_ms=receive_ms - send_ms,
+        round_trip_ms=round_trip_ms,
         measured_at_ms=receive_ms,
     )
 
@@ -115,8 +156,8 @@ class ClockSkewGuard:
     ) -> None:
         self._probe = probe
         self._clock = clock
-        self._max_skew_ms = max_skew_ms
-        self._max_age_ms = max_age_ms
+        self._max_skew_ms = _positive_ms(max_skew_ms, "max_skew_ms")
+        self._max_age_ms = _positive_ms(max_age_ms, "max_age_ms")
         self._lock = asyncio.Lock()
         self._inflight: asyncio.Task[ExchangeClockReading] | None = None
         self._accepted: ExchangeClockReading | None = None
@@ -125,8 +166,14 @@ class ClockSkewGuard:
     def _fresh(self, reading: ExchangeClockReading | None) -> bool:
         if reading is None:
             return False
-        age = _require_ms(self._clock) - reading.measured_at_ms
+        age = _guard_ms(self._clock) - reading.measured_at_ms
         return 0 <= age < self._max_age_ms
+
+    def _forget(self, task: asyncio.Task[ExchangeClockReading]) -> None:
+        if self._inflight is task:
+            self._inflight = None
+        if not task.cancelled():
+            task.exception()
 
     async def ensure_within_limit(self) -> None:
         """Reuse a young accepted reading, or run one shared probe. Fail closed."""
@@ -135,19 +182,14 @@ class ClockSkewGuard:
         async with self._lock:
             if self._fresh(self._accepted):
                 return
-            if self._inflight is None:
-                self._inflight = asyncio.create_task(self._probe())
-            task = self._inflight
-        try:
-            reading = await task
-        except Exception:
-            async with self._lock:
-                if self._inflight is task:
-                    self._inflight = None
-            raise
+            if self._inflight is None or self._inflight.done():
+                task = asyncio.create_task(self._probe())
+                task.add_done_callback(self._forget)
+                self._inflight = task
+            else:
+                task = self._inflight
+        reading = await asyncio.shield(task)
         async with self._lock:
-            if self._inflight is task:
-                self._inflight = None
             self.last_reading = reading
             if abs(reading.offset_ms) > self._max_skew_ms:
                 self._accepted = None
