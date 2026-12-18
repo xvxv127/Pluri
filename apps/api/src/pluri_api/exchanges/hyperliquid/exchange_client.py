@@ -62,11 +62,16 @@ class HyperliquidExchangeClient:
         action: object,
         nonce: int,
         signature: object,
+        expires_after: int | None = None,
     ) -> dict[str, object]:
-        """Send one action. A timeout or unclear reply is UnknownOutcome. Never retried."""
+        """Send one action. A timeout or unclear reply is UnknownOutcome. Never retried.
+
+        When expires_after is given, the caller must have signed with that same
+        value. Signing already supports expires_after.
+        """
         if self._closed:
             raise ValidationFailed("hyperliquid exchange client is closed")
-        body = _request_body(action, nonce, signature)
+        body = _request_body(action, nonce, signature, expires_after)
         await self._limiter.acquire(_WEIGHT)
         try:
             response = await self._http.post(
@@ -127,7 +132,12 @@ class HyperliquidExchangeClient:
         logger.info("exchange request status=%s", status)
 
 
-def _request_body(action: object, nonce: int, signature: object) -> dict[str, object]:
+def _request_body(
+    action: object,
+    nonce: int,
+    signature: object,
+    expires_after: int | None = None,
+) -> dict[str, object]:
     if not isinstance(action, dict):
         raise ValidationFailed("exchange action is invalid")
     if isinstance(nonce, bool) or not isinstance(nonce, int) or nonce < 0:
@@ -141,11 +151,22 @@ def _request_body(action: object, nonce: int, signature: object) -> dict[str, ob
         raise ValidationFailed("exchange signature is invalid")
     if not isinstance(signature["r"], str) or not isinstance(signature["s"], str):
         raise ValidationFailed("exchange signature is invalid")
-    return {
+    body: dict[str, object] = {
         "action": action,
         "nonce": nonce,
         "signature": {"r": signature["r"], "s": signature["s"], "v": recovery},
     }
+    if expires_after is None:
+        return body
+    invalid_expiry = (
+        isinstance(expires_after, bool)
+        or not isinstance(expires_after, int)
+        or expires_after < 0
+    )
+    if invalid_expiry:
+        raise ValidationFailed("exchange expires_after is invalid")
+    body["expiresAfter"] = expires_after
+    return body
 
 
 def _decode_object(content: bytes) -> dict[str, object]:
