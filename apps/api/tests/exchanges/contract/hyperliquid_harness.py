@@ -1,5 +1,6 @@
 """Contract harness for the read-only Hyperliquid adapter. No network and no key."""
 
+import hashlib
 from decimal import Decimal
 
 from pydantic import SecretStr
@@ -61,6 +62,13 @@ class HyperliquidReadHarness:
 
     def set_market(self, symbol: str, mid_price: Decimal, spread: Decimal) -> None:
         return None
+
+    def client_id(self, label: str) -> str:
+        """First 32 hex characters of sha256(label), lowercase.
+
+        Hyperliquid client ids in this suite are 32 lowercase hex characters.
+        """
+        return hashlib.sha256(label.encode()).hexdigest()[:32]
 
     @property
     def fault_injector(self):

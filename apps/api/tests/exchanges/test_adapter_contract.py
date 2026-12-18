@@ -369,15 +369,66 @@ def test_read_only_defaults_to_false() -> None:
     assert marked.read_only is True
 
 
-def test_can_close_positions_follows_reduce_only() -> None:
-    assert ExchangeCapabilities.model_validate(_CAPABILITIES).can_close_positions is True
-    blocked = ExchangeCapabilities.model_validate(
-        {**_CAPABILITIES, "supports_reduce_only": False}
-    )
-    assert blocked.can_close_positions is False
-    read_only = ExchangeCapabilities.model_validate({**_CAPABILITIES, "read_only": True})
-    assert read_only.supports_reduce_only is True
-    assert read_only.can_close_positions is False
+def test_supports_close_position_defaults_to_false() -> None:
+    caps = ExchangeCapabilities.model_validate(_CAPABILITIES)
+    assert caps.supports_close_position is False
+    assert caps.can_close_positions is False
+
+
+@pytest.mark.parametrize(
+    ("supports_close_position", "supports_reduce_only", "read_only", "expected"),
+    [
+        (False, False, False, False),
+        (False, False, True, False),
+        (False, True, False, False),
+        (False, True, True, False),
+        (True, True, False, True),
+    ],
+)
+def test_can_close_positions_truth_table(
+    supports_close_position: bool,
+    supports_reduce_only: bool,
+    read_only: bool,
+    expected: bool,
+) -> None:
+    payload = {
+        **_CAPABILITIES,
+        "supports_close_position": supports_close_position,
+        "supports_reduce_only": supports_reduce_only,
+        "read_only": read_only,
+    }
+    if read_only:
+        payload["supports_cancel_all"] = False
+        payload["supports_set_leverage"] = False
+        payload["supports_tp_sl"] = False
+        payload["supports_private_stream"] = False
+    caps = ExchangeCapabilities.model_validate(payload)
+    assert caps.can_close_positions is expected
+
+
+@pytest.mark.parametrize(
+    "payload, match",
+    [
+        (
+            {
+                **_CAPABILITIES,
+                "supports_close_position": True,
+                "supports_reduce_only": False,
+            },
+            "supports_reduce_only",
+        ),
+        (
+            {**_CAPABILITIES, "supports_close_position": True, "read_only": True},
+            "read-only adapter cannot support trading operations",
+        ),
+    ],
+)
+def test_close_position_validators_refuse_bad_combinations(
+    payload: dict[str, object],
+    match: str,
+) -> None:
+    with pytest.raises(ValidationError, match=match):
+        ExchangeCapabilities.model_validate(payload)
 
 
 def test_matrix_reviewed_on_cannot_be_in_the_future() -> None:

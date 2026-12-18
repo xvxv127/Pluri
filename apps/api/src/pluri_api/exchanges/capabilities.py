@@ -32,6 +32,11 @@ class ExchangeCapabilities(DomainModel):
     supports_leverage_per_side: bool
     supports_client_order_id: bool
     supports_order_lookup_by_client_id: bool
+    supports_cancel_all: bool = False
+    supports_set_leverage: bool = False
+    supports_tp_sl: bool = False
+    supports_private_stream: bool = False
+    supports_close_position: bool = False
     max_orders_per_batch: PositiveInt
     has_testnet: bool
     market_order_style: MarketOrderStyle
@@ -49,15 +54,44 @@ class ExchangeCapabilities(DomainModel):
     def can_close_positions(self) -> bool:
         """Whether this venue may be used to close a position.
 
-        True only when reduce-only orders are supported and the adapter is not
-        read-only. A read-only adapter must not be used to close positions.
+        True only when close_position is declared, reduce-only orders are
+        supported, and the adapter is not read-only. Reduce-only support alone
+        does not mean the adapter implements close_position.
         """
-        return self.supports_reduce_only and not self.read_only
+        return (
+            self.supports_close_position
+            and self.supports_reduce_only
+            and not self.read_only
+        )
 
     @model_validator(mode="after")
     def lookup_requires_client_order_id(self) -> "ExchangeCapabilities":
         if self.supports_order_lookup_by_client_id and not self.supports_client_order_id:
             raise ValueError("order lookup by client id requires client order id support")
+        return self
+
+    @model_validator(mode="after")
+    def read_only_supports_no_trading_operations(self) -> "ExchangeCapabilities":
+        if not self.read_only:
+            return self
+        if (
+            self.supports_cancel_all
+            or self.supports_set_leverage
+            or self.supports_tp_sl
+            or self.supports_private_stream
+            or self.supports_close_position
+        ):
+            raise ValueError("a read-only adapter cannot support trading operations")
+        return self
+
+    @model_validator(mode="after")
+    def close_position_requires_reduce_only_and_writes(self) -> "ExchangeCapabilities":
+        if not self.supports_close_position:
+            return self
+        if not self.supports_reduce_only:
+            raise ValueError("supports_close_position requires supports_reduce_only")
+        if self.read_only:
+            raise ValueError("supports_close_position requires a writable adapter")
         return self
 
     @model_validator(mode="after")

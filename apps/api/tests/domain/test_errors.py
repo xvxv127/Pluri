@@ -64,3 +64,33 @@ def test_exchange_rejected_keeps_exchange_text() -> None:
     assert error.exchange_code == "2001"
     assert error.exchange_text == "min size"
     assert "min size" not in error.message
+
+
+def test_unknown_outcome_conclusive_after_ms_defaults_to_none() -> None:
+    error = UnknownOutcome("order was not accepted")
+    assert error.conclusive_after_ms is None
+
+
+def test_unknown_outcome_keeps_conclusive_after_ms() -> None:
+    error = UnknownOutcome("order was not accepted", conclusive_after_ms=1_700_000_000_000)
+    assert error.conclusive_after_ms == 1_700_000_000_000
+    zero = UnknownOutcome("order was not accepted", conclusive_after_ms=0)
+    assert zero.conclusive_after_ms == 0
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, False, -1, 1.5, "1000"],
+)
+def test_unknown_outcome_refuses_invalid_conclusive_after_ms(value: object) -> None:
+    with pytest.raises(ValidationFailed, match="conclusive_after_ms must be a non-negative"):
+        UnknownOutcome("order was not accepted", conclusive_after_ms=value)  # type: ignore[arg-type]
+
+
+def test_unknown_outcome_str_and_repr_are_unchanged() -> None:
+    plain = UnknownOutcome("order was not accepted")
+    timed = UnknownOutcome("order was not accepted", conclusive_after_ms=10)
+    assert str(plain) == "order was not accepted"
+    assert str(timed) == "order was not accepted"
+    assert repr(plain) == "UnknownOutcome('order was not accepted')"
+    assert repr(timed) == "UnknownOutcome('order was not accepted')"

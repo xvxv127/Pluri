@@ -177,6 +177,13 @@ class ExchangeAdapter(ABC):
     async def place_order(self, session: AdapterSession, intent: OrderIntent) -> ExchangeOrder:
         """Submit the intent once. Never retry. An unclear result raises UnknownOutcome.
 
+        place_order must be idempotent per client order id inside this adapter's
+        process. A second call with an id the adapter already submitted never
+        sends a second order. It returns the existing order, or raises
+        UnknownOutcome while the outcome is unresolved, or ValidationFailed when
+        the same id comes with different parameters. Concurrent calls with the
+        same id share one request.
+
         If the intent has take_profit or stop_loss and the venue's tp_sl_style is not
         ATTACHED_TO_ORDER, raise ValidationFailed. The engine then places them through
         set_tp_sl and handles any failure itself.

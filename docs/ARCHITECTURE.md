@@ -64,7 +64,7 @@ Interface:
 - Streams: public and private subscriptions with reconnect and gap recovery.
 - Meta: capabilities, rate-limit policy, error mapper.
 
-Error taxonomy: ValidationError, InsufficientMargin, RateLimited, AuthFailed, ExchangeRejected(code), UnknownOutcome, ExchangeDown, NotSupported. NotSupported means the adapter does not implement that operation.
+Error taxonomy: ValidationError, InsufficientMargin, RateLimited, AuthFailed, ExchangeRejected(code), UnknownOutcome, ExchangeDown, NotSupported. NotSupported means the adapter does not implement that operation. UnknownOutcome.conclusive_after_ms is the absolute local epoch time in milliseconds after which a lookup by client id is conclusive. The adapter sets it to the signed expiresAfter plus 10 seconds, and refuses to place when the local clock differs from the exchange clock by more than 2 seconds, so a plain comparison with the local clock is safe. Whether the exchange Date header is available for that clock check is VERIFY.
 
 A read-only adapter declares `read_only` and raises NotSupported from every write method and from the private stream. The trading engine must never send orders to a read-only adapter. The engine does not exist yet; this is the rule it has to follow.
 
@@ -78,14 +78,14 @@ Every adapter passes one shared contract test suite. A clearly labelled fake exc
 
 Concepts: **ExecutionRequest** (one user action) has many **ExecutionLegs** (one per account). A leg has **Orders**, immutable **OrderEvents** and **Fills**.
 
-Leg states: PENDING, VALIDATED, SUBMITTING, then ACCEPTED, REJECTED or UNKNOWN, then OPEN, PARTIALLY_FILLED, FILLED, CANCELLED, EXPIRED or FAILED. UNKNOWN always resolves by querying the exchange by client order ID. The parent status is derived from its legs. A client order id identifies exactly one placement attempt and is never reused, not even after cancel; every attempt, including a re-attempt after UNKNOWN, uses a brand new id.
+Leg states: PENDING, VALIDATED, SUBMITTING, then ACCEPTED, REJECTED or UNKNOWN, then OPEN, PARTIALLY_FILLED, FILLED, CANCELLED, EXPIRED or FAILED. UNKNOWN always resolves by querying the exchange by client order ID, and only after UnknownOutcome.conclusive_after_ms. The parent status is derived from its legs. Pluri client ids come from domain/ids.py derive_client_order_id(request_id, leg_id, attempt): 32 lowercase hex, mapped to the Hyperliquid cloid as "0x" plus that id. A client order id identifies exactly one placement attempt and is never reused, not even after cancel. The attempt number must increase for every placement attempt, including a re-attempt after UNKNOWN. The attempt is saved BEFORE sending. After a restart the engine looks up the latest attempt's id before creating a new one. The attempt is never reset while an earlier attempt may have been sent.
 
 Submission flow:
 
 1. **Preview** (no side effects): rounded quantity per leg, margin check, fee and liquidation estimate, warnings; returns a preview token that expires in about 30 seconds.
 2. **Submit** with preview token and idempotency key: verify ownership of every account, plan limits, risk limits and kill switch. A repeated idempotency key returns the existing request.
 3. **Persist first**: write the request and all legs in one transaction before contacting any exchange.
-4. **Fan out**: one asyncio task per leg, each with a timeout and a per-exchange rate-limit token. Each leg has a deterministic client order ID.
+4. **Fan out**: one asyncio task per leg, each with a timeout and a per-exchange rate-limit token. Each placement attempt has a deterministic client order ID from derive_client_order_id.
 5. **Record** every outcome as an event; on timeout mark UNKNOWN and query before any retry.
 6. **Track fills** from private streams, with REST polling as a fallback; deduplicate by exchange trade ID.
 7. **Notify** the UI per leg state change.
@@ -100,7 +100,7 @@ Size input: notional in USD by default; the preview shows margin and base quanti
 Invariants that tests must prove:
 
 - The same idempotency key never creates two sets of orders.
-- A leg never submits twice with different client order IDs.
+- A placement attempt is never retried with the same client order id. A re-attempt uses the next attempt number and therefore a new id.
 - No leg stays non-terminal and unreconciled.
 - Fills sum to the exchange position change within rounding.
 - A user can never reach another user's account (API, engine and database levels).

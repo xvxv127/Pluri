@@ -85,6 +85,7 @@ def test_constructor_has_no_key_like_name() -> None:
     assert adapter.capabilities.read_only is True
     assert adapter.capabilities.supports_client_order_id is False
     assert adapter.capabilities.supports_order_lookup_by_client_id is False
+    assert adapter.capabilities.supports_close_position is False
     assert adapter.capabilities.can_close_positions is False
 
 
