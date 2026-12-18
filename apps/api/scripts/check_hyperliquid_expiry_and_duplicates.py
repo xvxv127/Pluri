@@ -46,6 +46,7 @@ from pluri_api.exchanges.hyperliquid.exchange_responses import (  # noqa: E402
     Error,
     Filled,
     Resting,
+    Waiting,
     parse_cancel_response,
     parse_order_response,
     safe_exchange_text,
@@ -168,11 +169,6 @@ def _print_reason(output: Output, text: object) -> None:
     output("REASON: " + safe_exchange_text(text))
 
 
-def _status_word(raw: object) -> str:
-    parsed = parse_order_status(raw)
-    return _STATUS_WORD.get(parsed.state, "UNKNOWN")
-
-
 def _order_action(btc: HyperliquidPerpetual, client_id: str, price, size) -> dict[str, object]:
     wire = order_wire(btc.asset_index, True, price, size, False, "Alo", client_id)
     return order_action([wire])
@@ -248,12 +244,36 @@ def _remember(placed: list[tuple[str, int | None]], client_id: str, oid: int | N
     placed.append((client_id, oid))
 
 
-def _forget_client(placed: list[tuple[str, int | None]], client_id: str) -> None:
-    placed[:] = [item for item in placed if item[0] != client_id]
+def _set_own_oid(
+    placed: list[tuple[str, int | None]],
+    own_index: int,
+    client_id: str,
+    oid: int,
+) -> None:
+    if 0 <= own_index < len(placed) and placed[own_index][0] == client_id:
+        placed[own_index] = (client_id, oid)
+
+
+def _drop_own(
+    placed: list[tuple[str, int | None]],
+    own_index: int,
+    client_id: str,
+) -> None:
+    if 0 <= own_index < len(placed) and placed[own_index][0] == client_id:
+        del placed[own_index]
 
 
 def _forget_oid(placed: list[tuple[str, int | None]], oid: int) -> None:
     placed[:] = [item for item in placed if item[1] != oid]
+
+
+_STALE_REJECTED_STATES = frozenset(
+    {
+        VenueOrderState.UNKNOWN_OID,
+        VenueOrderState.CANCELED,
+        VenueOrderState.REJECTED,
+    }
+)
 
 
 async def _run(
@@ -320,45 +340,51 @@ async def _run(
             emit("dry run, nothing sent")
             return
 
-        fresh_id = await _step_stale(
-            exchange,
-            info,
-            exchange_recorder,
-            info_recorder,
-            named,
-            btc,
-            loaded.hl_testnet_master_address,
-            secret,
-            nonces,
-            signer,
-            configured,
-            emit,
-            price,
-            size,
-            placed,
-            clock,
-        )
-        if fresh_id is None:
-            return
-        await _step_fresh_and_follow(
-            exchange,
-            info,
-            exchange_recorder,
-            info_recorder,
-            named,
-            btc,
-            loaded.hl_testnet_master_address,
-            secret,
-            nonces,
-            signer,
-            configured,
-            emit,
-            price,
-            size,
-            placed,
-            clock,
-            fresh_id,
-        )
+        try:
+            fresh_id = await _step_stale(
+                exchange,
+                info,
+                exchange_recorder,
+                info_recorder,
+                named,
+                btc,
+                loaded.hl_testnet_master_address,
+                secret,
+                nonces,
+                signer,
+                configured,
+                emit,
+                price,
+                size,
+                placed,
+                clock,
+            )
+            if fresh_id is None:
+                return
+            await _step_fresh_and_follow(
+                exchange,
+                info,
+                exchange_recorder,
+                info_recorder,
+                named,
+                btc,
+                loaded.hl_testnet_master_address,
+                secret,
+                nonces,
+                signer,
+                configured,
+                emit,
+                price,
+                size,
+                placed,
+                clock,
+                fresh_id,
+            )
+        except SystemExit:
+            raise
+        except Exception:
+            emit("ERROR")
+            raise SystemExit(1) from None
     finally:
         if btc is not None:
             for client_id, oid in list(placed):
@@ -423,18 +449,18 @@ async def _lookup(
     master: str,
     client_id: str,
     output: Output,
-) -> str | None:
+) -> VenueOrderState | None:
     before = len(recorder.records)
     try:
         raw = await info.post_info("orderStatus", user=master, oid=client_id)
+        parsed = parse_order_status(raw)
     except Exception:
         replies._attach_new_record(named, name, recorder, before)
         output("LOOKUP FAILED")
         return None
     replies._attach_new_record(named, name, recorder, before)
-    word = _status_word(raw)
-    output(word)
-    return word
+    output(_STATUS_WORD.get(parsed.state, "UNKNOWN"))
+    return parsed.state
 
 
 async def _step_stale(
@@ -457,8 +483,12 @@ async def _step_stale(
 ) -> str | None:
     client_id = live_check.new_client_id()
     action = _order_action(btc, client_id, price, size)
+    expires_after = _stale_expiry(clock)
     oid: int | None = None
     timed_out = False
+    own_index = len(placed)
+    _remember(placed, client_id, None)
+    before_send = len(exchange_recorder.records)
     try:
         raw = await _post(
             exchange,
@@ -471,38 +501,52 @@ async def _step_stale(
             agent_address,
             output,
             action,
-            _stale_expiry(clock),
+            expires_after,
         )
         outcome = parse_order_response(raw, 1)[0]
         if isinstance(outcome, Resting):
             oid = outcome.oid
+            _set_own_oid(placed, own_index, client_id, oid)
         elif isinstance(outcome, Filled):
             oid = outcome.oid
+            _set_own_oid(placed, own_index, client_id, oid)
         elif isinstance(outcome, Error):
             _print_reason(output, outcome.message)
+        elif isinstance(outcome, Waiting):
+            output("UNKNOWN")
+            raise SystemExit(1)
         else:
-            raise UnknownOutcome("hyperliquid exchange outcome is unknown")
+            output("UNKNOWN")
+            raise SystemExit(1)
     except UnknownOutcome:
         timed_out = True
         output("UNKNOWN")
     except ExchangeRejected as exc:
         _print_reason(output, exc.message)
+    except SystemExit:
+        if len(exchange_recorder.records) == before_send:
+            _drop_own(placed, own_index, client_id)
+        raise
     except Exception:
+        if len(exchange_recorder.records) == before_send:
+            _drop_own(placed, own_index, client_id)
         output("ERROR")
-        return None
-    _remember(placed, client_id, oid)
-    word = await _lookup(info, info_recorder, named, "A_orderStatus", master, client_id, output)
+        raise SystemExit(1) from None
+    state = await _lookup(info, info_recorder, named, "A_orderStatus", master, client_id, output)
     if timed_out:
         raise SystemExit(1)
-    if word is None:
+    if state is None:
         output("ERROR")
         return None
-    if oid is not None or word == "OPEN":
+    if oid is not None or state is VenueOrderState.OPEN:
         output("STALE_ACCEPTED")
         return live_check.new_client_id()
-    output("STALE_REJECTED")
-    _forget_client(placed, client_id)
-    return live_check.new_client_id()
+    if state in _STALE_REJECTED_STATES:
+        output("STALE_REJECTED")
+        _drop_own(placed, own_index, client_id)
+        return live_check.new_client_id()
+    output("ERROR")
+    return None
 
 
 async def _step_fresh_and_follow(
@@ -545,8 +589,8 @@ async def _step_fresh_and_follow(
     )
     if fresh_oid is None:
         return
-    word = await _lookup(info, info_recorder, named, "B_orderStatus", master, client_id, output)
-    if word is None:
+    state = await _lookup(info, info_recorder, named, "B_orderStatus", master, client_id, output)
+    if state is not VenueOrderState.OPEN:
         output("ERROR")
         return
     output("FRESH_OK")
@@ -627,6 +671,9 @@ async def _place_order(
     error_word: str,
 ) -> int | None:
     action = _order_action(btc, client_id, price, size)
+    own_index = len(placed)
+    _remember(placed, client_id, None)
+    before_send = len(recorder.records)
     try:
         raw = await _post(
             exchange,
@@ -643,27 +690,39 @@ async def _place_order(
         )
         outcome = parse_order_response(raw, 1)[0]
     except UnknownOutcome:
-        _remember(placed, client_id, None)
         output("UNKNOWN")
         raise SystemExit(1) from None
     except ExchangeRejected as exc:
+        _drop_own(placed, own_index, client_id)
         output(error_word)
         _print_reason(output, exc.message)
         return None
+    except SystemExit:
+        if len(recorder.records) == before_send:
+            _drop_own(placed, own_index, client_id)
+        raise
+    except Exception:
+        if len(recorder.records) == before_send:
+            _drop_own(placed, own_index, client_id)
+            output(error_word)
+            raise SystemExit(1) from None
+        output("UNKNOWN")
+        raise SystemExit(1) from None
     if isinstance(outcome, Resting):
-        _remember(placed, client_id, outcome.oid)
+        _set_own_oid(placed, own_index, client_id, outcome.oid)
         output(resting_word)
         return outcome.oid
     if isinstance(outcome, Error):
+        _drop_own(placed, own_index, client_id)
         output(error_word)
         _print_reason(output, outcome.message)
         return None
     if isinstance(outcome, Filled):
-        _remember(placed, client_id, outcome.oid)
+        _set_own_oid(placed, own_index, client_id, outcome.oid)
         output("UNKNOWN")
         return None
-    _remember(placed, client_id, None)
-    raise UnknownOutcome("hyperliquid exchange outcome is unknown")
+    output("UNKNOWN")
+    raise SystemExit(1)
 
 
 async def _cancel_by_client(

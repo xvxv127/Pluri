@@ -33,6 +33,9 @@ _MIDS = (_FIXTURES / "testnet" / "all_mids.json").read_text(encoding="utf-8")
 _OPEN = json.loads(
     (_FIXTURES / "testnet_account" / "orderStatus_open_oid.json").read_text(encoding="utf-8")
 )
+_FILLED = json.loads(
+    (_FIXTURES / "testnet_account" / "orderStatus_filled_1.json").read_text(encoding="utf-8")
+)
 _MASTER = "0x" + ("ab" * 20)
 _KEY = "0x" + ("cd" * 32)
 _AGENT = Account.from_key(_KEY).address
@@ -146,6 +149,22 @@ def _status_body(oid: int, cloid: str) -> dict[str, object]:
     return payload
 
 
+def _filled_body(cloid: str) -> dict[str, object]:
+    payload = json.loads(json.dumps(_FILLED))
+    payload["order"]["order"]["coin"] = "BTC"
+    payload["order"]["order"]["side"] = "B"
+    payload["order"]["order"]["sz"] = "0.0"
+    payload["order"]["order"]["cloid"] = cloid
+    return payload
+
+
+def _waiting_reply() -> dict[str, object]:
+    return {
+        "status": "ok",
+        "response": {"type": "order", "data": {"statuses": ["waitingForFill"]}},
+    }
+
+
 class _Venue:
     def __init__(
         self,
@@ -157,6 +176,10 @@ class _Venue:
         timeout_place: int | None = None,
         fail_d_cancel: bool = False,
         gzip_first_exchange: bool = False,
+        stale_lookup: str | None = None,
+        fresh_lookup: str | None = None,
+        waiting_place: int | None = None,
+        unreadable_place: int | None = None,
     ) -> None:
         self.requests: list[tuple[str, dict[str, object]]] = []
         self.orders: dict[int, dict[str, object]] = {}
@@ -170,7 +193,12 @@ class _Venue:
         self.timeout_place = timeout_place
         self.fail_d_cancel = fail_d_cancel
         self.gzip_first_exchange = gzip_first_exchange
+        self.stale_lookup = stale_lookup
+        self.fresh_lookup = fresh_lookup
+        self.waiting_place = waiting_place
+        self.unreadable_place = unreadable_place
         self.used_cloids: set[str] = set()
+        self.status_count = 0
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -198,8 +226,15 @@ class _Venue:
         if kind == "allMids":
             return _json_response(_MIDS)
         if kind == "orderStatus":
+            self.status_count += 1
             oid = body.get("oid")
             if isinstance(oid, str) and oid.startswith("0x"):
+                if self.status_count == 1 and self.stale_lookup == "filled":
+                    return _json_response(_filled_body(oid))
+                if self.status_count == 1 and self.stale_lookup == "unknownOid":
+                    return _json_response({"status": "unknownOid"})
+                if self.status_count == 2 and self.fresh_lookup == "unknownOid":
+                    return _json_response({"status": "unknownOid"})
                 found = self._live_oid(oid)
                 if found is None:
                     return _json_response({"status": "unknownOid"})
@@ -224,6 +259,10 @@ class _Venue:
         self.place_count += 1
         if self.timeout_place == self.place_count:
             raise httpx.ReadTimeout("timed out", request=request)
+        if self.waiting_place == self.place_count:
+            return _json_response(_waiting_reply())
+        if self.unreadable_place == self.place_count:
+            return _json_response({"status": "ok"})
         orders = action.get("orders")
         if not isinstance(orders, list) or not orders or not isinstance(orders[0], dict):
             raise AssertionError("order wire missing")
@@ -552,3 +591,100 @@ async def test_info_recorder_stores_decoded_gzip_json() -> None:
     assert parsed == payload
     assert recorder.records[-1]["raw"] == raw
     assert recorder.records[-1]["raw"] != compressed
+
+
+def _cleanup_cancels(venue: _Venue) -> list[dict[str, object]]:
+    found: list[dict[str, object]] = []
+    for body in venue.exchange_requests():
+        action = body.get("action")
+        if isinstance(action, dict) and action.get("type") in {"cancel", "cancelByCloid"}:
+            found.append(body)
+    return found
+
+
+@pytest.mark.asyncio
+async def test_unreadable_reply_after_send_still_runs_cleanup(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(unreadable_place=2)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code == 1
+    assert "UNKNOWN" in text
+    assert "FRESH_OK" not in text
+    assert any(
+        isinstance(body.get("action"), dict) and body["action"].get("type") == "cancelByCloid"
+        for body in _cleanup_cancels(venue)
+    )
+
+
+@pytest.mark.asyncio
+async def test_duplicate_and_reuse_rejection_keep_step_b_for_cleanup(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(fail_d_cancel=True)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code is None
+    assert "DUPLICATE_REJECTED" in text
+    assert "REUSE_REJECTED" in text
+    assert "CANCEL_ERROR" in text
+    assert venue.live_orders() == []
+    assert any(
+        isinstance(body.get("action"), dict) and body["action"].get("type") == "cancel"
+        for body in _cleanup_cancels(venue)
+    )
+
+
+@pytest.mark.asyncio
+async def test_step_a_filled_lookup_prints_error_and_cleans_up(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(stale_lookup="filled")
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code is None
+    assert "ERROR" in text
+    assert "STALE_REJECTED" not in text
+    assert "FRESH_OK" not in text
+    assert any(
+        isinstance(body.get("action"), dict) and body["action"].get("type") == "cancelByCloid"
+        for body in _cleanup_cancels(venue)
+    )
+
+
+@pytest.mark.asyncio
+async def test_step_a_unknown_oid_prints_stale_rejected(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(stale_lookup="unknownOid")
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code is None
+    assert "STALE_REJECTED" in text
+    assert "UNKNOWN" in text
+
+
+@pytest.mark.asyncio
+async def test_step_b_unknown_lookup_prints_error_not_fresh_ok(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(fresh_lookup="unknownOid")
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code is None
+    assert "RESTING" in text
+    assert "UNKNOWN" in text
+    assert "ERROR" in text
+    assert "FRESH_OK" not in text
+    assert venue.live_orders() == []
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_fill_prints_unknown_and_cleans_up(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(waiting_place=2)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code == 1
+    assert "UNKNOWN" in text
+    assert "FRESH_OK" not in text
+    assert any(
+        isinstance(body.get("action"), dict) and body["action"].get("type") == "cancelByCloid"
+        for body in _cleanup_cancels(venue)
+    )
