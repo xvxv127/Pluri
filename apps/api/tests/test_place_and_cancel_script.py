@@ -56,6 +56,7 @@ _ALLOWED = frozenset(
         "CANCELLED",
         "CANCEL_ERROR",
         "CANCEL FAILED",
+        "LOOKUP FAILED",
         "CLOID_MISMATCH",
         "dry run, nothing sent",
         "OPEN",
@@ -163,6 +164,9 @@ class _Venue:
         place_error_first: bool = False,
         timeout_first_place: bool = False,
         fail_first_cancel: bool = False,
+        fail_status_lookup: bool = False,
+        fail_main_cancels: bool = False,
+        cleanup_first_raises: bool = False,
         mismatch_cloid: bool = False,
         omit_second_cloid: bool = False,
         uppercase_first_cloid: bool = False,
@@ -176,9 +180,14 @@ class _Venue:
         self.place_error_first = place_error_first
         self.timeout_first_place = timeout_first_place
         self.fail_first_cancel = fail_first_cancel
+        self.fail_status_lookup = fail_status_lookup
+        self.fail_main_cancels = fail_main_cancels
+        self.cleanup_first_raises = cleanup_first_raises
         self.mismatch_cloid = mismatch_cloid
         self.omit_second_cloid = omit_second_cloid
         self.uppercase_first_cloid = uppercase_first_cloid
+        self.info_closed = False
+        self.exchange_closed = False
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -199,6 +208,8 @@ class _Venue:
         if kind == "userAbstraction":
             return _json_response(_ABSTRACTION)
         if kind == "orderStatus":
+            if self.fail_status_lookup:
+                return httpx.Response(400, json={"error": "lookup failed"})
             return self._order_status(body.get("oid"))
         raise AssertionError("unexpected info request")
 
@@ -255,6 +266,10 @@ class _Venue:
         self.cancel_count += 1
         if self.fail_first_cancel and self.cancel_count == 1:
             return _json_response(_cancel_error())
+        if self.fail_main_cancels and self.cancel_count <= 2:
+            return _json_response(_cancel_error())
+        if self.cleanup_first_raises and self.cancel_count == 3:
+            raise SystemExit("signing failed")
         cancels = action.get("cancels")
         if not isinstance(cancels, list) or not cancels or not isinstance(cancels[0], dict):
             raise AssertionError("cancel wire missing")
@@ -265,6 +280,8 @@ class _Venue:
 
     def _cancel_cloid(self, action: dict[str, object]) -> httpx.Response:
         self.cancel_count += 1
+        if self.fail_main_cancels and self.cancel_count <= 2:
+            return _json_response(_cancel_error())
         cancels = action.get("cancels")
         if not isinstance(cancels, list) or not cancels or not isinstance(cancels[0], dict):
             raise AssertionError("cancel wire missing")
@@ -300,6 +317,21 @@ class _Venue:
         return steps
 
 
+class _TrackedTransport(httpx.AsyncBaseTransport):
+    """Mock transport that records whether the HTTP client closed it."""
+
+    def __init__(self, handler: object) -> None:
+        self._inner = httpx.MockTransport(handler)
+        self.closed = False
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        self.closed = True
+        await self._inner.aclose()
+
+
 async def _invoke(
     module: object,
     venue: _Venue,
@@ -309,18 +341,22 @@ async def _invoke(
     lines: list[object] = []
     reset_shared_limiters()
     code: int | None = None
+    info_transport = _TrackedTransport(venue.handler)
+    exchange_transport = _TrackedTransport(venue.handler)
     try:
         await module._run(
             send,
             settings=_settings(),
             output=lines.append,
-            info_transport=httpx.MockTransport(venue.handler),
-            exchange_transport=httpx.MockTransport(venue.handler),
+            info_transport=info_transport,
+            exchange_transport=exchange_transport,
         )
     except SystemExit as caught:
         code = caught.code if isinstance(caught.code, int) else 1
     finally:
         reset_shared_limiters()
+    venue.info_closed = info_transport.closed
+    venue.exchange_closed = exchange_transport.closed
     _assert_safe_output(lines)
     return lines, code
 
@@ -436,6 +472,42 @@ async def test_place_timeout_looks_up_once_and_cleans_up_by_client_id() -> None:
     ]
     assert len(cleanup) == 1
     assert "UNKNOWN" in [str(item) for item in lines]
+
+
+@pytest.mark.asyncio
+async def test_timeout_then_failed_lookup_still_cleans_up_by_client_id() -> None:
+    module = _script()
+    venue = _Venue(timeout_first_place=True, fail_status_lookup=True)
+    lines, code = await _invoke(module, venue, send=True)
+    text = [str(item) for item in lines]
+    assert code == 1
+    assert "UNKNOWN" in text
+    assert "LOOKUP FAILED" in text
+    assert venue.place_count == 1
+    cleanup = [
+        body
+        for body in venue.exchange_requests()
+        if isinstance(body.get("action"), dict) and body["action"].get("type") == "cancelByCloid"
+    ]
+    assert len(cleanup) == 1
+    assert venue.info_closed is True
+    assert venue.exchange_closed is True
+
+
+@pytest.mark.asyncio
+async def test_cleanup_cancel_failure_does_not_stop_the_second_cancel() -> None:
+    module = _script()
+    venue = _Venue(fail_main_cancels=True, cleanup_first_raises=True)
+    lines, code = await _invoke(module, venue, send=True)
+    text = [str(item) for item in lines]
+    assert code is None
+    assert "CANCEL FAILED" in text
+    assert venue.place_count == 2
+    assert venue.cancel_count >= 4
+    canceled = [oid for oid, item in venue.orders.items() if item["canceled"]]
+    assert len(canceled) == 1
+    assert venue.info_closed is True
+    assert venue.exchange_closed is True
 
 
 @pytest.mark.asyncio

@@ -348,7 +348,7 @@ async def _run(
                         client_id,
                         oid,
                     )
-                except Exception:
+                except (Exception, SystemExit):
                     emit("CANCEL FAILED")
         await adapter.aclose()
         await exchange.aclose()
@@ -431,10 +431,15 @@ async def _place_lookup_cancel(
         if oid is not None:
             output(await _lookup_status(adapter, session, btc.instrument, str(oid)))
     except UnknownOutcome:
-        output("UNKNOWN")
-        output(await _resolve_unknown(info, master, client_id))
         if (client_id, oid) not in placed:
             placed.append((client_id, oid))
+        output("UNKNOWN")
+        try:
+            output(await _resolve_unknown(info, master, client_id))
+        except SystemExit:
+            raise
+        except Exception:
+            output("LOOKUP FAILED")
         raise SystemExit(1) from None
 
 
