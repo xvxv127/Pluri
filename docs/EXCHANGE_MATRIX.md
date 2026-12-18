@@ -125,7 +125,7 @@ The SDK itself does not lowercase vault addresses. Hex decoding ignores case, so
 
 ## Exchange endpoint, 2026-12-18
 
-The testnet exchange client posts to `https://api.hyperliquid-testnet.xyz/exchange`. Mainnet is refused in this task. The request body is exactly `action`, `nonce`, and `signature` with `r`, `s`, and `v`. The call is sent once and never retried.
+The testnet exchange client posts to `https://api.hyperliquid-testnet.xyz/exchange`. Mainnet is refused in this task. The request body is `action`, `nonce`, and `signature` with `r`, `s`, and `v`. When `expires_after` is given, the body also carries a top-level `expiresAfter` number. The caller must have signed with that same value. The call is sent once and never retried.
 
 A top-level `{"status":"ok", ...}` is returned to the caller. A top-level `{"status":"err","response":<text>}` is a rejection. Order replies are read as resting, filled, error, or `waitingForFill`. Cancel replies are read as `success` or error. Any other shape is UnknownOutcome.
 
@@ -149,6 +149,18 @@ VERIFY:
 - The testnet host is still marked third-party in the table above.
 - `waitingForFill` is accepted because this task requires it. It has not been observed in a recorded fixture.
 - Weight 1 matches a one-order or one-cancel batch. Larger batches are not sent by this client yet.
+- `expiresAfter` on a live testnet action has not yet been observed. **VERIFY.**
+- A stale action costing 5 times the address-based rate limit has not yet been observed. **VERIFY.**
+- Duplicate client-id rejection, and reuse of a client id after cancel, have not yet been observed. **VERIFY.**
+
+## Placement design, 2026-12-18
+
+These are design decisions for Hyperliquid placement. Items not yet seen on a live call stay **VERIFY**.
+
+- Pluri client ids are 32 hex characters. They are mapped to the venue as `0x` plus that id.
+- Every placement and every cancel is signed with `expiresAfter` about 8 seconds ahead. **VERIFY** the live window.
+- After a timeout the order stays UNKNOWN until the deadline plus 5 seconds. Then look it up by client id, and also check open orders and recent fills. If it is found, the state is known. If it is not found, it was definitely not placed. A re-place uses a new client id only. **VERIFY** this resolution rule on testnet.
+- A stale action costs 5 times the address-based rate limit. **VERIFY.**
 
 ## How to use this file
 

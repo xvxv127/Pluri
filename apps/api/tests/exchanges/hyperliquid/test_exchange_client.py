@@ -72,6 +72,42 @@ async def test_ok_response_sends_one_request_with_only_the_signed_fields() -> No
     assert set(body) == {"action", "nonce", "signature"}
     assert set(body["signature"]) == {"r", "s", "v"}
     assert body["nonce"] == 7
+    assert "expiresAfter" not in body
+
+
+@pytest.mark.asyncio
+async def test_expires_after_is_sent_as_expiresAfter_and_nothing_else_changes() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"status": "ok", "response": {"type": "cancel"}})
+
+    client = _client(handler)
+    try:
+        await client.post_action(_ACTION, 7, _SIGNATURE, expires_after=1_700_000_008_000)
+    finally:
+        await client.aclose()
+    body = json.loads(seen[0].content.decode("utf-8"))
+    assert set(body) == {"action", "nonce", "signature", "expiresAfter"}
+    assert body["action"] == _ACTION
+    assert body["nonce"] == 7
+    assert body["signature"] == _SIGNATURE
+    assert body["expiresAfter"] == 1_700_000_008_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expires_after", [True, False, -1, 1.5, "8"])
+async def test_invalid_expires_after_is_rejected(expires_after: object) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("invalid expires_after must not be sent")
+
+    client = _client(handler)
+    try:
+        with pytest.raises(ValidationFailed, match="exchange expires_after is invalid"):
+            await client.post_action(_ACTION, 7, _SIGNATURE, expires_after=expires_after)
+    finally:
+        await client.aclose()
 
 
 @pytest.mark.asyncio
