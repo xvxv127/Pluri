@@ -33,7 +33,11 @@ from eth_account import Account  # noqa: E402
 from eth_account.messages import encode_typed_data  # noqa: E402
 from pydantic import SecretStr, ValidationError  # noqa: E402
 
-from pluri_api.domain.errors import ExchangeRejected, UnknownOutcome  # noqa: E402
+from pluri_api.domain.errors import (  # noqa: E402
+    ExchangeDown,
+    ExchangeRejected,
+    UnknownOutcome,
+)
 from pluri_api.exchanges.hyperliquid.account import (  # noqa: E402
     VenueOrderState,
     parse_order_status,
@@ -167,6 +171,16 @@ def _sign_now(
 
 def _print_reason(output: Output, text: object) -> None:
     output("REASON: " + safe_exchange_text(text))
+
+
+def _top_level_err(exc: ExchangeRejected) -> bool:
+    """True when the exchange returned status 200 with a top-level err body."""
+    return exc.exchange_text == "err"
+
+
+def _fail(output: Output, word: str = "ERROR") -> None:
+    output(word)
+    raise SystemExit(1)
 
 
 def _order_action(btc: HyperliquidPerpetual, client_id: str, price, size) -> dict[str, object]:
@@ -360,7 +374,7 @@ async def _run(
                 clock,
             )
             if fresh_id is None:
-                return
+                raise SystemExit(1)
             await _step_fresh_and_follow(
                 exchange,
                 info,
@@ -522,7 +536,14 @@ async def _step_stale(
         timed_out = True
         output("UNKNOWN")
     except ExchangeRejected as exc:
+        if not _top_level_err(exc):
+            output("ERROR")
+            raise SystemExit(1) from None
         _print_reason(output, exc.message)
+    except ExchangeDown:
+        _drop_own(placed, own_index, client_id)
+        output("ERROR")
+        raise SystemExit(1) from None
     except SystemExit:
         if len(exchange_recorder.records) == before_send:
             _drop_own(placed, own_index, client_id)
@@ -536,8 +557,7 @@ async def _step_stale(
     if timed_out:
         raise SystemExit(1)
     if state is None:
-        output("ERROR")
-        return None
+        _fail(output)
     if oid is not None or state is VenueOrderState.OPEN:
         output("STALE_ACCEPTED")
         return live_check.new_client_id()
@@ -545,8 +565,7 @@ async def _step_stale(
         output("STALE_REJECTED")
         _drop_own(placed, own_index, client_id)
         return live_check.new_client_id()
-    output("ERROR")
-    return None
+    _fail(output)
 
 
 async def _step_fresh_and_follow(
@@ -588,11 +607,10 @@ async def _step_fresh_and_follow(
         error_word="ERROR",
     )
     if fresh_oid is None:
-        return
+        raise SystemExit(1)
     state = await _lookup(info, info_recorder, named, "B_orderStatus", master, client_id, output)
     if state is not VenueOrderState.OPEN:
-        output("ERROR")
-        return
+        _fail(output)
     output("FRESH_OK")
     duplicate_oid = await _place_order(
         exchange,
@@ -693,10 +711,19 @@ async def _place_order(
         output("UNKNOWN")
         raise SystemExit(1) from None
     except ExchangeRejected as exc:
+        if not _top_level_err(exc):
+            output("ERROR")
+            raise SystemExit(1) from None
         _drop_own(placed, own_index, client_id)
         output(error_word)
         _print_reason(output, exc.message)
+        if error_word == "ERROR":
+            raise SystemExit(1)
         return None
+    except ExchangeDown:
+        _drop_own(placed, own_index, client_id)
+        output("ERROR")
+        raise SystemExit(1) from None
     except SystemExit:
         if len(recorder.records) == before_send:
             _drop_own(placed, own_index, client_id)
@@ -704,7 +731,7 @@ async def _place_order(
     except Exception:
         if len(recorder.records) == before_send:
             _drop_own(placed, own_index, client_id)
-            output(error_word)
+            output("ERROR")
             raise SystemExit(1) from None
         output("UNKNOWN")
         raise SystemExit(1) from None
@@ -716,6 +743,8 @@ async def _place_order(
         _drop_own(placed, own_index, client_id)
         output(error_word)
         _print_reason(output, outcome.message)
+        if error_word == "ERROR":
+            raise SystemExit(1)
         return None
     if isinstance(outcome, Filled):
         _set_own_oid(placed, own_index, client_id, outcome.oid)

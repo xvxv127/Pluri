@@ -180,6 +180,9 @@ class _Venue:
         fresh_lookup: str | None = None,
         waiting_place: int | None = None,
         unreadable_place: int | None = None,
+        connect_place: int | None = None,
+        http_place: int | None = None,
+        err_place: int | None = None,
     ) -> None:
         self.requests: list[tuple[str, dict[str, object]]] = []
         self.orders: dict[int, dict[str, object]] = {}
@@ -197,6 +200,9 @@ class _Venue:
         self.fresh_lookup = fresh_lookup
         self.waiting_place = waiting_place
         self.unreadable_place = unreadable_place
+        self.connect_place = connect_place
+        self.http_place = http_place
+        self.err_place = err_place
         self.used_cloids: set[str] = set()
         self.status_count = 0
 
@@ -259,6 +265,12 @@ class _Venue:
         self.place_count += 1
         if self.timeout_place == self.place_count:
             raise httpx.ReadTimeout("timed out", request=request)
+        if self.connect_place == self.place_count:
+            raise httpx.ConnectError("connect failed", request=request)
+        if self.http_place == self.place_count:
+            return httpx.Response(422, json={"error": "bad request"})
+        if self.err_place == self.place_count:
+            return _json_response({"status": "err", "response": "Action already expired."})
         if self.waiting_place == self.place_count:
             return _json_response(_waiting_reply())
         if self.unreadable_place == self.place_count:
@@ -420,7 +432,10 @@ async def test_send_sequence_covers_each_outcome(
     )
     lines, code = await _invoke(module, venue, tmp_path, send=True)
     text = [str(item) for item in lines]
-    assert code is None
+    if fresh_error:
+        assert code == 1
+    else:
+        assert code is None
     assert "MATCH" in text
     if stale_rests:
         assert "STALE_ACCEPTED" in text
@@ -640,7 +655,7 @@ async def test_step_a_filled_lookup_prints_error_and_cleans_up(tmp_path: Path) -
     venue = _Venue(stale_lookup="filled")
     lines, code = await _invoke(module, venue, tmp_path, send=True)
     text = [str(item) for item in lines]
-    assert code is None
+    assert code == 1
     assert "ERROR" in text
     assert "STALE_REJECTED" not in text
     assert "FRESH_OK" not in text
@@ -667,7 +682,7 @@ async def test_step_b_unknown_lookup_prints_error_not_fresh_ok(tmp_path: Path) -
     venue = _Venue(fresh_lookup="unknownOid")
     lines, code = await _invoke(module, venue, tmp_path, send=True)
     text = [str(item) for item in lines]
-    assert code is None
+    assert code == 1
     assert "RESTING" in text
     assert "UNKNOWN" in text
     assert "ERROR" in text
@@ -688,3 +703,139 @@ async def test_waiting_for_fill_prints_unknown_and_cleans_up(tmp_path: Path) -> 
         isinstance(body.get("action"), dict) and body["action"].get("type") == "cancelByCloid"
         for body in _cleanup_cancels(venue)
     )
+
+
+def _cancel_oids(venue: _Venue) -> list[int]:
+    found: list[int] = []
+    for body in venue.exchange_requests():
+        action = body.get("action")
+        if not isinstance(action, dict) or action.get("type") != "cancel":
+            continue
+        cancels = action.get("cancels")
+        if isinstance(cancels, list) and cancels and isinstance(cancels[0], dict):
+            oid = cancels[0].get("o")
+            if isinstance(oid, int):
+                found.append(oid)
+    return found
+
+
+@pytest.mark.asyncio
+async def test_normal_run_sends_five_exchange_requests_and_no_cleanup(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue()
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code is None
+    assert "STALE_REJECTED" in text
+    assert "FRESH_OK" in text
+    assert "DUPLICATE_REJECTED" in text
+    assert "CANCELLED" in text
+    assert "REUSE_REJECTED" in text
+    requests = venue.exchange_requests()
+    assert len(requests) == 5
+    cancel_kinds = []
+    for body in requests:
+        action = body.get("action")
+        if isinstance(action, dict) and action.get("type") in {"cancel", "cancelByCloid"}:
+            cancel_kinds.append(action.get("type"))
+    assert cancel_kinds == ["cancelByCloid"]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_rest_cancels_each_order_id_once(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(duplicate_rests=True)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    assert code is None
+    assert "DUPLICATE_ACCEPTED" in [str(item) for item in lines]
+    oids = _cancel_oids(venue)
+    assert oids
+    assert len(oids) == len(set(oids))
+    assert set(oids) == set(venue.orders)
+    assert venue.live_orders() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_place", [3, 4])
+async def test_timeout_on_duplicate_or_reuse_cleans_up(
+    tmp_path: Path, timeout_place: int
+) -> None:
+    module = _script()
+    venue = _Venue(timeout_place=timeout_place)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code == 1
+    assert "UNKNOWN" in text
+    assert venue.live_orders() == []
+    cloid_cancels = [
+        body
+        for body in venue.exchange_requests()
+        if isinstance(body.get("action"), dict) and body["action"].get("type") == "cancelByCloid"
+    ]
+    if timeout_place == 3:
+        assert any(
+            isinstance(body.get("action"), dict) and body["action"].get("type") == "cancel"
+            for body in _cleanup_cancels(venue)
+        )
+        assert len(cloid_cancels) >= 1
+    else:
+        assert len(cloid_cancels) >= 2
+
+
+@pytest.mark.asyncio
+async def test_connect_error_on_duplicate_prints_error_not_rejected(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(connect_place=3)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code == 1
+    assert "ERROR" in text
+    assert "DUPLICATE_REJECTED" not in text
+    assert venue.live_orders() == []
+
+
+@pytest.mark.asyncio
+async def test_http_422_on_duplicate_prints_error_not_rejected(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(http_place=3)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code == 1
+    assert "ERROR" in text
+    assert "DUPLICATE_REJECTED" not in text
+
+
+@pytest.mark.asyncio
+async def test_top_level_err_on_duplicate_prints_rejected_and_reason(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(err_place=3)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code is None
+    assert "DUPLICATE_REJECTED" in text
+    assert any(item.startswith("REASON: ") for item in text)
+
+
+@pytest.mark.asyncio
+async def test_step_a_top_level_err_then_unknown_oid_is_stale_rejected(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(err_place=1)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code is None
+    reason_at = next(index for index, item in enumerate(text) if item.startswith("REASON: "))
+    unknown_at = text.index("UNKNOWN")
+    rejected_at = text.index("STALE_REJECTED")
+    assert reason_at < unknown_at < rejected_at
+
+
+@pytest.mark.asyncio
+async def test_step_a_http_422_prints_error_and_exits(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(http_place=1)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code == 1
+    assert "ERROR" in text
+    assert "STALE_REJECTED" not in text
+    assert "FRESH_OK" not in text
