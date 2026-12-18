@@ -9,8 +9,10 @@ go to tests/fixtures/hyperliquid/exchange_replies.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import sys
+import zlib
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import ROUND_UP, Decimal
@@ -87,6 +89,7 @@ _SMALL_NOTIONAL = Decimal("5")
 _ABOVE_MID = Decimal("1.05")
 _SEARCH_CAP = 400
 _MISSING_OID = 1
+_RAW_ONLY = frozenset({"meta", "allMids"})
 Output = Callable[[object], None]
 Signer = Callable[[SecretStr, object, int, HyperliquidNetwork], dict[str, str | int]]
 
@@ -101,8 +104,55 @@ _STATUS_WORD = {
 }
 
 
+def decode_recorded_body(raw: bytes, headers: httpx.Headers) -> bytes:
+    """Return the body the client sees after content decoding."""
+    encoding = headers.get("content-encoding", "").strip().lower()
+    if encoding in {"", "identity"}:
+        return raw
+    if encoding == "gzip":
+        try:
+            return gzip.decompress(raw)
+        except gzip.BadGzipFile:
+            return raw
+    if encoding == "deflate":
+        try:
+            return zlib.decompress(raw)
+        except zlib.error:
+            try:
+                return zlib.decompress(raw, -zlib.MAX_WBITS)
+            except zlib.error:
+                return raw
+    raise ValueError("content encoding is not supported")
+
+
+async def read_transport_bytes(response: httpx.Response) -> bytes:
+    """Read the transport body before client decoding when the stream is open."""
+    if response.is_stream_consumed:
+        return response.content
+    chunks: list[bytes] = []
+    async for chunk in response.aiter_raw():
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def decoded_response(
+    response: httpx.Response, raw: bytes, request: httpx.Request
+) -> httpx.Response:
+    """Hand the client a decoded body with no content-encoding header."""
+    headers = httpx.Headers(response.headers)
+    if "content-encoding" in headers:
+        del headers["content-encoding"]
+    headers["content-length"] = str(len(raw))
+    return httpx.Response(
+        response.status_code,
+        headers=headers,
+        content=raw,
+        request=request,
+    )
+
+
 class RecordingTransport(httpx.AsyncBaseTransport):
-    """Record each reply exactly as received. The inner transport does the I/O."""
+    """Record each decoded reply. The inner transport does the I/O."""
 
     def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
         self._inner = inner
@@ -121,7 +171,8 @@ class RecordingTransport(httpx.AsyncBaseTransport):
                 }
             )
             raise
-        raw = await response.aread()
+        compressed = await read_transport_bytes(response)
+        raw = decode_recorded_body(compressed, response.headers)
         self.records.append(
             {
                 "url": str(request.url),
@@ -130,12 +181,7 @@ class RecordingTransport(httpx.AsyncBaseTransport):
                 "raw": raw,
             }
         )
-        return httpx.Response(
-            response.status_code,
-            headers=response.headers,
-            content=raw,
-            request=request,
-        )
+        return decoded_response(response, raw, request)
 
     async def aclose(self) -> None:
         await self._inner.aclose()
@@ -343,6 +389,17 @@ def _new_raw_dir(root: Path) -> Path:
     return path
 
 
+def _attach_new_record(
+    named: list[tuple[str, dict[str, Any]]],
+    name: str,
+    recorder: RecordingTransport,
+    before: int,
+) -> None:
+    """Keep a reply only when this call added a new record."""
+    if len(recorder.records) > before:
+        named.append((name, recorder.records[-1]))
+
+
 def _manifest_body(record: dict[str, Any]) -> dict[str, Any]:
     request = record.get("request")
     if not isinstance(request, dict):
@@ -392,11 +449,13 @@ async def _run(
     signer_fn = sign_l1_action if sign is None else sign
     named: list[tuple[str, dict[str, Any]]] = []
     try:
+        before_meta = len(info_recorder.records)
         universe = parse_universe(await info.post_info("meta"))
-        named.append(("meta", info_recorder.records[-1]))
+        _attach_new_record(named, "meta", info_recorder, before_meta)
         btc = _btc(universe)
+        before_mids = len(info_recorder.records)
         mid = _mid(await info.post_info("allMids"))
-        named.append(("allMids", info_recorder.records[-1]))
+        _attach_new_record(named, "allMids", info_recorder, before_mids)
         buy_price = live_check.choose_buy_price(mid, btc.sz_decimals)
         buy_size = live_check.choose_size(buy_price, btc.sz_decimals)
         signer = configured.lower()
@@ -523,13 +582,13 @@ async def _place(
     nonce, signature = _sign_now(
         secret, action, nonces, signer, agent_address, output, sign
     )
+    before = len(recorder.records)
     try:
         raw = await exchange.post_action(action, nonce, signature)
     except Exception:
-        if recorder.records:
-            named.append((name, recorder.records[-1]))
+        _attach_new_record(named, name, recorder, before)
         raise
-    named.append((name, recorder.records[-1]))
+    _attach_new_record(named, name, recorder, before)
     return raw
 
 
@@ -589,15 +648,15 @@ async def _step_a(
         if reply_cloid is not None and reply_cloid.lower() != client_id.lower():
             output("CLOID_MISMATCH")
             raise SystemExit(1)
+        before_status = len(info_recorder.records)
         try:
             status_raw = await info.post_info("orderStatus", user=master, oid=client_id)
-            named.append(("A_orderStatus_cloid", info_recorder.records[-1]))
+            _attach_new_record(named, "A_orderStatus_cloid", info_recorder, before_status)
             output(_status_word(status_raw))
         except Exception:
-            if info_recorder.records:
-                named.append(("A_orderStatus_cloid", info_recorder.records[-1]))
+            _attach_new_record(named, "A_orderStatus_cloid", info_recorder, before_status)
             output("LOOKUP FAILED")
-        await _cancel_and_record(
+        cancelled = await _cancel_and_record(
             exchange,
             exchange_recorder,
             named,
@@ -612,7 +671,8 @@ async def _step_a(
             client_id,
             None,
         )
-        placed[:] = [item for item in placed if item[0] != client_id]
+        if cancelled:
+            placed[:] = [item for item in placed if item[0] != client_id]
         await _cancel_and_record(
             exchange,
             exchange_recorder,
@@ -632,13 +692,13 @@ async def _step_a(
         if (client_id, oid) not in placed:
             placed.append((client_id, oid))
         output("UNKNOWN")
+        before_status = len(info_recorder.records)
         try:
             status_raw = await info.post_info("orderStatus", user=master, oid=client_id)
-            named.append(("A_orderStatus_cloid", info_recorder.records[-1]))
+            _attach_new_record(named, "A_orderStatus_cloid", info_recorder, before_status)
             output(_status_word(status_raw))
         except Exception:
-            if info_recorder.records:
-                named.append(("A_orderStatus_cloid", info_recorder.records[-1]))
+            _attach_new_record(named, "A_orderStatus_cloid", info_recorder, before_status)
             output("LOOKUP FAILED")
         raise SystemExit(1) from None
 
@@ -814,17 +874,16 @@ async def _send_found_cancel(
     failed_word: str,
 ) -> None:
     nonce, signature = found
+    before = len(recorder.records)
     try:
         raw = await exchange.post_action(action, nonce, signature)
-        named.append((name, recorder.records[-1]))
+        _attach_new_record(named, name, recorder, before)
     except ExchangeRejected as exc:
-        if recorder.records:
-            named.append((name, recorder.records[-1]))
+        _attach_new_record(named, name, recorder, before)
         output(failed_word if _top_level_rejected(exc) else "UNKNOWN")
         return
     except UnknownOutcome:
-        if recorder.records:
-            named.append((name, recorder.records[-1]))
+        _attach_new_record(named, name, recorder, before)
         output("UNKNOWN")
         return
     accepted = _accepted_cancel(raw)
@@ -858,13 +917,13 @@ async def _cancel_and_record(
     nonce, signature = _sign_now(
         secret, action, nonces, signer, agent_address, output, sign
     )
+    before = len(recorder.records)
     try:
         raw = await exchange.post_action(action, nonce, signature)
     except Exception:
-        if recorder.records:
-            named.append((name, recorder.records[-1]))
+        _attach_new_record(named, name, recorder, before)
         raise
-    named.append((name, recorder.records[-1]))
+    _attach_new_record(named, name, recorder, before)
     outcomes = parse_cancel_response(raw, 1)
     if isinstance(outcomes[0], Error):
         output("CANCEL_ERROR")
@@ -922,6 +981,8 @@ def _write_captures(
             payload,
             wrapped,
         )
+        if name in _RAW_ONLY:
+            continue
         sanitized_payload = account_capture.sanitize_account_payload(payload, master, agents)
         sanitized_body = account_capture.sanitize_account_payload(
             _manifest_body(record), master, agents

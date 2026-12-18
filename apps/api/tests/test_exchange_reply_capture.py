@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import importlib.util
 import json
 import re
@@ -13,8 +14,15 @@ import pytest
 from eth_account import Account
 from pydantic import SecretStr
 
-from pluri_api.exchanges.hyperliquid.info_client import HyperliquidNetwork, reset_shared_limiters
-from pluri_api.exchanges.hyperliquid.signing import sign_l1_action
+from pluri_api.domain.errors import ValidationFailed
+from pluri_api.exchanges.hyperliquid.exchange_client import HyperliquidExchangeClient
+from pluri_api.exchanges.hyperliquid.info_client import (
+    HyperliquidInfoClient,
+    HyperliquidNetwork,
+    reset_shared_limiters,
+)
+from pluri_api.exchanges.hyperliquid.nonce import NonceManager
+from pluri_api.exchanges.hyperliquid.signing import cancel_action, sign_l1_action
 from pluri_api.settings import HyperliquidTestnetSecrets
 
 _SCRIPT = (
@@ -149,6 +157,7 @@ class _Venue:
         timeout_first_place: bool = False,
         crossing_rests: bool = False,
         reject_signature: bool = False,
+        fail_first_cancel: bool = False,
     ) -> None:
         self.requests: list[tuple[str, dict[str, object]]] = []
         self.orders: dict[int, dict[str, object]] = {}
@@ -159,6 +168,7 @@ class _Venue:
         self.timeout_first_place = timeout_first_place
         self.crossing_rests = crossing_rests
         self.reject_signature = reject_signature
+        self.fail_first_cancel = fail_first_cancel
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
@@ -226,6 +236,8 @@ class _Venue:
         self.cancel_count += 1
         if self.reject_signature:
             return _json_response({"status": "err", "response": "User or signature rejected"})
+        if self.fail_first_cancel and self.cancel_count == 1:
+            return _json_response(_cancel_error())
         cancels = action.get("cancels")
         if not isinstance(cancels, list) or not cancels or not isinstance(cancels[0], dict):
             raise AssertionError("cancel wire missing")
@@ -350,9 +362,17 @@ async def test_send_sequence_records_a_b_c_and_d(tmp_path: Path) -> None:
     fixture_dir = tmp_path / "fixtures"
     assert (fixture_dir / "manifest.json").is_file()
     assert (fixture_dir / "A_place.json").is_file()
+    assert not (fixture_dir / "meta.json").exists()
+    assert not (fixture_dir / "allMids.json").exists()
+    manifest = json.loads((fixture_dir / "manifest.json").read_text(encoding="utf-8"))
+    fixture_names = {entry["file"] for entry in manifest["captures"]}
+    assert "meta.json" not in fixture_names
+    assert "allMids.json" not in fixture_names
     raw_dirs = list((tmp_path / "raw").iterdir())
     assert len(raw_dirs) == 1
     assert (raw_dirs[0] / "A_place.json").is_file()
+    assert (raw_dirs[0] / "meta.json").is_file()
+    assert (raw_dirs[0] / "allMids.json").is_file()
 
 
 def test_short_signature_search_finds_r_and_s() -> None:
@@ -410,3 +430,117 @@ async def test_crossing_order_that_rests_is_left_for_cleanup(tmp_path: Path) -> 
     assert code is None
     assert "RESTING" in [str(item) for item in lines]
     assert any(item["canceled"] for item in venue.orders.values())
+
+
+def _gzip_json(payload: object) -> tuple[bytes, bytes]:
+    raw = json.dumps(payload).encode("utf-8")
+    return raw, gzip.compress(raw)
+
+
+@pytest.mark.asyncio
+async def test_exchange_recorder_stores_decoded_gzip_json() -> None:
+    module = _script()
+    reset_shared_limiters()
+    payload = {
+        "status": "ok",
+        "response": {"type": "cancel", "data": {"statuses": ["success"]}},
+    }
+    raw, compressed = _gzip_json(payload)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=compressed,
+            headers={"Content-Encoding": "gzip", "Content-Type": "application/json"},
+            request=request,
+        )
+
+    recorder = module.RecordingTransport(httpx.MockTransport(handler))
+    client = HyperliquidExchangeClient(HyperliquidNetwork.TESTNET, transport=recorder)
+    secret = SecretStr(_KEY)
+    action = cancel_action([{"asset_index": 3, "oid": 1}])
+    signature = sign_l1_action(secret, action, 1_700_000_000_000, HyperliquidNetwork.TESTNET)
+    try:
+        parsed = await client.post_action(action, 1_700_000_000_000, signature)
+    finally:
+        await client.aclose()
+        reset_shared_limiters()
+    assert parsed == payload
+    assert recorder.records[-1]["raw"] == raw
+    assert recorder.records[-1]["raw"] != compressed
+
+
+@pytest.mark.asyncio
+async def test_info_recorder_stores_decoded_gzip_json() -> None:
+    module = _script()
+    reset_shared_limiters()
+    payload = {"BTC": "46027.5"}
+    raw, compressed = _gzip_json(payload)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=compressed,
+            headers={"Content-Encoding": "gzip", "Content-Type": "application/json"},
+            request=request,
+        )
+
+    recorder = module.RecordingTransport(httpx.MockTransport(handler))
+    http = httpx.AsyncClient(transport=recorder, timeout=10.0, follow_redirects=False)
+    info = HyperliquidInfoClient(HyperliquidNetwork.TESTNET, http)
+    try:
+        parsed = await info.post_info("allMids")
+    finally:
+        await http.aclose()
+        reset_shared_limiters()
+    assert parsed == payload
+    assert recorder.records[-1]["raw"] == raw
+    assert recorder.records[-1]["raw"] != compressed
+
+
+@pytest.mark.asyncio
+async def test_failed_first_cancel_leaves_one_cleanup_cancel(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(fail_first_cancel=True)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    assert code is None
+    assert "CANCEL_ERROR" in [str(item) for item in lines]
+    cleanup = []
+    for body in venue.exchange_requests():
+        action = body.get("action")
+        if not isinstance(action, dict) or action.get("type") != "cancel":
+            continue
+        cancels = action.get("cancels")
+        if isinstance(cancels, list) and cancels and isinstance(cancels[0], dict):
+            if cancels[0].get("o") != 1:
+                cleanup.append(action)
+    assert len(cleanup) == 1
+
+
+@pytest.mark.asyncio
+async def test_validation_failed_before_send_records_nothing() -> None:
+    module = _script()
+    recorder = module.RecordingTransport(httpx.MockTransport(lambda request: httpx.Response(200)))
+    recorder.records.append({"url": "previous", "request": {}, "status": 200, "raw": b"{}"})
+    named: list[tuple[str, dict[str, object]]] = []
+
+    class _Boom:
+        async def post_action(self, action: object, nonce: int, signature: object) -> object:
+            raise ValidationFailed("exchange action is invalid")
+
+    with pytest.raises(ValidationFailed):
+        await module._place(
+            _Boom(),
+            recorder,
+            named,
+            "A_place",
+            SecretStr(_KEY),
+            NonceManager(clock=_clock),
+            _AGENT.lower(),
+            _AGENT,
+            lambda _value: None,
+            sign_l1_action,
+            cancel_action([{"asset_index": 3, "oid": 1}]),
+        )
+    assert named == []
+    assert len(recorder.records) == 1
