@@ -98,6 +98,31 @@ OrderType must be extended to cover trigger orders before the placement work; un
 
 Canceled and rejected `orderStatus` responses are recorded fixtures. An unclassified venue status still has no recorded example, so tests of that case remain a stand-in.
 
+## Order signing, 2026-12-18
+
+Offline L1 signing lives in `exchanges/hyperliquid/signing.py`. It places no orders and talks to no network.
+
+Scheme as implemented:
+
+- The action hash is keccak256 of msgpack(action), then the nonce as 8 bytes big-endian, then the vault marker, then the optional expiry. With no vault the marker is one zero byte. With a vault the marker is `0x01` plus the 20 address bytes. When `expires_after` is set, the hash also includes `0x00` plus that value as 8 bytes big-endian. Addresses are lowercased before use. The action's key order is preserved.
+- The hash is wrapped as a phantom agent: `source` is `a` on mainnet and `b` on testnet, and `connectionId` is the hash. The EIP-712 domain name is `Exchange`, version `1`, chain id `1337`, and verifying contract `0x0000000000000000000000000000000000000000`.
+- `sign_l1_action` returns `r` and `s` as `0x` plus 64 hex characters, and `v` as 27 or 28.
+- Order wires use keys `a`, `b`, `p`, `s`, `r`, `t`, and `c` only when a client id is present. An order action uses `type`, `orders`, `grouping`. A cancel uses `type` `cancel` and items `a`, `o`. A cancel by client id uses `type` `cancelByCloid` and items `asset`, `cloid`. Prices and sizes are finite Decimals formatted by `format_wire_decimal`.
+
+VERIFY, still not confirmed from official documentation or a live exchange call:
+
+- The byte layout above came from third-party descriptions and was then checked against the official SDK 0.24.1 oracle. It has not been confirmed by placing a signed action on Hyperliquid.
+- `format_wire_decimal` keeps the exact Decimal text. The SDK first converts through a float and refuses some values that need rounding. Placement must still use values both sides can encode.
+
+Oracle confirmed, SDK 0.24.1, eth-account 0.13.7 in the separate oracle environment:
+
+- The action-hash layout, including the no-vault zero byte, the vault marker, and the expiry suffix.
+- Phantom-agent sources `a` and `b`, domain name `Exchange`, version `1`, chain id `1337`, and the zero verifying contract.
+- Order, cancel, and cancel-by-cloid key order, including client id key `c`.
+- Committed vectors in `apps/api/tests/fixtures/hyperliquid/signing_vectors.json` match this implementation's hashes and signatures.
+
+The SDK itself does not lowercase vault addresses. Hex decoding ignores case, so a mixed-case vault produced the same hash as the lowercase form. The SDK's `to_hex` sometimes omits a leading zero on `r` or `s`. This implementation pads both to 64 hex characters. The numeric values match.
+
 ## How to use this file
 
 - Before building any adapter feature, find its row. If it says VERIFY, confirm it first and update the row with the date and source.
