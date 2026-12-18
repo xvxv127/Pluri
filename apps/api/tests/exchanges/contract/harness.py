@@ -114,6 +114,9 @@ class ContractHarness(Protocol):
     def set_market(self, symbol: str, mid_price: Decimal, spread: Decimal) -> None:
         """Prepare a market so orders can be priced. Applies to the current adapter."""
 
+    def client_id(self, label: str) -> str:
+        """Turn a test label into the client order id this adapter accepts."""
+
     @property
     def fault_injector(self) -> FaultInjector | None:
         """None when this adapter cannot simulate faults. Tests that need it skip."""

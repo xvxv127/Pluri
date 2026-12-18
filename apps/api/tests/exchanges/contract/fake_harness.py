@@ -208,6 +208,10 @@ class FakeHarness:
     def set_market(self, symbol: str, mid_price: Decimal, spread: Decimal) -> None:
         self.adapter.set_price(symbol, mid_price, spread)
 
+    def client_id(self, label: str) -> str:
+        """The fake accepts the test label unchanged."""
+        return label
+
     @property
     def fault_injector(self) -> FakeFaultInjector:
         return self._injector

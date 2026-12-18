@@ -35,6 +35,7 @@ class ExchangeCapabilities(DomainModel):
     supports_cancel_all: bool = False
     supports_set_leverage: bool = False
     supports_tp_sl: bool = False
+    supports_private_stream: bool = False
     max_orders_per_batch: PositiveInt
     has_testnet: bool
     market_order_style: MarketOrderStyle
@@ -67,7 +68,12 @@ class ExchangeCapabilities(DomainModel):
     def read_only_supports_no_trading_operations(self) -> "ExchangeCapabilities":
         if not self.read_only:
             return self
-        if self.supports_cancel_all or self.supports_set_leverage or self.supports_tp_sl:
+        if (
+            self.supports_cancel_all
+            or self.supports_set_leverage
+            or self.supports_tp_sl
+            or self.supports_private_stream
+        ):
             raise ValueError("a read-only adapter cannot support trading operations")
         return self
 
