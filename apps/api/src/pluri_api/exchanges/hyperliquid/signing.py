@@ -52,7 +52,11 @@ def action_hash(
 
     The action's key order is preserved. Addresses are lowercased before use.
     """
-    packed = msgpack.packb(action)
+    _check_action(action)
+    try:
+        packed = msgpack.packb(action)
+    except (TypeError, OverflowError, ValueError, msgpack.exceptions.PackException):
+        raise ValidationFailed("action could not be packed") from None
     if not isinstance(packed, bytes):
         raise ValidationFailed("action could not be packed")
     data = packed + _uint64(nonce, "nonce is invalid").to_bytes(8, "big")
@@ -92,7 +96,7 @@ def sign_l1_action(
     vault_address: str | None = None,
     expires_after: int | None = None,
 ) -> dict[str, str | int]:
-    """Sign one L1 action. Returns r and s as 0x plus 64 hex characters, and v."""
+    """Sign one L1 action. Returns r and s as 0x plus minimal hex, and v."""
     key = _key_bytes(private_key)
     digest = action_hash(action, nonce, vault_address, expires_after)
     payload = l1_typed_data(digest, network)
@@ -126,8 +130,8 @@ def order_wire(
     wire: dict[str, object] = {
         "a": _asset_index(asset_index),
         "b": _flag(is_buy, "is_buy is invalid"),
-        "p": format_wire_decimal(price),
-        "s": format_wire_decimal(size),
+        "p": format_wire_decimal(_positive_decimal(price, "price must be greater than zero")),
+        "s": format_wire_decimal(_positive_decimal(size, "size must be greater than zero")),
         "r": _flag(reduce_only, "reduce_only is invalid"),
         "t": {"limit": {"tif": _tif(tif)}},
     }
@@ -146,7 +150,12 @@ def order_action(orders: Sequence[Mapping[str, object]], grouping: str = "na") -
     for order in orders:
         if not isinstance(order, Mapping):
             raise ValidationFailed("orders are invalid")
-        wires.append(dict(order))
+        wire = dict(order)
+        if "c" in wire:
+            wire["c"] = _client_id(wire["c"])
+        wires.append(wire)
+    if len(wires) == 0:
+        raise ValidationFailed("orders must not be empty")
     return {"type": "order", "orders": wires, "grouping": grouping}
 
 
@@ -155,6 +164,8 @@ def cancel_action(cancels: Sequence[Mapping[str, object]]) -> dict[str, object]:
     items: list[dict[str, int]] = []
     for cancel in _cancel_items(cancels):
         items.append({"a": _asset_index(cancel.get("asset_index")), "o": _oid(cancel.get("oid"))})
+    if len(items) == 0:
+        raise ValidationFailed("cancels must not be empty")
     return {"type": "cancel", "cancels": items}
 
 
@@ -168,6 +179,8 @@ def cancel_by_cloid_action(cancels: Sequence[Mapping[str, object]]) -> dict[str,
                 "cloid": _client_id(cancel.get("client_id")),
             }
         )
+    if len(items) == 0:
+        raise ValidationFailed("cancels must not be empty")
     return {"type": "cancelByCloid", "cancels": items}
 
 
@@ -197,7 +210,8 @@ def _key_bytes(private_key: SecretStr | bytes) -> bytes:
 def _sig_hex(value: int) -> str:
     if value < 0 or value >= 2**256:
         raise ValidationFailed("signing failed")
-    return "0x" + format(value, "064x")
+    # Same form as the SDK: eth_utils.to_hex uses hex(value), with no zero padding.
+    return hex(value)
 
 
 def _uint64(value: object, message: str) -> int:
@@ -241,15 +255,45 @@ def _tif(value: object) -> str:
     return value
 
 
+def _positive_decimal(value: object, message: str) -> object:
+    if isinstance(value, Decimal) and value.is_finite() and value <= 0:
+        raise ValidationFailed(message)
+    return value
+
+
+def _check_action(value: object) -> None:
+    # bool is a subclass of int, so it must be accepted before the int check.
+    if isinstance(value, bool) or isinstance(value, str):
+        return
+    if isinstance(value, int):
+        if value < 0 or value >= 2**64:
+            raise ValidationFailed("action is invalid")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValidationFailed("action is invalid")
+            _check_action(item)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _check_action(item)
+        return
+    raise ValidationFailed("action is invalid")
+
+
 def _client_id(value: object) -> str:
     if not isinstance(value, str):
         raise ValidationFailed("client id is invalid")
-    text = value[2:] if value[:2].lower() == "0x" else ""
-    if value[:2] != "0x" or len(text) != 32:
+    # The prefix must already be lowercase "0x". "0X" is rejected.
+    if not value.startswith("0x") or len(value) != 34:
         raise ValidationFailed("client id is invalid")
+    text = value[2:]
     if any(char not in "0123456789abcdefABCDEF" for char in text):
         raise ValidationFailed("client id is invalid")
-    return value
+    # The exchange rebuilds the signed bytes from its own parsed copy.
+    # Lowercasing here makes the bytes we sign match that copy.
+    return "0x" + text.lower()
 
 
 def _cancel_items(cancels: object) -> list[Mapping[str, object]]:

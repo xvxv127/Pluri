@@ -137,8 +137,8 @@ def test_vectors_match_builders_hashes_and_signatures() -> None:
         assert signed["r"] == "0x" + str(case["r"])
         assert signed["s"] == "0x" + str(case["s"])
         assert signed["v"] == case["v"]
-        assert len(str(case["r"])) == 64
-        assert len(str(case["s"])) == 64
+        assert not str(case["r"]).startswith("0")
+        assert not str(case["s"]).startswith("0")
         assert len(str(case["action_hash"])) == 64
 
 
@@ -246,3 +246,80 @@ def test_changing_any_single_action_field_changes_the_hash() -> None:
     vault = "0x" + hashlib.sha256(b"throwaway-vault-address").hexdigest()[:40]
     assert action_hash(order, 7, vault) != base
     assert action_hash(order, 7, None, 9) != base
+
+
+def test_signature_hex_matches_minimal_hex_when_r_has_leading_zeros() -> None:
+    action = cancel_action([{"asset_index": 0, "oid": 1}])
+    found = False
+    for index in range(80):
+        key = hashlib.sha256(f"throwaway-leading-zero-{index}".encode()).digest()
+        signed = sign_l1_action(key, action, index + 1, HyperliquidNetwork.TESTNET)
+        r_value = int(str(signed["r"]), 16)
+        s_value = int(str(signed["s"]), 16)
+        assert signed["r"] == hex(r_value)
+        assert signed["s"] == hex(s_value)
+        # A leading zero nibble means the 32-byte form starts with 00.
+        if r_value < 1 << 252:
+            assert len(str(signed["r"])) < 66
+            found = True
+            break
+    assert found
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        1.5,
+        Decimal("1.5"),
+        None,
+        b"\x01",
+        2**64,
+        {"type": "cancel", "cancels": [{"a": 0, "o": None}]},
+    ],
+)
+def test_invalid_action_values_are_rejected(bad: object) -> None:
+    with pytest.raises(ValidationFailed, match="action is invalid"):
+        action_hash(bad, 1)
+
+
+@pytest.mark.parametrize("bad", [Decimal("0"), Decimal("-1"), Decimal("-0")])
+def test_non_positive_price_or_size_is_rejected(bad: Decimal) -> None:
+    with pytest.raises(ValidationFailed, match="price must be greater than zero"):
+        order_wire(0, True, bad, Decimal("1"), False, "Gtc")
+    with pytest.raises(ValidationFailed, match="size must be greater than zero"):
+        order_wire(0, True, Decimal("1"), bad, False, "Gtc")
+
+
+def test_empty_order_and_cancel_lists_are_rejected() -> None:
+    with pytest.raises(ValidationFailed, match="orders must not be empty"):
+        order_action([])
+    with pytest.raises(ValidationFailed, match="cancels must not be empty"):
+        cancel_action([])
+    with pytest.raises(ValidationFailed, match="cancels must not be empty"):
+        cancel_by_cloid_action([])
+
+
+def test_uppercase_client_id_matches_lowercase_action_hash_and_signature() -> None:
+    lower = "0x" + "ab" * 16
+    upper = "0x" + "AB" * 16
+    key = hashlib.sha256(b"throwaway-client-id-case").digest()
+    lower_order = order_action(
+        [order_wire(0, True, Decimal("1.5"), Decimal("0.01"), False, "Gtc", lower)]
+    )
+    upper_order = order_action(
+        [order_wire(0, True, Decimal("1.5"), Decimal("0.01"), False, "Gtc", upper)]
+    )
+    _same_action(upper_order, lower_order)
+    assert action_hash(upper_order, 3) == action_hash(lower_order, 3)
+    assert sign_l1_action(key, upper_order, 3, HyperliquidNetwork.MAINNET) == sign_l1_action(
+        key, lower_order, 3, HyperliquidNetwork.MAINNET
+    )
+    lower_cancel = cancel_by_cloid_action([{"asset_index": 1, "client_id": lower}])
+    upper_cancel = cancel_by_cloid_action([{"asset_index": 1, "client_id": upper}])
+    _same_action(upper_cancel, lower_cancel)
+    assert action_hash(upper_cancel, 3) == action_hash(lower_cancel, 3)
+    assert sign_l1_action(key, upper_cancel, 3, HyperliquidNetwork.TESTNET) == sign_l1_action(
+        key, lower_cancel, 3, HyperliquidNetwork.TESTNET
+    )
+    with pytest.raises(ValidationFailed, match="client id is invalid"):
+        order_wire(0, True, Decimal("1"), Decimal("1"), False, "Gtc", "0X" + "ab" * 16)

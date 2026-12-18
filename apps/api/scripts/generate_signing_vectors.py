@@ -306,9 +306,10 @@ def _strip_0x(value: str) -> str:
 
 def _sig_part(value: str) -> str:
     text = _strip_0x(value).lower()
-    if len(text) > 64 or any(char not in "0123456789abcdef" for char in text):
+    if len(text) > 64 or text == "" or any(char not in "0123456789abcdef" for char in text):
         raise SystemExit("signature part is invalid")
-    return text.rjust(64, "0")
+    # Store the SDK to_hex form: minimal hex, leading zeros omitted.
+    return text.lstrip("0") or "0"
 
 
 if __name__ == "__main__":
