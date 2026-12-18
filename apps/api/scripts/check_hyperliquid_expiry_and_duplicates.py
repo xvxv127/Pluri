@@ -631,6 +631,9 @@ async def _step_fresh_and_follow(
         resting_word="DUPLICATE_ACCEPTED",
         error_word="DUPLICATE_REJECTED",
     )
+    if duplicate_oid is not None:
+        # Two live orders share this client id, so a reuse result would mean nothing.
+        return
     cancelled = await _cancel_by_client(
         exchange,
         exchange_recorder,
@@ -645,8 +648,9 @@ async def _step_fresh_and_follow(
         client_id,
         _fresh_expiry(clock),
     )
-    if cancelled and duplicate_oid is None:
-        _forget_oid(placed, fresh_oid)
+    if not cancelled:
+        raise SystemExit(1)
+    _forget_oid(placed, fresh_oid)
     await _place_order(
         exchange,
         exchange_recorder,
@@ -749,7 +753,7 @@ async def _place_order(
     if isinstance(outcome, Filled):
         _set_own_oid(placed, own_index, client_id, outcome.oid)
         output("UNKNOWN")
-        return None
+        raise SystemExit(1)
     output("UNKNOWN")
     raise SystemExit(1)
 

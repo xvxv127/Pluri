@@ -165,6 +165,27 @@ def _waiting_reply() -> dict[str, object]:
     }
 
 
+def _order_filled(oid: int, cloid: str) -> dict[str, object]:
+    return {
+        "status": "ok",
+        "response": {
+            "type": "order",
+            "data": {
+                "statuses": [
+                    {
+                        "filled": {
+                            "oid": oid,
+                            "totalSz": "0.00038",
+                            "avgPx": "31592",
+                            "cloid": cloid,
+                        }
+                    }
+                ]
+            },
+        },
+    }
+
+
 class _Venue:
     def __init__(
         self,
@@ -183,6 +204,8 @@ class _Venue:
         connect_place: int | None = None,
         http_place: int | None = None,
         err_place: int | None = None,
+        filled_place: int | None = None,
+        timeout_cancel: bool = False,
     ) -> None:
         self.requests: list[tuple[str, dict[str, object]]] = []
         self.orders: dict[int, dict[str, object]] = {}
@@ -203,6 +226,8 @@ class _Venue:
         self.connect_place = connect_place
         self.http_place = http_place
         self.err_place = err_place
+        self.filled_place = filled_place
+        self.timeout_cancel = timeout_cancel
         self.used_cloids: set[str] = set()
         self.status_count = 0
 
@@ -256,7 +281,7 @@ class _Venue:
         if kind == "order":
             return self._place(request, body, action)
         if kind in {"cancel", "cancelByCloid"}:
-            return self._cancel(action)
+            return self._cancel(request, action)
         raise AssertionError("unexpected exchange action")
 
     def _place(
@@ -275,6 +300,18 @@ class _Venue:
             return _json_response(_waiting_reply())
         if self.unreadable_place == self.place_count:
             return _json_response({"status": "ok"})
+        if self.filled_place == self.place_count:
+            orders = action.get("orders")
+            if not isinstance(orders, list) or not orders or not isinstance(orders[0], dict):
+                raise AssertionError("order wire missing")
+            cloid = orders[0].get("c")
+            if not isinstance(cloid, str):
+                raise AssertionError("client id missing")
+            oid = self.next_oid
+            self.next_oid += 1
+            self.orders[oid] = {"cloid": cloid, "canceled": False}
+            self.by_cloid.setdefault(cloid.lower(), []).append(oid)
+            return _json_response(_order_filled(oid, cloid))
         orders = action.get("orders")
         if not isinstance(orders, list) or not orders or not isinstance(orders[0], dict):
             raise AssertionError("order wire missing")
@@ -315,7 +352,9 @@ class _Venue:
                 return oid
         return None
 
-    def _cancel(self, action: dict[str, object]) -> httpx.Response:
+    def _cancel(self, request: httpx.Request, action: dict[str, object]) -> httpx.Response:
+        if self.timeout_cancel and action.get("type") == "cancelByCloid":
+            raise httpx.ReadTimeout("timed out", request=request)
         if self.fail_d_cancel and action.get("type") == "cancelByCloid":
             self.fail_d_cancel = False
             return _json_response(_cancel_error())
@@ -452,13 +491,30 @@ async def test_send_sequence_covers_each_outcome(
         assert "FRESH_OK" in text
         if duplicate_rests:
             assert "DUPLICATE_ACCEPTED" in text
+            assert "REUSE_ACCEPTED" not in text
+            assert "REUSE_REJECTED" not in text
+            requests = venue.exchange_requests()
+            if stale_rests:
+                assert len(requests) == 6
+            else:
+                assert len(requests) == 5
+            assert all(
+                not (
+                    isinstance(body.get("action"), dict)
+                    and body["action"].get("type") == "cancelByCloid"
+                )
+                for body in requests
+            )
+            cancel_oids = _cancel_oids(venue)
+            assert len(cancel_oids) == len(set(cancel_oids))
+            assert set(cancel_oids) == set(venue.orders)
         else:
             assert "DUPLICATE_REJECTED" in text
-        assert "CANCELLED" in text
-        if reuse_rests:
-            assert "REUSE_ACCEPTED" in text
-        else:
-            assert "REUSE_REJECTED" in text
+            assert "CANCELLED" in text
+            if reuse_rests:
+                assert "REUSE_ACCEPTED" in text
+            else:
+                assert "REUSE_REJECTED" in text
     for index, body in enumerate(venue.exchange_requests()):
         assert "expiresAfter" in body
         expires = body["expiresAfter"]
@@ -519,10 +575,16 @@ async def test_failed_step_d_cancel_leaves_cleanup(tmp_path: Path) -> None:
     venue = _Venue(fail_d_cancel=True)
     lines, code = await _invoke(module, venue, tmp_path, send=True)
     text = [str(item) for item in lines]
-    assert code is None
+    assert code == 1
     assert "CANCEL_ERROR" in text
+    assert "REUSE_ACCEPTED" not in text
+    assert "REUSE_REJECTED" not in text
+    assert venue.place_count == 3
     assert venue.live_orders() == []
-    assert "CANCELLED" in text
+    assert any(
+        isinstance(body.get("action"), dict) and body["action"].get("type") == "cancel"
+        for body in _cleanup_cancels(venue)
+    )
 
 
 @pytest.mark.asyncio
@@ -638,10 +700,12 @@ async def test_duplicate_and_reuse_rejection_keep_step_b_for_cleanup(tmp_path: P
     venue = _Venue(fail_d_cancel=True)
     lines, code = await _invoke(module, venue, tmp_path, send=True)
     text = [str(item) for item in lines]
-    assert code is None
+    assert code == 1
     assert "DUPLICATE_REJECTED" in text
-    assert "REUSE_REJECTED" in text
     assert "CANCEL_ERROR" in text
+    assert "REUSE_ACCEPTED" not in text
+    assert "REUSE_REJECTED" not in text
+    assert venue.place_count == 3
     assert venue.live_orders() == []
     assert any(
         isinstance(body.get("action"), dict) and body["action"].get("type") == "cancel"
@@ -748,6 +812,16 @@ async def test_duplicate_rest_cancels_each_order_id_once(tmp_path: Path) -> None
     lines, code = await _invoke(module, venue, tmp_path, send=True)
     assert code is None
     assert "DUPLICATE_ACCEPTED" in [str(item) for item in lines]
+    assert "REUSE_ACCEPTED" not in [str(item) for item in lines]
+    assert "REUSE_REJECTED" not in [str(item) for item in lines]
+    assert len(venue.exchange_requests()) == 5
+    assert all(
+        not (
+            isinstance(body.get("action"), dict)
+            and body["action"].get("type") == "cancelByCloid"
+        )
+        for body in venue.exchange_requests()
+    )
     oids = _cancel_oids(venue)
     assert oids
     assert len(oids) == len(set(oids))
@@ -803,6 +877,11 @@ async def test_http_422_on_duplicate_prints_error_not_rejected(tmp_path: Path) -
     assert code == 1
     assert "ERROR" in text
     assert "DUPLICATE_REJECTED" not in text
+    assert venue.live_orders() == []
+    assert any(
+        isinstance(body.get("action"), dict) and body["action"].get("type") == "cancel"
+        for body in _cleanup_cancels(venue)
+    )
 
 
 @pytest.mark.asyncio
@@ -839,3 +918,46 @@ async def test_step_a_http_422_prints_error_and_exits(tmp_path: Path) -> None:
     assert "ERROR" in text
     assert "STALE_REJECTED" not in text
     assert "FRESH_OK" not in text
+
+
+@pytest.mark.asyncio
+async def test_d_cancel_timeout_skips_reuse_and_cleans_up(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(timeout_cancel=True)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code == 1
+    assert "UNKNOWN" in text
+    assert "REUSE_ACCEPTED" not in text
+    assert "REUSE_REJECTED" not in text
+    assert venue.place_count == 3
+    assert venue.live_orders() == []
+    assert any(
+        isinstance(body.get("action"), dict) and body["action"].get("type") == "cancel"
+        for body in _cleanup_cancels(venue)
+    )
+
+
+@pytest.mark.asyncio
+async def test_filled_duplicate_prints_unknown_and_cancels_that_order(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(filled_place=3)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code == 1
+    assert "UNKNOWN" in text
+    filled_oids = list(venue.orders)
+    assert filled_oids
+    assert any(oid in _cancel_oids(venue) for oid in filled_oids)
+    assert venue.live_orders() == []
+
+
+@pytest.mark.asyncio
+async def test_connect_error_on_stale_place_sends_no_cancel(tmp_path: Path) -> None:
+    module = _script()
+    venue = _Venue(connect_place=1)
+    lines, code = await _invoke(module, venue, tmp_path, send=True)
+    text = [str(item) for item in lines]
+    assert code == 1
+    assert "ERROR" in text
+    assert _cleanup_cancels(venue) == []
