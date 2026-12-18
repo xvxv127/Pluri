@@ -1,6 +1,8 @@
 """Exchange response parsers. No network."""
 
+import json
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -22,6 +24,13 @@ def _order(statuses: list[object]) -> dict[str, object]:
 
 def _cancel(statuses: list[object]) -> dict[str, object]:
     return {"status": "ok", "response": {"type": "cancel", "data": {"statuses": statuses}}}
+
+
+_REPLIES = Path(__file__).resolve().parents[2] / "fixtures" / "hyperliquid" / "exchange_replies"
+
+
+def _reply(name: str) -> object:
+    return json.loads((_REPLIES / name).read_text(encoding="utf-8"))
 
 
 def test_resting_order() -> None:
@@ -92,3 +101,43 @@ def test_wrong_type_is_unknown() -> None:
         parse_cancel_response(_cancel([{"success": True}]), 1)
     with pytest.raises(UnknownOutcome):
         parse_order_response(["not", "an", "object"], 1)
+
+
+def test_recorded_a_place_is_resting_with_the_manifest_client_id() -> None:
+    manifest = json.loads((_REPLIES / "manifest.json").read_text(encoding="utf-8"))
+    request = next(
+        entry["request_body"]
+        for entry in manifest["captures"]
+        if entry["file"] == "A_place.json"
+    )
+    expected_cloid = request["orders"][0]["c"]
+    outcomes = parse_order_response(_reply("A_place.json"), 1)
+    assert len(outcomes) == 1
+    outcome = outcomes[0]
+    assert isinstance(outcome, Resting)
+    assert outcome.oid == 67399602798
+    assert outcome.cloid is not None
+    assert outcome.cloid.lower() == expected_cloid.lower()
+
+
+def test_recorded_b_place_is_a_minimum_value_error() -> None:
+    outcomes = parse_order_response(_reply("B_place.json"), 1)
+    assert len(outcomes) == 1
+    assert isinstance(outcomes[0], Error)
+    assert "minimum value" in outcomes[0].message
+
+
+def test_recorded_c_place_is_an_immediate_match_error() -> None:
+    outcomes = parse_order_response(_reply("C_place.json"), 1)
+    assert len(outcomes) == 1
+    assert isinstance(outcomes[0], Error)
+    assert "immediately matched" in outcomes[0].message
+
+
+def test_recorded_cancel_success_and_never_placed_errors() -> None:
+    assert parse_cancel_response(_reply("A_cancel_cloid.json"), 1) == [Success()]
+    for name in ("A_cancel_cloid_again.json", "D_sig_r.json", "D_sig_s.json"):
+        outcomes = parse_cancel_response(_reply(name), 1)
+        assert len(outcomes) == 1
+        assert isinstance(outcomes[0], Error)
+        assert "never placed" in outcomes[0].message
