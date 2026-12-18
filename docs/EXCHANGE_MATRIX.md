@@ -149,18 +149,34 @@ VERIFY:
 - The testnet host is still marked third-party in the table above.
 - `waitingForFill` is accepted because this task requires it. It has not been observed in a recorded fixture.
 - Weight 1 matches a one-order or one-cancel batch. Larger batches are not sent by this client yet.
-- `expiresAfter` on a live testnet action has not yet been observed. **VERIFY.**
 - A stale action costing 5 times the address-based rate limit has not yet been observed. **VERIFY.**
-- Duplicate client-id rejection, and reuse of a client id after cancel, have not yet been observed. **VERIFY.**
+- Reuse of a client id after cancel has not yet been observed. **VERIFY.**
+
+## Expiry and duplicate findings, 2026-12-18, testnet
+
+These findings come from the sanitized files in `apps/api/tests/fixtures/hyperliquid/expiry_replies/`. Every item is from a live testnet call on 2026-12-18.
+
+- An action signed with an `expiresAfter` in the past is refused with HTTP 200 and a top-level err `Action already expired`. The order does not exist afterwards (`unknownOid`).
+- The same order with `expiresAfter` about 8 seconds ahead rests normally.
+- A second order with the same client id, while the first is open, is accepted. The two live orders have two different order ids.
+- The third-party claim that duplicate client ids are rejected is false on testnet. Mainnet behaviour is **VERIFY**.
+
+Not tested live on 2026-12-18 testnet, still **VERIFY**:
+
+- Reuse of a client id after cancel.
+- `orderStatus` by client id when two orders share that id.
+- The 5x rate-limit cost of stale actions.
+- The in-flight timeout case. The resolution rule stays a design.
 
 ## Placement design, 2026-12-18
 
 These are design decisions for Hyperliquid placement. Items not yet seen on a live call stay **VERIFY**.
 
 - Pluri client ids are 32 hex characters. They are mapped to the venue as `0x` plus that id.
-- Every placement and every cancel is signed with `expiresAfter` about 8 seconds ahead. **VERIFY** the live window.
+- Every placement and every cancel is signed with `expiresAfter` about 8 seconds ahead. Observed on testnet 2026-12-18: a past expiry is refused, and an expiry about 8 seconds ahead rests.
 - After a timeout the order stays UNKNOWN until the deadline plus 5 seconds. Then look it up by client id, and also check open orders and recent fills. If it is found, the state is known. If it is not found, it was definitely not placed. A re-place uses a new client id only. **VERIFY** this resolution rule on testnet.
 - A stale action costs 5 times the address-based rate limit. **VERIFY.**
+- Hyperliquid testnet does not reject a second order with the same client id. Pluri must treat each client id as one placement attempt and never reuse it.
 
 ## How to use this file
 
