@@ -78,7 +78,7 @@ Every adapter passes one shared contract test suite. A clearly labelled fake exc
 
 Concepts: **ExecutionRequest** (one user action) has many **ExecutionLegs** (one per account). A leg has **Orders**, immutable **OrderEvents** and **Fills**.
 
-Leg states: PENDING, VALIDATED, SUBMITTING, then ACCEPTED, REJECTED or UNKNOWN, then OPEN, PARTIALLY_FILLED, FILLED, CANCELLED, EXPIRED or FAILED. UNKNOWN always resolves by querying the exchange by client order ID. The parent status is derived from its legs.
+Leg states: PENDING, VALIDATED, SUBMITTING, then ACCEPTED, REJECTED or UNKNOWN, then OPEN, PARTIALLY_FILLED, FILLED, CANCELLED, EXPIRED or FAILED. UNKNOWN always resolves by querying the exchange by client order ID. The parent status is derived from its legs. A client order id identifies exactly one placement attempt and is never reused, not even after cancel; every attempt, including a re-attempt after UNKNOWN, uses a brand new id.
 
 Submission flow:
 

@@ -1,0 +1,111 @@
+{
+  "captures": [
+    {
+      "request_type": "A_stale",
+      "request_body": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 3,
+            "b": true,
+            "p": "31123",
+            "s": "0.00039",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Alo"
+              }
+            },
+            "c": "0xc05f55a34656db0fd435e5e7ffeb5eb2"
+          }
+        ],
+        "grouping": "na"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:51:27.659993+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "A_stale.json"
+    },
+    {
+      "request_type": "A_orderStatus",
+      "request_body": {
+        "type": "orderStatus",
+        "user": "0x1111111111111111111111111111111111111111",
+        "oid": "0xc05f55a34656db0fd435e5e7ffeb5eb2"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:51:27.659993+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "A_orderStatus.json"
+    },
+    {
+      "request_type": "B_fresh",
+      "request_body": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 3,
+            "b": true,
+            "p": "31123",
+            "s": "0.00039",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Alo"
+              }
+            },
+            "c": "0xbb10aa3253f175a45e6eeb75bed02d3c"
+          }
+        ],
+        "grouping": "na"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:51:27.659993+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "B_fresh.json"
+    },
+    {
+      "request_type": "B_orderStatus",
+      "request_body": {
+        "type": "orderStatus",
+        "user": "0x1111111111111111111111111111111111111111",
+        "oid": "0xbb10aa3253f175a45e6eeb75bed02d3c"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:51:27.659993+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "B_orderStatus.json"
+    },
+    {
+      "request_type": "C_duplicate",
+      "request_body": {
+        "type": "order",
+        "orders": [
+          {
+            "a": 3,
+            "b": true,
+            "p": "31123",
+            "s": "0.00039",
+            "r": false,
+            "t": {
+              "limit": {
+                "tif": "Alo"
+              }
+            },
+            "c": "0xbb10aa3253f175a45e6eeb75bed02d3c"
+          }
+        ],
+        "grouping": "na"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-18T19:51:27.659993+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "C_duplicate.json"
+    }
+  ]
+}
