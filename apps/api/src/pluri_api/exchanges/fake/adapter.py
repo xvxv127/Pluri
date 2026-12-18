@@ -1144,6 +1144,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
                 "supports_set_leverage": True,
                 "supports_tp_sl": True,
                 "supports_private_stream": True,
+                "supports_close_position": True,
                 "max_orders_per_batch": 10,
                 "has_testnet": True,
                 "market_order_style": MarketOrderStyle.NATIVE_MARKET,

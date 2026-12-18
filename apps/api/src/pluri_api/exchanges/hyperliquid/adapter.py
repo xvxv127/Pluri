@@ -642,6 +642,7 @@ def _capabilities() -> ExchangeCapabilities:
             "supports_set_leverage": False,
             "supports_tp_sl": False,
             "supports_private_stream": False,
+            "supports_close_position": False,
             "max_orders_per_batch": 1,
             "has_testnet": True,
             "market_order_style": MarketOrderStyle.IOC_LIMIT_WITH_SLIPPAGE,

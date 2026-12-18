@@ -70,6 +70,12 @@ def _intent(instrument: Instrument, **overrides: object) -> OrderIntent:
     return OrderIntent.model_validate(payload)
 
 
+def test_fake_declares_close_position_support() -> None:
+    adapter = _adapter()
+    assert adapter.capabilities.supports_close_position is True
+    assert adapter.capabilities.can_close_positions is True
+
+
 async def test_market_buy_and_sell_fill_against_the_book() -> None:
     adapter = _adapter()
     session = _session()

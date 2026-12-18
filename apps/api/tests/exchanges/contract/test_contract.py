@@ -499,6 +499,7 @@ async def test_exchange_code_and_capabilities_are_consistent(harness: ContractHa
     assert adapter.exchange_code == adapter.exchange_code.lower()
     assert adapter.exchange_code == caps.exchange_code
     if caps.can_close_positions:
+        assert caps.supports_close_position is True
         assert caps.supports_reduce_only is True
         assert caps.read_only is False
     has_alo = TimeInForce.ALO in caps.supported_time_in_force
@@ -514,6 +515,7 @@ async def test_exchange_code_and_capabilities_are_consistent(harness: ContractHa
         assert caps.supports_set_leverage is False
         assert caps.supports_tp_sl is False
         assert caps.supports_private_stream is False
+        assert caps.supports_close_position is False
 
 
 async def test_secrets_never_appear_in_session_or_credential_results(
@@ -1601,6 +1603,7 @@ class _ReadOnlyStub(ExchangeAdapter):
                 "supports_client_order_id": True,
                 "supports_order_lookup_by_client_id": True,
                 "supports_private_stream": False,
+                "supports_close_position": False,
                 "max_orders_per_batch": 1,
                 "has_testnet": True,
                 "market_order_style": MarketOrderStyle.NATIVE_MARKET,
