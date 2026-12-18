@@ -31,6 +31,7 @@ Official docs: https://hyperliquid.gitbook.io/hyperliquid-docs
 | Collateral token 0 | Recorded spotMeta on the testnet and on mainnet both name token index 0 USDC. Recorded meta on both networks sets collateralToken to 0. | Recorded on testnet and mainnet |
 | Minimum order value | A live testnet order below $10 was rejected with "Order must have minimum value of $10. asset=3". | OBSERVED LIVE ON TESTNET 2026-12-18 |
 | Asset index | The perp asset index is the coin's position in the meta universe list. On testnet, BTC was index 3 in the recorded universe. Placement must read the index from the instrument list and never hard-code it. | OBSERVED LIVE ON TESTNET 2026-12-18 |
+| Clock Date header | One live testnet probe on 2026-12-18 found the info Date header present, with offset -573 ms and round trip 348 ms. | CONFIRMED on testnet 2026-12-18. Mainnet still unverified |
 | Regional restrictions | Which jurisdictions are restricted for users. | VERIFY with lawyer |
 
 Design consequences: atomic nonce counter per agent wallet; one agent wallet per account; plan for several egress IPs because private streaming and info reads look IP-limited; small or new accounts have small address budgets, so batching and cancel handling must be careful.
@@ -167,6 +168,14 @@ Not tested live on 2026-12-18 testnet, still **VERIFY**:
 - `orderStatus` by client id when two orders share that id.
 - The 5x rate-limit cost of stale actions.
 - The in-flight timeout case. The resolution rule stays a design.
+
+## Clock probe, 2026-12-18
+
+The Date header clock source was CONFIRMED on testnet on 2026-12-18. One live probe found the header present, offset -573 ms, round trip 348 ms. Mainnet is still unverified.
+
+## Limit placement, 2026-12-18
+
+The adapter can place LIMIT orders on testnet when trading dependencies are supplied. The in-process ledger never reuses a client id. expiresAfter is 8 seconds ahead, and conclusive_after_ms is that expiry plus 10 seconds. A restart loses the ledger, so the engine looks up the latest attempt first. Market orders, cancel, leverage, TP/SL and close are not in this step.
 
 ## Placement design, 2026-12-18
 

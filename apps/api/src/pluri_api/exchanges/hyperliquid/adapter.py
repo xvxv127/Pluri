@@ -1,10 +1,22 @@
-"""Read-only Hyperliquid adapter. It holds no private key and places no orders."""
+"""Hyperliquid adapter. Read-only unless trading dependencies are supplied.
+
+The agent private key is never stored on the adapter. It arrives per call in
+session.secrets as a SecretStr under hl_testnet_agent_private_key.
+intent.leverage is not applied by place_order; the engine calls set_leverage first.
+A restart loses the in-process ledger, so the engine must look up the latest
+attempt before creating a new client id.
+"""
 
 import asyncio
+import re
+import time
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Protocol
+
+from eth_account import Account
+from pydantic import SecretStr
 
 from pluri_api.domain.enums import (
     CredentialStyle,
@@ -20,7 +32,15 @@ from pluri_api.domain.enums import (
     TimeInForce,
     TpSlStyle,
 )
-from pluri_api.domain.errors import ExchangeDown, NotSupported, TradingError, ValidationFailed
+from pluri_api.domain.errors import (
+    ExchangeDown,
+    ExchangeRejected,
+    NotSupported,
+    RateLimited,
+    TradingError,
+    UnknownOutcome,
+    ValidationFailed,
+)
 from pluri_api.domain.models import (
     Balance,
     ExchangeOrder,
@@ -49,8 +69,28 @@ from pluri_api.exchanges.hyperliquid.account import (
     parse_spot_balances,
     unified_equity_usdc,
 )
+from pluri_api.exchanges.hyperliquid.exchange_responses import (
+    Error,
+    Filled,
+    Resting,
+    Waiting,
+    parse_order_response,
+    safe_exchange_text,
+)
 from pluri_api.exchanges.hyperliquid.info_client import HyperliquidNetwork, info_weight
-from pluri_api.exchanges.hyperliquid.instruments import parse_universe
+from pluri_api.exchanges.hyperliquid.instruments import (
+    HyperliquidPerpetual,
+    is_valid_price,
+    is_valid_size,
+    parse_universe,
+)
+from pluri_api.exchanges.hyperliquid.ledger import (
+    Fingerprint,
+    LedgerEntry,
+    LedgerState,
+    PlacementLedger,
+)
+from pluri_api.exchanges.hyperliquid.signing import order_action, order_wire, sign_l1_action
 from pluri_api.exchanges.rate_limits import RateLimitConfig, RateLimitPolicy
 from pluri_api.exchanges.session import AdapterSession
 
@@ -80,6 +120,15 @@ _VENUE_STATE = {
     VenueOrderState.REJECTED: OrderStatus.REJECTED,
     VenueOrderState.OTHER: OrderStatus.UNKNOWN,
 }
+# Existing scripts and tests already use this settings name for the agent key.
+AGENT_SECRET_NAME = "hl_testnet_agent_private_key"
+_CLIENT_ID = re.compile(r"^[0-9a-f]{32}$")
+_EXPIRES_AFTER_MS = 8000
+_CONCLUSIVE_AFTER_MS = 10_000
+_WIRE_TIF = {TimeInForce.GTC: "Gtc", TimeInForce.IOC: "Ioc", TimeInForce.ALO: "Alo"}
+_UNKNOWN = "hyperliquid exchange outcome is unknown"
+_ID_USED = "client order id was already used"
+_ID_ABSENT = "client order id was already used and the order was never found"
 
 
 class InfoClient(Protocol):
@@ -89,8 +138,35 @@ class InfoClient(Protocol):
         """Send one info request and return the decoded JSON value."""
 
 
+class ExchangeClient(Protocol):
+    """The signed-action client. Tests pass a fake. The adapter does not close it."""
+
+    async def post_action(
+        self,
+        action: object,
+        nonce: int,
+        signature: object,
+        expires_after: int | None = None,
+    ) -> dict[str, object]:
+        """Send one action. Never retried by the adapter."""
+
+
+class NonceSource(Protocol):
+    """Per-signer nonce source. Tests pass a fake or the real manager."""
+
+    def next(self, signer: str) -> int:
+        """Return the next unused nonce for this signer."""
+
+
+class SkewGuard(Protocol):
+    """Clock check required before a signed action is sent."""
+
+    async def ensure_within_limit(self) -> None:
+        """Raise when the local clock cannot be shown to match the exchange."""
+
+
 class HyperliquidAdapter(ExchangeAdapter):
-    """Translate Hyperliquid info reads. This adapter cannot trade."""
+    """Translate Hyperliquid reads, and limit-order placement when trading deps exist."""
 
     def __init__(
         self,
@@ -98,6 +174,11 @@ class HyperliquidAdapter(ExchangeAdapter):
         master_address: str,
         info_client: InfoClient,
         clock: Callable[[], datetime] | None = None,
+        *,
+        exchange_client: ExchangeClient | None = None,
+        nonce_manager: NonceSource | None = None,
+        skew_guard: SkewGuard | None = None,
+        ms_clock: Callable[[], int] | None = None,
     ) -> None:
         if not isinstance(network, HyperliquidNetwork):
             raise ValidationFailed("hyperliquid network is not supported")
@@ -105,17 +186,38 @@ class HyperliquidAdapter(ExchangeAdapter):
             raise ValidationFailed("hyperliquid master address is not a wallet address")
         if info_client is None or not hasattr(info_client, "post_info"):
             raise ValidationFailed("hyperliquid info client is required")
+        trading = (exchange_client, nonce_manager, skew_guard)
+        present = tuple(item is not None for item in trading)
+        if any(present) and not all(present):
+            raise ValidationFailed("hyperliquid trading dependencies must be supplied together")
+        if all(present) and network is not HyperliquidNetwork.TESTNET:
+            raise ValidationFailed("hyperliquid placement is testnet only")
+        if exchange_client is not None and not hasattr(exchange_client, "post_action"):
+            raise ValidationFailed("hyperliquid exchange client is required")
+        if nonce_manager is not None and not hasattr(nonce_manager, "next"):
+            raise ValidationFailed("hyperliquid nonce manager is required")
+        if skew_guard is not None and not hasattr(skew_guard, "ensure_within_limit"):
+            raise ValidationFailed("hyperliquid clock skew guard is required")
         self._network = network
         self._master_address = master_address
         self._info = info_client
         self._closed = False
         self._clock = clock if clock is not None else _utc_now
+        self._ms_clock = ms_clock if ms_clock is not None else _now_ms
+        self._exchange = exchange_client
+        self._nonces = nonce_manager
+        self._skew = skew_guard
+        self._trading = all(present)
         # Placement code must bypass this cache.
         self._unified_until: datetime | None = None
         self._by_coin: dict[str, Instrument] = {}
+        self._by_perp: dict[str, HyperliquidPerpetual] = {}
         self._instruments: list[Instrument] = []
-        self._capabilities = _capabilities()
-        self._rate_limits = _rate_limits()
+        self._capabilities = _trading_capabilities() if self._trading else _capabilities()
+        self._rate_limits = _rate_limits(trading=self._trading)
+        self._ledger = PlacementLedger()
+        self._ledger_lock = asyncio.Lock()
+        self._inflight: dict[tuple[str, str], asyncio.Task[ExchangeOrder]] = {}
 
     @property
     def exchange_code(self) -> str:
@@ -235,8 +337,42 @@ class HyperliquidAdapter(ExchangeAdapter):
         instrument: Instrument,
         client_order_id: str,
     ) -> ExchangeOrder | None:
+        """Look up one order by client id. None is never proof that the order was not placed."""
         self._session(session)
-        raise NotSupported("get_order_by_client_id")
+        if not self._trading:
+            raise NotSupported("get_order_by_client_id")
+        cloid = _cloid_of(client_order_id)
+        await self._require_unified_account()
+        parsed = self._parse(
+            "orderStatus",
+            parse_order_status,
+            await self._post(
+                "orderStatus",
+                user=self._master_address,
+                oid=cloid,
+            ),
+        )
+        if parsed.state is VenueOrderState.UNKNOWN_OID:
+            return None
+        order = parsed.order
+        if order is None or parsed.raw_status is None:
+            raise ValidationFailed("hyperliquid orderStatus response could not be read")
+        instruments = await self._coins([order.coin])
+        found = instruments[order.coin]
+        if found.canonical_symbol != instrument.canonical_symbol:
+            raise ValidationFailed("hyperliquid order is for a different instrument")
+        status = _VENUE_STATE.get(parsed.state)
+        if status is None:
+            raise ValidationFailed("hyperliquid orderStatus response could not be read")
+        mapped = self._order(
+            "orderStatus",
+            order,
+            found,
+            status=status,
+            raw=parsed.raw_status,
+            filled=parsed.filled_size,
+        )
+        return mapped.model_copy(update={"client_order_id": client_order_id})
 
     async def get_order_by_venue_id(
         self,
@@ -337,8 +473,67 @@ class HyperliquidAdapter(ExchangeAdapter):
         ]
 
     async def place_order(self, session: AdapterSession, intent: OrderIntent) -> ExchangeOrder:
+        """Place one LIMIT order. Never retries. intent.leverage is not applied here.
+
+        The engine calls set_leverage first. A restart loses the in-process ledger,
+        so the engine must look up the latest attempt before creating a new id.
+        """
         self._session(session)
-        raise NotSupported("place_order")
+        if not self._trading:
+            raise NotSupported("place_order")
+        if session.environment is ExchangeEnvironment.LIVE:
+            raise ValidationFailed("hyperliquid placement is testnet only")
+        fingerprint = self._validate_limit_intent(intent)
+        secret = _agent_secret(session)
+        perpetual = await self._tradable_perpetual(intent)
+        if not is_valid_price(intent.limit_price, perpetual.sz_decimals):
+            raise ValidationFailed("hyperliquid price is not valid for the instrument")
+        if not is_valid_size(intent.quantity, perpetual.sz_decimals):
+            raise ValidationFailed("hyperliquid size is not valid for the instrument")
+        await self._require_unified_for_placement()
+        key = (session.account_ref, intent.client_order_id)
+        lookup_first = False
+        async with self._ledger_lock:
+            existing = self._ledger.get(session.account_ref, intent.client_order_id)
+            inflight = self._inflight.get(key)
+            if inflight is not None and not inflight.done():
+                if existing is not None and existing.fingerprint != fingerprint:
+                    raise ValidationFailed(
+                        "client order id was already used with different parameters"
+                    )
+                task = inflight
+            elif existing is None:
+                entry = self._ledger.reserve(
+                    session.account_ref, intent.client_order_id, fingerprint
+                )
+                task = asyncio.create_task(
+                    self._send_limit(session, intent, perpetual, secret, entry)
+                )
+                task.add_done_callback(lambda done, slot=key: self._forget_send(slot, done))
+                self._inflight[key] = task
+            else:
+                if existing.fingerprint != fingerprint:
+                    raise ValidationFailed(
+                        "client order id was already used with different parameters"
+                    )
+                if existing.state is LedgerState.PLACED:
+                    if existing.order is None:
+                        raise ValidationFailed("hyperliquid placed order could not be read")
+                    return existing.order
+                if existing.state in {LedgerState.REJECTED, LedgerState.NOT_SENT}:
+                    raise ValidationFailed(_ID_USED)
+                if existing.state is LedgerState.SENDING:
+                    raise UnknownOutcome(_UNKNOWN, existing.conclusive_after_ms)
+                if existing.state is not LedgerState.UNRESOLVED:
+                    raise ValidationFailed(_ID_USED)
+                conclusive = existing.conclusive_after_ms
+                if conclusive is None or self._ms_now() < conclusive:
+                    raise UnknownOutcome(_UNKNOWN, conclusive)
+                lookup_first = True
+                task = None
+        if lookup_first:
+            return await self._resolve_unresolved(session, intent, fingerprint)
+        return await asyncio.shield(task)
 
     async def cancel_order(
         self,
@@ -405,6 +600,238 @@ class HyperliquidAdapter(ExchangeAdapter):
             return exc
         return ExchangeDown("hyperliquid is unavailable")
 
+    def _ms_now(self) -> int:
+        now = self._ms_clock()
+        if isinstance(now, bool) or not isinstance(now, int) or now < 0:
+            raise ValidationFailed("hyperliquid placement clock is invalid")
+        return now
+
+    def _validate_limit_intent(self, intent: OrderIntent) -> Fingerprint:
+        if not isinstance(intent, OrderIntent):
+            raise ValidationFailed("hyperliquid order intent is invalid")
+        if intent.instrument.exchange_code != self.exchange_code:
+            raise ValidationFailed("instrument is not a hyperliquid instrument")
+        if intent.order_type not in self._capabilities.supported_order_types:
+            raise ValidationFailed("hyperliquid order type is not supported")
+        if intent.take_profit is not None or intent.stop_loss is not None:
+            raise ValidationFailed("take_profit and stop_loss must be set with set_tp_sl")
+        if intent.limit_price is None:
+            raise ValidationFailed("a LIMIT order requires limit_price")
+        if intent.time_in_force not in self._capabilities.supported_time_in_force:
+            raise ValidationFailed("hyperliquid time in force is not supported")
+        _cloid_of(intent.client_order_id)
+        return _fingerprint(intent)
+
+    async def _tradable_perpetual(self, intent: OrderIntent) -> HyperliquidPerpetual:
+        if not self._by_perp:
+            await self._load_universe()
+        perpetual = self._by_perp.get(intent.instrument.venue_symbol)
+        if perpetual is None:
+            await self._load_universe()
+            perpetual = self._by_perp.get(intent.instrument.venue_symbol)
+        if perpetual is None:
+            raise ValidationFailed("hyperliquid instrument is unknown")
+        if perpetual.instrument.canonical_symbol != intent.instrument.canonical_symbol:
+            raise ValidationFailed("hyperliquid instrument is unknown")
+        if not perpetual.instrument.api_tradable:
+            raise ValidationFailed("hyperliquid instrument is not tradable")
+        return perpetual
+
+    def _forget_send(self, key: tuple[str, str], task: asyncio.Task[ExchangeOrder]) -> None:
+        current = self._inflight.get(key)
+        if current is task:
+            del self._inflight[key]
+        if not task.cancelled():
+            task.exception()
+
+    def _mark(
+        self,
+        entry: LedgerEntry,
+        state: LedgerState,
+        *,
+        order: ExchangeOrder | None = None,
+        conclusive_after_ms: int | None = None,
+    ) -> None:
+        entry.state = state
+        entry.order = order
+        if conclusive_after_ms is not None:
+            entry.conclusive_after_ms = conclusive_after_ms
+
+    def _conclusive(self, entry: LedgerEntry) -> int:
+        if entry.expires_after_ms is not None:
+            return entry.expires_after_ms + _CONCLUSIVE_AFTER_MS
+        return self._ms_now() + _EXPIRES_AFTER_MS + _CONCLUSIVE_AFTER_MS
+
+    async def _resolve_unresolved(
+        self,
+        session: AdapterSession,
+        intent: OrderIntent,
+        fingerprint: Fingerprint,
+    ) -> ExchangeOrder:
+        found = await self.get_order_by_client_id(
+            session, intent.instrument, intent.client_order_id
+        )
+        async with self._ledger_lock:
+            entry = self._ledger.get(session.account_ref, intent.client_order_id)
+            if entry is None or entry.fingerprint != fingerprint:
+                raise ValidationFailed(_ID_USED)
+            if found is not None:
+                self._mark(entry, LedgerState.PLACED, order=found)
+                return found
+            self._mark(entry, LedgerState.NOT_SENT)
+        raise ValidationFailed(_ID_ABSENT)
+
+    async def _send_limit(
+        self,
+        session: AdapterSession,
+        intent: OrderIntent,
+        perpetual: HyperliquidPerpetual,
+        secret: SecretStr,
+        entry: LedgerEntry,
+    ) -> ExchangeOrder:
+        sent = False
+        try:
+            if self._skew is None or self._exchange is None or self._nonces is None:
+                raise ValidationFailed("hyperliquid trading dependencies must be supplied together")
+            await self._skew.ensure_within_limit()
+            expires_after = self._ms_now() + _EXPIRES_AFTER_MS
+            entry.expires_after_ms = expires_after
+            nonce = self._nonces.next(_agent_address(secret))
+            wire = order_wire(
+                perpetual.asset_index,
+                intent.order_side is OrderSide.BUY,
+                intent.limit_price if intent.limit_price is not None else Decimal("0"),
+                intent.quantity,
+                intent.reduce_only,
+                _WIRE_TIF[intent.time_in_force],
+                _cloid_of(intent.client_order_id),
+            )
+            action = order_action([wire])
+            signature = sign_l1_action(
+                secret,
+                action,
+                nonce,
+                self._network,
+                expires_after=expires_after,
+            )
+            sent = True
+            raw = await self._exchange.post_action(action, nonce, signature, expires_after)
+            order = self._order_from_reply(intent, raw)
+            self._mark(entry, LedgerState.PLACED, order=order)
+            return order
+        except asyncio.CancelledError:
+            self._mark(
+                entry,
+                LedgerState.UNRESOLVED,
+                conclusive_after_ms=self._conclusive(entry),
+            )
+            raise
+        except ExchangeRejected:
+            self._mark(entry, LedgerState.REJECTED)
+            raise
+        except ExchangeDown:
+            # The exchange client raises ExchangeDown only for a connect failure.
+            self._mark(entry, LedgerState.NOT_SENT)
+            raise
+        except RateLimited:
+            self._mark(
+                entry,
+                LedgerState.UNRESOLVED,
+                conclusive_after_ms=self._conclusive(entry),
+            )
+            raise
+        except UnknownOutcome as exc:
+            conclusive = self._conclusive(entry)
+            self._mark(entry, LedgerState.UNRESOLVED, conclusive_after_ms=conclusive)
+            raise UnknownOutcome(exc.message, conclusive) from None
+        except ValidationFailed:
+            if sent:
+                conclusive = self._conclusive(entry)
+                self._mark(entry, LedgerState.UNRESOLVED, conclusive_after_ms=conclusive)
+                raise UnknownOutcome(_UNKNOWN, conclusive) from None
+            self._mark(entry, LedgerState.NOT_SENT)
+            raise
+        except Exception as exc:
+            mapped = self.map_error(exc)
+            if sent:
+                conclusive = self._conclusive(entry)
+                self._mark(entry, LedgerState.UNRESOLVED, conclusive_after_ms=conclusive)
+                if isinstance(mapped, RateLimited):
+                    raise mapped from None
+                raise UnknownOutcome(_UNKNOWN, conclusive) from None
+            self._mark(entry, LedgerState.NOT_SENT)
+            raise mapped from None
+
+    def _order_from_reply(self, intent: OrderIntent, raw: object) -> ExchangeOrder:
+        outcomes = parse_order_response(raw, 1)
+        outcome = outcomes[0]
+        if isinstance(outcome, Waiting):
+            raise UnknownOutcome(_UNKNOWN)
+        if isinstance(outcome, Error):
+            text = safe_exchange_text(outcome.message)
+            raise ExchangeRejected(
+                text or "hyperliquid exchange request was rejected",
+                "hyperliquid",
+                text,
+            )
+        if isinstance(outcome, Resting):
+            if outcome.cloid is not None and outcome.cloid != _cloid_of(intent.client_order_id):
+                raise UnknownOutcome(_UNKNOWN)
+            return self._placed_order(
+                intent,
+                exchange_order_id=str(outcome.oid),
+                status=OrderStatus.OPEN,
+                quantity=intent.quantity,
+                filled_quantity=Decimal("0"),
+                average_price=None,
+                raw_status="resting",
+            )
+        if isinstance(outcome, Filled):
+            if outcome.cloid is not None and outcome.cloid != _cloid_of(intent.client_order_id):
+                raise UnknownOutcome(_UNKNOWN)
+            return self._placed_order(
+                intent,
+                exchange_order_id=str(outcome.oid),
+                status=OrderStatus.FILLED,
+                quantity=outcome.total_size,
+                filled_quantity=outcome.total_size,
+                average_price=outcome.average_price,
+                raw_status="filled",
+            )
+        raise UnknownOutcome(_UNKNOWN)
+
+    def _placed_order(
+        self,
+        intent: OrderIntent,
+        *,
+        exchange_order_id: str,
+        status: OrderStatus,
+        quantity: Decimal,
+        filled_quantity: Decimal,
+        average_price: Decimal | None,
+        raw_status: str,
+    ) -> ExchangeOrder:
+        return self._model(
+            "order",
+            ExchangeOrder,
+            {
+                "exchange_order_id": exchange_order_id,
+                "client_order_id": intent.client_order_id,
+                "instrument_symbol": intent.instrument.canonical_symbol,
+                "order_side": intent.order_side,
+                "order_type": intent.order_type,
+                "reduce_only": intent.reduce_only,
+                "limit_price": intent.limit_price,
+                "time_in_force": intent.time_in_force,
+                "created_at": None,
+                "status": status,
+                "quantity": quantity,
+                "filled_quantity": filled_quantity,
+                "average_price": average_price,
+                "raw_status": raw_status,
+            },
+        )
+
     def _session(self, session: AdapterSession) -> None:
         if self._closed:
             raise ValidationFailed("hyperliquid adapter is closed")
@@ -417,6 +844,10 @@ class HyperliquidAdapter(ExchangeAdapter):
         )
         if session.environment is not expected:
             raise ValidationFailed("session network does not match the adapter")
+
+    async def _require_unified_for_placement(self) -> None:
+        self._unified_until = None
+        await self._require_unified_account()
 
     async def _require_unified_account(self) -> None:
         # Placement code must bypass this cache.
@@ -446,6 +877,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         rows = self._parse("meta", parse_universe, raw)
         self._instruments = [item.instrument for item in rows]
         self._by_coin = {item.instrument.venue_symbol: item.instrument for item in rows}
+        self._by_perp = {item.instrument.venue_symbol: item for item in rows}
 
     async def _coins(self, coins: list[str]) -> dict[str, Instrument]:
         if not self._by_coin:
@@ -612,6 +1044,43 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _now_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def _cloid_of(client_order_id: str) -> str:
+    if not isinstance(client_order_id, str) or _CLIENT_ID.fullmatch(client_order_id) is None:
+        raise ValidationFailed("hyperliquid client order id is not a valid cloid")
+    return "0x" + client_order_id
+
+
+def _agent_secret(session: AdapterSession) -> SecretStr:
+    secret = session.secrets.get(AGENT_SECRET_NAME)
+    if not isinstance(secret, SecretStr):
+        raise ValidationFailed("hyperliquid agent key is missing")
+    return secret
+
+
+def _agent_address(secret: SecretStr) -> str:
+    try:
+        return Account.from_key(secret.get_secret_value()).address
+    except Exception:
+        raise ValidationFailed("signing key is invalid") from None
+
+
+def _fingerprint(intent: OrderIntent) -> Fingerprint:
+    price = "" if intent.limit_price is None else format(intent.limit_price, "f")
+    return (
+        intent.instrument.canonical_symbol,
+        intent.order_side.value,
+        intent.order_type.value,
+        format(intent.quantity, "f"),
+        price,
+        intent.time_in_force.value,
+        intent.reduce_only,
+    )
+
+
 def _coin_label(coin: str) -> str:
     if 1 <= len(coin) <= 32 and coin.isascii() and coin.isalnum():
         return coin
@@ -662,7 +1131,45 @@ def _capabilities() -> ExchangeCapabilities:
     )
 
 
-def _rate_limits() -> RateLimitConfig:
+def _trading_capabilities() -> ExchangeCapabilities:
+    return ExchangeCapabilities.model_validate(
+        {
+            "exchange_code": "hyperliquid",
+            "supported_order_types": [OrderType.LIMIT],
+            "supported_time_in_force": [TimeInForce.GTC, TimeInForce.IOC, TimeInForce.ALO],
+            "supports_reduce_only": True,
+            "supports_post_only": True,
+            "tp_sl_style": TpSlStyle.NONE,
+            "position_modes": [PositionMode.ONE_WAY],
+            "margin_modes": [MarginMode.CROSS, MarginMode.ISOLATED],
+            "supports_leverage_per_side": False,
+            "supports_client_order_id": True,
+            "supports_order_lookup_by_client_id": True,
+            "supports_cancel_all": False,
+            "supports_set_leverage": False,
+            "supports_tp_sl": False,
+            "supports_private_stream": False,
+            "supports_close_position": False,
+            "max_orders_per_batch": 1,
+            "has_testnet": True,
+            "market_order_style": MarketOrderStyle.IOC_LIMIT_WITH_SLIPPAGE,
+            "enforce_price_tick_in_engine": False,
+            "credential_style": CredentialStyle.AGENT_WALLET,
+            "withdrawal_permission_detectable": False,
+            "requires_kyc_for_trading": False,
+            "read_only": False,
+            "max_open_orders_per_account": None,
+            "matrix_reviewed_on": "2026-12-18",
+            "notes": (
+                "Testnet limit placement only. Market orders come later. "
+                "Cancel, leverage, TP/SL and close are not implemented yet. "
+                "The $10 minimum is left to the exchange."
+            ),
+        }
+    )
+
+
+def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
     """Declared budget from the matrix. The live bucket stays in the info client."""
     weights = {
         "ping": info_weight("allMids"),
@@ -676,6 +1183,11 @@ def _rate_limits() -> RateLimitConfig:
         "get_fills": info_weight("userAbstraction") + info_weight("userFillsByTime"),
         "get_funding_payments": info_weight("userAbstraction") + info_weight("userFunding"),
     }
+    if trading:
+        weights["get_order_by_client_id"] = info_weight("userAbstraction") + info_weight(
+            "orderStatus"
+        )
+        weights["place_order"] = 1
     return RateLimitConfig(
         policies=[
             RateLimitPolicy(
