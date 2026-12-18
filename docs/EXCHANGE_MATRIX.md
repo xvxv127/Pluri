@@ -123,6 +123,24 @@ Oracle confirmed, SDK 0.24.1, eth-account 0.13.7 in the separate oracle environm
 
 The SDK itself does not lowercase vault addresses. Hex decoding ignores case, so a mixed-case vault produced the same hash as the lowercase form. The SDK's `to_hex` sometimes omits a leading zero on `r` or `s`. This implementation pads both to 64 hex characters. The numeric values match.
 
+## Exchange endpoint, 2026-12-18
+
+The testnet exchange client posts to `https://api.hyperliquid-testnet.xyz/exchange`. Mainnet is refused in this task. The request body is exactly `action`, `nonce`, and `signature` with `r`, `s`, and `v`. The call is sent once and never retried.
+
+A top-level `{"status":"ok", ...}` is returned to the caller. A top-level `{"status":"err","response":<text>}` is a rejection. Order replies are read as resting, filled, error, or `waitingForFill`. Cancel replies are read as `success` or error. Any other shape is UnknownOutcome.
+
+Nonce rules: each new nonce must be unused, above the smallest of the 100 highest stored nonces, and within 2 days before to 1 day after the current time. The local manager returns `max(now_ms, last + 1)` per signer and refuses a nonce more than 1 day above its clock.
+
+Exchange requests weigh 1 plus floor(batch length / 40). This client charges weight 1 before sending.
+
+VERIFY:
+
+- The testnet host is still marked third-party in the table above.
+- The exact order and cancel reply shapes have not yet been recorded from a live testnet call.
+- `waitingForFill` is accepted because this task requires it. It has not been observed in a recorded fixture.
+- Looking up an order by client id through `orderStatus` is still THIRD-PARTY, VERIFY.
+- Weight 1 matches a one-order or one-cancel batch. Larger batches are not sent by this client yet.
+
 ## How to use this file
 
 - Before building any adapter feature, find its row. If it says VERIFY, confirm it first and update the row with the date and source.
