@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import sys
+from collections.abc import Callable
 from decimal import ROUND_UP, Decimal
 from pathlib import Path
 
@@ -19,7 +20,7 @@ if str(_SRC) not in sys.path:
 import httpx  # noqa: E402
 from eth_account import Account  # noqa: E402
 from eth_account.messages import encode_typed_data  # noqa: E402
-from pydantic import ValidationError  # noqa: E402
+from pydantic import SecretStr, ValidationError  # noqa: E402
 
 from pluri_api.domain.enums import ExchangeEnvironment  # noqa: E402
 from pluri_api.domain.errors import UnknownOutcome, ValidationFailed  # noqa: E402
@@ -69,6 +70,7 @@ ALLOWED_URLS = frozenset({TESTNET_INFO_URL, TESTNET_EXCHANGE_URL})
 _TARGET_NOTIONAL = Decimal("12")
 _MIN_NOTIONAL = Decimal("11")
 _PRICE_FRACTION = Decimal("0.7")
+Output = Callable[[object], None]
 
 
 def wants_send(argv: list[str]) -> bool:
@@ -125,19 +127,20 @@ def _require_allowed(url: str) -> None:
         raise SystemExit("refusing to run against a URL that is not allowlisted")
 
 
-def _load_settings() -> HyperliquidTestnetSecrets:
+def _load_settings(output: Output) -> HyperliquidTestnetSecrets:
     try:
         return HyperliquidTestnetSecrets()
     except (ValidationError, Exception):
-        print("could not load testnet settings")
+        output("could not load testnet settings")
         raise SystemExit(1) from None
 
 
-def _derived_address(settings: HyperliquidTestnetSecrets) -> str:
+def _derived_address(settings: HyperliquidTestnetSecrets, output: Output) -> str:
     try:
-        return Account.from_key(settings.hl_testnet_agent_private_key.get_secret_value()).address
+        secret = settings.hl_testnet_agent_private_key
+        return Account.from_key(secret.get_secret_value()).address
     except Exception:
-        print("could not derive an address from the private key")
+        output("could not derive an address from the private key")
         raise SystemExit(1) from None
 
 
@@ -161,10 +164,10 @@ def _mid(raw: object) -> Decimal:
 
 
 def _signature_matches(
-    private_key: str,
     action: dict[str, object],
     nonce: int,
-    signature: dict,
+    signature: dict[str, str | int],
+    agent_address: str,
 ) -> bool:
     digest = action_hash(action, nonce)
     typed = l1_typed_data(digest, HyperliquidNetwork.TESTNET)
@@ -172,18 +175,21 @@ def _signature_matches(
         encode_typed_data(full_message=typed),
         vrs=(signature["v"], int(str(signature["r"]), 16), int(str(signature["s"]), 16)),
     )
-    expected = Account.from_key(private_key).address
-    return recovered.lower() == expected.lower()
+    return recovered.lower() == agent_address.lower()
 
 
-def _print_plan(price: Decimal, size: Decimal) -> None:
-    print("BTC")
-    print("buy")
-    print(price)
-    print(size)
-    print(price * size)
-    print("Alo")
-    print(2)
+def _print_plan(output: Output, price: Decimal, size: Decimal) -> None:
+    output("BTC")
+    output("buy")
+    output(price)
+    output(size)
+    output(price * size)
+    output("Alo")
+    output(2)
+
+
+def _http_client(transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=transport, timeout=10.0, follow_redirects=False)
 
 
 async def _lookup_status(
@@ -206,24 +212,51 @@ async def _resolve_unknown(info: HyperliquidInfoClient, master: str, client_id: 
     return parsed.raw_status
 
 
-async def _run(send: bool) -> None:
-    settings = _load_settings()
-    derived = _derived_address(settings)
-    configured = settings.hl_testnet_agent_address
+def _sign_now(
+    secret: SecretStr,
+    action: dict[str, object],
+    nonces: NonceManager,
+    signer: str,
+    agent_address: str,
+    output: Output,
+) -> tuple[int, dict[str, str | int]]:
+    nonce = nonces.next(signer)
+    signature = sign_l1_action(secret, action, nonce, HyperliquidNetwork.TESTNET)
+    if not _signature_matches(action, nonce, signature, agent_address):
+        output("signature did not recover to the agent address")
+        raise SystemExit(1)
+    return nonce, signature
+
+
+async def _run(
+    send: bool,
+    *,
+    settings: HyperliquidTestnetSecrets | None = None,
+    output: Output | None = None,
+    info_transport: httpx.AsyncBaseTransport | None = None,
+    exchange_transport: httpx.AsyncBaseTransport | None = None,
+) -> None:
+    emit = print if output is None else output
+    loaded = _load_settings(emit) if settings is None else settings
+    derived = _derived_address(loaded, emit)
+    configured = loaded.hl_testnet_agent_address
     matched = derived.lower() == configured.lower()
-    print("MATCH" if matched else "MISMATCH")
+    emit("MATCH" if matched else "MISMATCH")
     if not matched:
         raise SystemExit(1)
 
     _require_allowed(INFO_URLS[HyperliquidNetwork.TESTNET])
     _require_allowed(TESTNET_EXCHANGE_URL)
 
-    http = httpx.AsyncClient(timeout=10.0, follow_redirects=False)
+    http = _http_client(info_transport)
     info = HyperliquidInfoClient(HyperliquidNetwork.TESTNET, http)
-    exchange = HyperliquidExchangeClient(HyperliquidNetwork.TESTNET)
+    exchange = HyperliquidExchangeClient(
+        HyperliquidNetwork.TESTNET,
+        transport=exchange_transport,
+    )
     adapter = HyperliquidAdapter(
         HyperliquidNetwork.TESTNET,
-        settings.hl_testnet_master_address,
+        loaded.hl_testnet_master_address,
         info,
     )
     session = AdapterSession(
@@ -235,7 +268,7 @@ async def _run(send: bool) -> None:
     placed: list[tuple[str, int | None]] = []
     btc: HyperliquidPerpetual | None = None
     nonces = NonceManager()
-    key = settings.hl_testnet_agent_private_key.get_secret_value()
+    secret = loaded.hl_testnet_agent_private_key
     try:
         universe = parse_universe(await info.post_info("meta"))
         btc = _btc(universe)
@@ -243,7 +276,7 @@ async def _run(send: bool) -> None:
         price = choose_buy_price(mid, btc.sz_decimals)
         size = choose_size(price, btc.sz_decimals)
         signer = configured.lower()
-        orders = []
+        orders: list[tuple[str, dict[str, object]]] = []
         for _ in range(2):
             client_id = new_client_id()
             wire = order_wire(
@@ -255,68 +288,68 @@ async def _run(send: bool) -> None:
                 "Alo",
                 client_id,
             )
-            action = order_action([wire])
-            nonce = nonces.next(signer)
-            signature = sign_l1_action(key, action, nonce, HyperliquidNetwork.TESTNET)
-            if not _signature_matches(key, action, nonce, signature):
-                raise SystemExit("signature did not recover to the agent address")
-            orders.append((client_id, action, nonce, signature))
-        _print_plan(price, size)
+            orders.append((client_id, order_action([wire])))
         if not send:
-            print("dry run, nothing sent")
+            for _client_id, action in orders:
+                _sign_now(secret, action, nonces, signer, configured, emit)
+            _print_plan(emit, price, size)
+            emit("dry run, nothing sent")
             return
 
-        first_id, first_action, first_nonce, first_sig = orders[0]
+        _print_plan(emit, price, size)
+        first_id, first_action = orders[0]
         await _place_lookup_cancel(
             exchange,
             adapter,
             session,
             info,
             btc,
-            settings.hl_testnet_master_address,
-            key,
+            loaded.hl_testnet_master_address,
+            secret,
             nonces,
             signer,
+            configured,
+            emit,
             first_id,
             first_action,
-            first_nonce,
-            first_sig,
             cancel_by_client=False,
             placed=placed,
         )
-        second_id, second_action, second_nonce, second_sig = orders[1]
+        second_id, second_action = orders[1]
         await _place_lookup_cancel(
             exchange,
             adapter,
             session,
             info,
             btc,
-            settings.hl_testnet_master_address,
-            key,
+            loaded.hl_testnet_master_address,
+            secret,
             nonces,
             signer,
+            configured,
+            emit,
             second_id,
             second_action,
-            second_nonce,
-            second_sig,
             cancel_by_client=True,
             placed=placed,
         )
     finally:
         if btc is not None:
-            for client_id, oid in placed:
+            for client_id, oid in list(placed):
                 try:
                     await _cancel_placed(
                         exchange,
-                        key,
+                        secret,
                         nonces,
                         configured.lower(),
+                        configured,
+                        emit,
                         btc.asset_index,
                         client_id,
                         oid,
                     )
                 except Exception:
-                    print("cancel failed")
+                    emit("CANCEL FAILED")
         await adapter.aclose()
         await exchange.aclose()
         await http.aclose()
@@ -329,53 +362,77 @@ async def _place_lookup_cancel(
     info: HyperliquidInfoClient,
     btc: HyperliquidPerpetual,
     master: str,
-    key: str,
+    secret: SecretStr,
     nonces: NonceManager,
     signer: str,
+    agent_address: str,
+    output: Output,
     client_id: str,
     action: dict[str, object],
-    nonce: int,
-    signature: dict,
     *,
     cancel_by_client: bool,
     placed: list[tuple[str, int | None]],
 ) -> None:
     oid: int | None = None
     try:
+        nonce, signature = _sign_now(secret, action, nonces, signer, agent_address, output)
         raw = await exchange.post_action(action, nonce, signature)
         outcomes = parse_order_response(raw, 1)
         outcome = outcomes[0]
+        reply_cloid: str | None = None
         if isinstance(outcome, Resting):
-            print("RESTING")
+            output("RESTING")
             oid = outcome.oid
+            reply_cloid = outcome.cloid
         elif isinstance(outcome, Filled):
-            print("FILLED")
+            output("FILLED")
             oid = outcome.oid
+            reply_cloid = outcome.cloid
         elif isinstance(outcome, Waiting):
-            print("WAITING")
+            output("WAITING")
         elif isinstance(outcome, Error):
-            print("ERROR")
+            output("ERROR")
             return
         else:
             raise UnknownOutcome("hyperliquid exchange outcome is unknown")
         placed.append((client_id, oid))
+        if reply_cloid is not None and reply_cloid.lower() != client_id.lower():
+            output("CLOID_MISMATCH")
+            if oid is not None:
+                cancelled = await _cancel_placed(
+                    exchange,
+                    secret,
+                    nonces,
+                    signer,
+                    agent_address,
+                    output,
+                    btc.asset_index,
+                    client_id,
+                    oid,
+                )
+                if cancelled:
+                    placed[:] = [item for item in placed if item[0] != client_id]
+            raise SystemExit(1)
         if oid is not None:
-            print(await _lookup_status(adapter, session, btc.instrument, str(oid)))
-        await _cancel_placed(
+            output(await _lookup_status(adapter, session, btc.instrument, str(oid)))
+        cancelled = await _cancel_placed(
             exchange,
-            key,
+            secret,
             nonces,
             signer,
+            agent_address,
+            output,
             btc.asset_index,
             client_id,
             None if cancel_by_client else oid,
         )
-        placed.pop()
+        if cancelled:
+            placed[:] = [item for item in placed if item[0] != client_id]
         if oid is not None:
-            print(await _lookup_status(adapter, session, btc.instrument, str(oid)))
+            output(await _lookup_status(adapter, session, btc.instrument, str(oid)))
     except UnknownOutcome:
-        print("UNKNOWN")
-        print(await _resolve_unknown(info, master, client_id))
+        output("UNKNOWN")
+        output(await _resolve_unknown(info, master, client_id))
         if (client_id, oid) not in placed:
             placed.append((client_id, oid))
         raise SystemExit(1) from None
@@ -383,27 +440,29 @@ async def _place_lookup_cancel(
 
 async def _cancel_placed(
     exchange: HyperliquidExchangeClient,
-    key: str,
+    secret: SecretStr,
     nonces: NonceManager,
     signer: str,
+    agent_address: str,
+    output: Output,
     btc_index: int | None,
     client_id: str,
     oid: int | None,
-) -> None:
+) -> bool:
     if btc_index is None:
-        return
+        return False
     if oid is None:
         action = cancel_by_cloid_action([{"asset_index": btc_index, "client_id": client_id}])
     else:
         action = cancel_action([{"asset_index": btc_index, "oid": oid}])
-    nonce = nonces.next(signer)
-    signature = sign_l1_action(key, action, nonce, HyperliquidNetwork.TESTNET)
+    nonce, signature = _sign_now(secret, action, nonces, signer, agent_address, output)
     raw = await exchange.post_action(action, nonce, signature)
     outcomes = parse_cancel_response(raw, 1)
     if isinstance(outcomes[0], Error):
-        print("CANCEL_ERROR")
-    else:
-        print("CANCELLED")
+        output("CANCEL_ERROR")
+        return False
+    output("CANCELLED")
+    return True
 
 
 def main() -> None:
