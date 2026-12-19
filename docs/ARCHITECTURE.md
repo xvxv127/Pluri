@@ -147,7 +147,21 @@ Each run first reports legs still in unmapped cooldown as COOLDOWN, with no look
 
 Recovery does not track fills for OPEN legs, re-send, cancel, or resolve FOUND_UNMAPPED. A FOUND_UNMAPPED leg stays UNCLEAR and may be closed by manual resolution. Open items: Hyperliquid UNKNOWN partial-fill orders stay FOUND_UNMAPPED until the live reply shape is verified.
 
-The executor does not yet track fills for resting orders, re-send, close, cancel, or set leverage.
+Re-send is explicit. `ResendService.resend` is the only path that may start another attempt on a REJECTED, NOT_PLACED or FAILED_NOT_SENT leg. There is no automatic re-send. The service does not check who may call it; the API stage (E5) must enforce authorization. The steps fail closed, in this order:
+
+1. Read the leg for this user. Another user's leg is NotFound. Any other status, or a last attempt that is SENDING or UNCLEAR, is NOT_RESENDABLE and writes nothing.
+2. If the leg already has `max_attempts` (3) attempts, TOO_MANY_ATTEMPTS and no write.
+3. Load the original stored spec. Side, size, price, instrument and account cannot be changed through this API.
+4. Open a session. Failure is PROVIDER_UNAVAILABLE and no write.
+5. Look up every previous attempt by `derive_client_order_id`. A lookup error, timeout or RateLimited is BLOCKED_LOOKUP_FAILED and is never read as not found. A found REJECTED order with fill 0 is consistent and re-send continues. A found OPEN, PARTIALLY_FILLED, FILLED or CANCELLED order is written as LookupFound on that old attempt; the machine moves the leg to NEEDS_REVIEW and the result is BLOCKED_ORDER_FOUND. UNKNOWN or an unmapped find writes nothing, returns BLOCKED_ORDER_FOUND, and leaves the leg unchanged. An empty lookup is not proof of absence. It only lets re-send continue for an attempt the engine already concluded: REJECTED, NOT_SENT, or NOT_PLACED after recovery's two empty lookups.
+6. Preflight the stored spec with fresh instrument data. A stale or cached rule set must not be used. Refusal or a checker exception is PREFLIGHT_REFUSED and no write. A checker exception uses reason code CHECK_FAILED.
+7. Re-read the leg. If `last_sequence` or status changed, CONFLICT and no write.
+8. Commit ResendRequested with the same shielded StorageBusy retries as the executor. EventConflict or IllegalTransition is ALREADY_IN_PROGRESS when the re-read leg has left the original failed status, otherwise CONFLICT. Exhausted retries or an integrity error is WRITE_FAILED and the leg is unchanged.
+9. Send through the existing executor `send_leg` path. Result codes: RESENT_SENT, RESENT_REFUSED, RESENT_NOT_SENT, RESENT_UNCLEAR, RESENT_NOT_STARTED, RESENT_OUTCOME_NOT_RECORDED, RESENT_CLAIMED_BY_OTHER. RESENT_NOT_STARTED means ResendRequested was committed but the claim did not happen; the leg is PENDING and a later execute is safe.
+
+Logs carry the leg id and result code, plus error class names.
+
+The executor does not yet track fills for resting orders, close, cancel, or set leverage.
 
 Executor safety argument: a crash before AttemptStarted leaves the leg PENDING and nothing was sent. A crash after that commit and before the adapter call leaves SENDING with the attempt; a later execute_action does not send again. A crash inside the adapter call, or after the adapter returned and before the outcome commit, also leaves SENDING; recovery finds it through `list_open_attempts_for_recovery`. A crash after the outcome commit leaves the recorded terminal or UNCLEAR state. The adapter is never called twice for the same attempt.
 
