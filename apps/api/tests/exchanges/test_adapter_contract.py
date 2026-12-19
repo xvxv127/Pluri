@@ -180,7 +180,9 @@ class TestStubAdapter(ExchangeAdapter):
         quantity: Decimal | None,
         client_order_id: str,
         position_side: PositionSide | None = None,
+        max_slippage_bps: int | None = None,
     ) -> ExchangeOrder:
+        del max_slippage_bps
         if PositionMode.HEDGE in self.capabilities.position_modes and position_side is None:
             raise ValidationFailed("position_side is required in HEDGE mode")
         raise NotImplementedError

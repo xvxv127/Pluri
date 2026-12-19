@@ -229,6 +229,7 @@ class ExchangeAdapter(ABC):
         quantity: Decimal | None,
         client_order_id: str,
         position_side: PositionSide | None = None,
+        max_slippage_bps: int | None = None,
     ) -> ExchangeOrder:
         """Submit one reduce-only close. Never retry.
 
@@ -236,6 +237,11 @@ class ExchangeAdapter(ABC):
         position_side is required in HEDGE position mode; raise ValidationFailed when
         it is missing there. In ONE_WAY mode it may be None. An unclear result
         raises UnknownOutcome.
+
+        Venues that close with a native market order may ignore max_slippage_bps.
+        Venues that close with an IOC limit, such as Hyperliquid, require it and
+        raise ValidationFailed with zero sends when it is None. No venue may
+        invent a default cap.
         """
 
     @abstractmethod

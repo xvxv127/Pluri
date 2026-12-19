@@ -454,7 +454,9 @@ class FakeExchangeAdapter(ExchangeAdapter):
         quantity: Decimal | None,
         client_order_id: str,
         position_side: PositionSide | None = None,
+        max_slippage_bps: int | None = None,
     ) -> ExchangeOrder:
+        del max_slippage_bps
         self._require_session(session)
         account = self._account(session)
         existing = account.orders.get(client_order_id)

@@ -732,7 +732,9 @@ class HyperliquidAdapter(ExchangeAdapter):
         quantity: Decimal | None,
         client_order_id: str,
         position_side: PositionSide | None = None,
+        max_slippage_bps: int | None = None,
     ) -> ExchangeOrder:
+        del max_slippage_bps
         self._session(session)
         raise NotSupported("close_position")
 

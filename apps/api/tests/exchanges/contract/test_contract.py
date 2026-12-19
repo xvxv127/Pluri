@@ -109,6 +109,7 @@ _TRADING_TESTS = frozenset(
         "test_cancel_all_never_marks_a_still_open_order_cancelled",
         "test_close_position_closes_the_open_size_without_flipping",
         "test_close_position_can_be_partial_and_hedge_sides_stay_separate",
+        "test_close_position_without_a_slippage_cap_follows_the_venue_style",
         "test_reduce_only_that_does_not_reduce_is_rejected",
         "test_open_orders_fills_and_positions_are_complete",
         "test_returned_numbers_are_decimals",
@@ -176,6 +177,9 @@ _TEST_CAPABILITIES: dict[str, frozenset[str]] = {
     ),
     "test_close_position_can_be_partial_and_hedge_sides_stay_separate": frozenset(
         {"trading", "can_close_positions"}
+    ),
+    "test_close_position_without_a_slippage_cap_follows_the_venue_style": frozenset(
+        {"trading", "can_close_positions", "supports_order_lookup_by_client_id"}
     ),
     "test_reduce_only_that_does_not_reduce_is_rejected": frozenset(
         {"trading", "supports_reduce_only", "supports_order_lookup_by_client_id"}
@@ -502,6 +506,7 @@ async def _call(
             None,
             harness.client_id("close-fault"),
             _close_side(harness, session.account_ref),
+            max_slippage_bps=100,
         )
     elif operation == "set_leverage":
         await adapter.set_leverage(session, instrument, _leverage(instrument), MarginMode.CROSS)
@@ -866,7 +871,12 @@ async def test_timeout_after_send_on_close_position(harness: ContractHarness) ->
     side = _close_side(harness, session.account_ref)
     with pytest.raises(UnknownOutcome):
         await adapter.close_position(
-            session, instrument, None, harness.client_id("close-once"), side
+            session,
+            instrument,
+            None,
+            harness.client_id("close-once"),
+            side,
+            max_slippage_bps=100,
         )
     assert injector.call_count("close_position") == 1
     found = await adapter.get_order_by_client_id(
@@ -877,7 +887,12 @@ async def test_timeout_after_send_on_close_position(harness: ContractHarness) ->
     again = await _retry_same_client_id(
         harness,
         lambda: adapter.close_position(
-            session, instrument, None, harness.client_id("close-once"), side
+            session,
+            instrument,
+            None,
+            harness.client_id("close-once"),
+            side,
+            max_slippage_bps=100,
         ),
     )
     assert again.exchange_order_id == found.exchange_order_id
@@ -1031,12 +1046,22 @@ async def test_close_position_closes_the_open_size_without_flipping(
     if _hedge(harness, session.account_ref):
         with pytest.raises(ValidationFailed):
             await adapter.close_position(
-                session, instrument, None, harness.client_id("missing-side"), None
+                session,
+                instrument,
+                None,
+                harness.client_id("missing-side"),
+                None,
+                max_slippage_bps=100,
             )
         assert (await adapter.get_positions(session))[0].size == full
     side = _close_side(harness, session.account_ref)
     closed = await adapter.close_position(
-        session, instrument, None, harness.client_id("flat"), side
+        session,
+        instrument,
+        None,
+        harness.client_id("flat"),
+        side,
+        max_slippage_bps=100,
     )
     assert closed.status is OrderStatus.FILLED
     assert await adapter.get_positions(session) == []
@@ -1044,7 +1069,12 @@ async def test_close_position_closes_the_open_size_without_flipping(
     too_big = full + instrument.lot_size
     with pytest.raises((ValidationFailed, ExchangeRejected)):
         await adapter.close_position(
-            session, instrument, too_big, harness.client_id("too-big"), side
+            session,
+            instrument,
+            too_big,
+            harness.client_id("too-big"),
+            side,
+            max_slippage_bps=100,
         )
     left = await adapter.get_positions(session)
     assert len(left) == 1
@@ -1070,13 +1100,56 @@ async def test_close_position_can_be_partial_and_hedge_sides_stay_separate(
         )
     side = _close_side(harness, session.account_ref)
     closed = await adapter.close_position(
-        session, instrument, half, harness.client_id("partial-close"), side
+        session,
+        instrument,
+        half,
+        harness.client_id("partial-close"),
+        side,
+        max_slippage_bps=100,
     )
     assert closed.status is OrderStatus.FILLED
     sizes = {item.side: item.size for item in await adapter.get_positions(session)}
     assert sizes[PositionSide.LONG] == half
     if _hedge(harness, session.account_ref):
         assert sizes[PositionSide.SHORT] == full
+
+
+async def test_close_position_without_a_slippage_cap_follows_the_venue_style(
+    harness: ContractHarness,
+) -> None:
+    """A close with max_slippage_bps None is accepted by venues that ignore
+    the cap and refused, with zero sends, by venues that require it.
+    """
+    adapter, session, instrument = _ready(harness)
+    await adapter.place_order(session, _intent(harness, instrument, "open-no-slip"))
+    full = _trade_quantity(instrument)
+    side = _close_side(harness, session.account_ref)
+    close_id = harness.client_id("close-no-slip")
+    if adapter.capabilities.market_order_style is MarketOrderStyle.IOC_LIMIT_WITH_SLIPPAGE:
+        with pytest.raises(ValidationFailed):
+            await adapter.close_position(
+                session,
+                instrument,
+                None,
+                close_id,
+                side,
+                max_slippage_bps=None,
+            )
+        left = await adapter.get_positions(session)
+        assert len(left) == 1
+        assert left[0].size == full
+        assert await adapter.get_order_by_client_id(session, instrument, close_id) is None
+        return
+    closed = await adapter.close_position(
+        session,
+        instrument,
+        None,
+        close_id,
+        side,
+        max_slippage_bps=None,
+    )
+    assert closed.status is OrderStatus.FILLED
+    assert await adapter.get_positions(session) == []
 
 
 async def test_reduce_only_that_does_not_reduce_is_rejected(harness: ContractHarness) -> None:
@@ -1695,6 +1768,8 @@ _SUITE_CLIENT_LABELS = frozenset(
         "too-big",
         "short",
         "partial-close",
+        "open-no-slip",
+        "close-no-slip",
         "naked",
         "wrong-way",
         "filled",
@@ -1887,7 +1962,9 @@ class _ReadOnlyStub(ExchangeAdapter):
         quantity: Decimal | None,
         client_order_id: str,
         position_side: PositionSide | None = None,
+        max_slippage_bps: int | None = None,
     ) -> ExchangeOrder:
+        del max_slippage_bps
         raise NotSupported("close_position")
 
     async def set_leverage(
@@ -1967,7 +2044,13 @@ async def test_read_only_stub_writes_raise_not_supported() -> None:
     await _expect("cancel_all", adapter.cancel_all(session, instrument))
     await _expect(
         "close_position",
-        adapter.close_position(session, instrument, None, labels.client_id("not-sent")),
+        adapter.close_position(
+            session,
+            instrument,
+            None,
+            labels.client_id("not-sent"),
+            max_slippage_bps=100,
+        ),
     )
     await _expect(
         "set_leverage",
