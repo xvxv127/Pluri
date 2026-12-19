@@ -92,23 +92,19 @@ class HyperliquidTradingFaultInjector:
         return kind in self.supported_kinds(operation)
 
     def arm_timeout_after_send(self, operation: str, account_ref: str | None = None) -> None:
-        del account_ref
-        self._count(operation)
+        del operation, account_ref
         self._harness.venue.arm("drop_reply")
 
     def arm_timeout_before_send(self, operation: str, account_ref: str | None = None) -> None:
-        del account_ref
-        self._count(operation)
+        del operation, account_ref
         self._harness.venue.arm("fail_connect")
 
     def arm_reject(self, operation: str, account_ref: str | None = None) -> None:
-        del account_ref
-        self._count(operation)
+        del operation, account_ref
         self._harness.venue.arm("top_level_err")
 
     def arm_rate_limit(self, operation: str, account_ref: str | None = None) -> None:
-        del account_ref
-        self._count(operation)
+        del operation, account_ref
         self._harness.venue.arm("rate_limit")
 
     def arm_partial_fill(
@@ -117,8 +113,7 @@ class HyperliquidTradingFaultInjector:
         fraction: Decimal,
         account_ref: str | None = None,
     ) -> None:
-        del account_ref
-        self._count(operation)
+        del operation, account_ref
         self._harness.venue.arm("partial_fill_reply", fraction=fraction)
 
     def arm_stale_lookup(self, count: int, account_ref: str | None = None) -> None:
@@ -130,7 +125,6 @@ class HyperliquidTradingFaultInjector:
 
     def arm_exchange_down(self, operation: str, account_ref: str | None = None) -> None:
         del account_ref
-        self._count(operation)
         if operation in _WRITE_OPS:
             self._harness.venue.arm("fail_connect")
             return
@@ -141,8 +135,7 @@ class HyperliquidTradingFaultInjector:
         self._harness.venue.info_fail(request, after=0)
 
     def arm_delay(self, operation: str, seconds: Decimal, account_ref: str | None = None) -> None:
-        del seconds, account_ref
-        self._count(operation)
+        del operation, seconds, account_ref
         self._harness.venue.arm_delay()
 
     def disconnect_with_gap(self, drop_events: bool = False) -> None:
@@ -162,9 +155,6 @@ class HyperliquidTradingFaultInjector:
     def call_count(self, operation: str, account_ref: str | None = None) -> int:
         del account_ref
         return self._harness.counts.get(operation, 0)
-
-    def _count(self, operation: str) -> None:
-        self._harness.counts[operation] = self._harness.counts.get(operation, 0) + 0
 
 
 _INFO_FOR_OPERATION = {
@@ -187,6 +177,7 @@ class HyperliquidTradingHarness:
     def __init__(self) -> None:
         self.clock = _MsClock()
         self.venue = SimVenue(self.clock, agent_address=_AGENT)
+        self._nonces = NonceManager(self.clock)
         self.counts: dict[str, int] = {}
         self._adapter: HyperliquidAdapter | None = None
         self._injector = HyperliquidTradingFaultInjector(self)
@@ -197,16 +188,13 @@ class HyperliquidTradingHarness:
         return "hyperliquid-trading"
 
     def make_adapter(self) -> ExchangeAdapter:
-        self.clock = _MsClock()
-        self.venue = SimVenue(self.clock, agent_address=_AGENT)
-        self.counts = {}
         adapter = HyperliquidAdapter(
             HyperliquidNetwork.TESTNET,
             _MASTER,
             self.venue,
             self._utc,
             exchange_client=self.venue,
-            nonce_manager=NonceManager(self.clock),
+            nonce_manager=self._nonces,
             skew_guard=_Guard(),
             ms_clock=self.clock,
         )
