@@ -32,15 +32,24 @@ def migrations_dir() -> Path:
 
 
 def engine_schema_files() -> list[Path]:
-    return sorted(migrations_dir().glob("*_engine_schema.sql"))
+    files = sorted(
+        [
+            *migrations_dir().glob("*_engine_schema.sql"),
+            *migrations_dir().glob("*_engine_leg_orders.sql"),
+        ]
+    )
+    assert len(files) == 2, "exactly two engine schema migrations are required"
+    assert files[0].name.endswith("_engine_schema.sql"), (
+        "the engine_schema migration must come first"
+    )
+    return files
 
 
 def migration_sql() -> str:
     files = engine_schema_files()
-    assert len(files) == 1, "exactly one engine schema migration is required"
     # Read as UTF-8 text. Path handles Windows and Linux separators.
     # Newlines are left as stored; Postgres accepts LF and CRLF.
-    return files[0].read_text(encoding="utf-8")
+    return "\n".join(path.read_text(encoding="utf-8") for path in files)
 
 
 def psycopg_module():
@@ -65,7 +74,7 @@ def skip_without_test_database() -> None:
 
 
 def create_migrated_database() -> tuple[str, str]:
-    """Create a fresh database, apply the engine migration, return name and URL."""
+    """Create a fresh database, apply both engine migrations, return name and URL."""
     skip_without_test_database()
     assert TEST_DATABASE_URL is not None
     psycopg = psycopg_module()
@@ -80,7 +89,8 @@ def create_migrated_database() -> tuple[str, str]:
     conn = psycopg.connect(url)
     try:
         # No parameters: psycopg then sends the file as-is, including '%' and '?'.
-        conn.execute(migration_sql())
+        for path in engine_schema_files():
+            conn.execute(path.read_text(encoding="utf-8"))
         conn.commit()
     finally:
         conn.close()

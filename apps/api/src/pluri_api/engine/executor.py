@@ -45,6 +45,7 @@ from pluri_api.engine.repository import (
     StorageBusy,
     StorageIntegrityError,
 )
+from pluri_api.engine.specs import PLACEHOLDER_CLIENT_ORDER_ID
 from pluri_api.exchanges.session import AdapterSession
 
 logger = logging.getLogger(__name__)
@@ -191,6 +192,16 @@ class Executor:
         self._clock = clock
         self._sleeper = sleeper
         self._config = config or ExecutorConfig()
+
+    async def execute_stored_action(
+        self, user_id: str, request_id: UUID
+    ) -> ExecutionReport:
+        specs = await self._repo.get_order_specs(user_id, request_id)
+        plan = {
+            leg_id: spec.to_intent(PLACEHOLDER_CLIENT_ORDER_ID)
+            for leg_id, spec in specs.items()
+        }
+        return await self.execute_action(user_id, request_id, plan)
 
     async def execute_action(
         self, user_id: str, request_id: UUID, plan: OrderPlan

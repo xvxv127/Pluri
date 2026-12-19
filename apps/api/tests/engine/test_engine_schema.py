@@ -17,12 +17,16 @@ from tests.engine.postgres_db import sql_module as _sql
 from tests.engine.postgres_db import url_for_database as _url_for_database
 
 
-def test_migration_locator_finds_one_engine_schema_file() -> None:
+def test_migration_locator_finds_both_engine_schema_files() -> None:
     files = _engine_schema_files()
-    assert len(files) == 1, "exactly one engine schema migration is required"
+    assert len(files) == 2, "exactly two engine schema migrations are required"
+    assert files[0].name.endswith("_engine_schema.sql")
+    assert files[1].name.endswith("_engine_leg_orders.sql")
     text = files[0].read_text(encoding="utf-8")
     assert text.strip() != ""
     assert text.startswith(_migration_header())
+    second = files[1].read_text(encoding="utf-8")
+    assert second.strip() != ""
 
 
 def _ids() -> tuple[str, str, str]:
@@ -80,6 +84,7 @@ def _insert_leg(
     position: int = 0,
     leg: str | None = None,
     initial_leg: str | None = None,
+    with_spec: bool = True,
 ) -> None:
     payload = leg or _leg_payload(
         (user_id, request_id),
@@ -111,6 +116,18 @@ def _insert_leg(
             payload,
             initial_leg or payload,
         ),
+    )
+    if with_spec:
+        _insert_spec(conn, leg_id)
+
+
+def _insert_spec(conn, leg_id: str, spec: str | None = None) -> None:
+    conn.execute(
+        """
+        INSERT INTO engine_leg_orders (leg_id, spec, created_ms)
+        VALUES (%s, %s::jsonb, 1000)
+        """,
+        (leg_id, spec or '{"order_type":"LIMIT","quantity":"1"}'),
     )
 
 
@@ -183,7 +200,12 @@ def test_tables_and_constraints_exist(db) -> None:
         ORDER BY tablename
         """
     ).fetchall()
-    assert [row[0] for row in rows] == ["engine_actions", "engine_events", "engine_legs"]
+    assert [row[0] for row in rows] == [
+        "engine_actions",
+        "engine_events",
+        "engine_leg_orders",
+        "engine_legs",
+    ]
     constraints = {
         row[0]
         for row in db.execute(
@@ -199,6 +221,7 @@ def test_tables_and_constraints_exist(db) -> None:
     assert "engine_events_pkey" in constraints
     assert "engine_legs_action_fk" in constraints
     assert "engine_events_leg_fk" in constraints
+    assert "engine_leg_orders_pkey" in constraints
     indexes = {
         row[0]
         for row in db.execute(
@@ -484,6 +507,173 @@ def test_migration_applied_twice_fails(db) -> None:
         db.execute(_migration_sql())
         db.commit()
     db.rollback()
+
+
+def test_both_migrations_applied_in_order(db) -> None:
+    files = _engine_schema_files()
+    assert files[0].name < files[1].name
+    row = db.execute(
+        """
+        SELECT count(*)
+        FROM pg_tables
+        WHERE schemaname = 'public' AND tablename = 'engine_leg_orders'
+        """
+    ).fetchone()
+    assert row == (1,)
+    trigger = db.execute(
+        """
+        SELECT tgname
+        FROM pg_trigger
+        WHERE tgname = 'engine_legs_require_spec'
+        """
+    ).fetchone()
+    assert trigger == ("engine_legs_require_spec",)
+
+
+def test_leg_orders_update_delete_and_truncate_are_rejected(db) -> None:
+    psycopg = _psycopg()
+    _user_id, _request_id, leg_id = _seed(db)
+    with pytest.raises(psycopg.Error, match="immutable"):
+        db.execute(
+            "UPDATE engine_leg_orders SET created_ms = 2 WHERE leg_id = %s",
+            (leg_id,),
+        )
+        db.commit()
+    db.rollback()
+    with pytest.raises(psycopg.Error, match="immutable"):
+        db.execute("DELETE FROM engine_leg_orders WHERE leg_id = %s", (leg_id,))
+        db.commit()
+    db.rollback()
+    with pytest.raises(psycopg.Error, match="immutable"):
+        db.execute("TRUNCATE engine_leg_orders")
+        db.commit()
+    db.rollback()
+
+
+def test_leg_orders_foreign_key_is_enforced(db) -> None:
+    psycopg = _psycopg()
+    with pytest.raises(psycopg.Error):
+        _insert_spec(db, str(uuid4()))
+        db.commit()
+    db.rollback()
+
+
+def test_leg_orders_spec_with_client_order_id_is_rejected(db) -> None:
+    psycopg = _psycopg()
+    user_id, request_id, leg_id = _ids()
+    _insert_action(db, user_id, request_id)
+    _insert_leg(db, user_id, request_id, leg_id, with_spec=False)
+    with pytest.raises(psycopg.Error):
+        _insert_spec(db, leg_id, '{"client_order_id":"abc","quantity":"1"}')
+        db.commit()
+    db.rollback()
+
+
+def test_leg_orders_non_object_spec_is_rejected(db) -> None:
+    psycopg = _psycopg()
+    user_id, request_id, leg_id = _ids()
+    _insert_action(db, user_id, request_id)
+    _insert_leg(db, user_id, request_id, leg_id, with_spec=False)
+    with pytest.raises(psycopg.Error):
+        _insert_spec(db, leg_id, '["not-an-object"]')
+        db.commit()
+    db.rollback()
+
+
+def test_deferred_trigger_rejects_leg_without_spec(db) -> None:
+    psycopg = _psycopg()
+    user_id, request_id, leg_id = _ids()
+    _insert_action(db, user_id, request_id)
+    _insert_leg(db, user_id, request_id, leg_id, with_spec=False)
+    with pytest.raises(psycopg.Error, match="engine_leg_orders"):
+        db.commit()
+    db.rollback()
+
+
+def test_deferred_trigger_accepts_spec_in_same_transaction(db) -> None:
+    user_id, request_id, leg_id = _ids()
+    _insert_action(db, user_id, request_id)
+    _insert_leg(db, user_id, request_id, leg_id, with_spec=False)
+    _insert_spec(db, leg_id)
+    db.commit()
+    row = db.execute(
+        "SELECT count(*) FROM engine_leg_orders WHERE leg_id = %s",
+        (leg_id,),
+    ).fetchone()
+    assert row == (1,)
+
+
+def test_rls_is_enabled_on_engine_leg_orders(db) -> None:
+    row = db.execute(
+        """
+        SELECT relrowsecurity
+        FROM pg_class
+        WHERE relnamespace = 'public'::regnamespace
+          AND relname = 'engine_leg_orders'
+        """
+    ).fetchone()
+    assert row == (True,)
+
+
+def test_rls_blocks_ordinary_role_on_engine_leg_orders(db) -> None:
+    psycopg = _psycopg()
+    sql = _sql()
+    _user_id, _request_id, leg_id = _seed(db)
+    role = "engine_rls_" + uuid4().hex
+    password = uuid4().hex
+    other = None
+    try:
+        db.execute(
+            sql.SQL(
+                "CREATE ROLE {} NOSUPERUSER NOBYPASSRLS NOINHERIT LOGIN PASSWORD {}"
+            ).format(sql.Identifier(role), sql.Literal(password))
+        )
+        db.execute(
+            sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                sql.Identifier(db.info.dbname),
+                sql.Identifier(role),
+            )
+        )
+        db.execute(
+            sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
+                sql.Identifier("public"),
+                sql.Identifier(role),
+            )
+        )
+        db.execute(
+            sql.SQL("GRANT SELECT, INSERT, UPDATE ON engine_leg_orders TO {}").format(
+                sql.Identifier(role)
+            )
+        )
+        db.commit()
+        other = psycopg.connect(
+            _url_for_database(_URL, db.info.dbname),
+            user=role,
+            password=password,
+        )
+        assert other.execute("SELECT count(*) FROM engine_leg_orders").fetchone()[0] == 0
+        with pytest.raises(psycopg.Error):
+            other.execute(
+                """
+                INSERT INTO engine_leg_orders (leg_id, spec, created_ms)
+                VALUES (%s, '{"quantity":"1"}'::jsonb, 1000)
+                """,
+                (leg_id,),
+            )
+            other.commit()
+        other.rollback()
+        owner_count = db.execute("SELECT count(*) FROM engine_leg_orders").fetchone()[0]
+        assert owner_count == 1
+    finally:
+        if other is not None:
+            other.close()
+        db.rollback()
+        try:
+            db.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
+        except psycopg.Error:
+            db.rollback()
+        db.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+        db.commit()
 
 
 def test_event_gap_insert_is_rejected(db) -> None:

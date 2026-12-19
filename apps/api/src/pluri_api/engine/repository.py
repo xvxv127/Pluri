@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Protocol
 from uuid import UUID
 
@@ -5,6 +6,7 @@ from pluri_api.domain.enums import RequestType
 from pluri_api.domain.errors import TradingError
 from pluri_api.engine.models import Action, EngineEvent, Leg
 from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt
+from pluri_api.engine.specs import OrderSpec
 
 
 class RequestIdConflict(TradingError):
@@ -26,7 +28,7 @@ class NotFound(TradingError):
 
 
 class InvalidNewAction(TradingError):
-    """create_action was given a leg that is not a fresh PENDING leg."""
+    """create_action was given a non-fresh leg or a spec that does not match."""
 
     code = "invalid_new_action"
 
@@ -71,14 +73,18 @@ class EngineRepository(Protocol):
         kind: RequestType,
         request_fingerprint: str,
         now_ms: int,
+        specs: Mapping[UUID, OrderSpec],
     ) -> tuple[ActionRecord, Action, bool]:
-        """Store the action and every leg, or store nothing.
+        """Store the action, every leg and every spec, or store nothing.
 
         Every leg must be fresh: PENDING, no attempts, filled_quantity 0,
-        version 0, last_sequence 0. Otherwise InvalidNewAction, and nothing
+        version 0, last_sequence 0. specs must contain exactly one OrderSpec
+        per leg of this call's action, and each spec must agree with its leg
+        on quantity and exchange_code. Otherwise InvalidNewAction, and nothing
         is stored. A reused leg_id raises LegIdConflict.
         The same user, request_id and fingerprint returns the existing action
-        with created=False. A different fingerprint raises RequestIdConflict.
+        with created=False and ignores the new spec contents. A different
+        fingerprint raises RequestIdConflict.
         """
 
     async def get_action(self, user_id: str, request_id: UUID) -> tuple[ActionRecord, Action]:
@@ -103,6 +109,20 @@ class EngineRepository(Protocol):
         System-level, engine internal. Never call with an id that came from a
         client without first reading the leg through get_leg(user_id, leg_id).
         Returns only after the commit. An early LookupNotFound stores no event.
+        """
+
+    async def get_order_spec(self, user_id: str, leg_id: UUID) -> OrderSpec:
+        """Return the stored spec for this user's leg.
+
+        Another user's leg, or a missing leg, is NotFound.
+        """
+
+    async def get_order_specs(
+        self, user_id: str, request_id: UUID
+    ) -> dict[UUID, OrderSpec]:
+        """Return every stored spec for this user's action, keyed by leg_id.
+
+        Another user's request_id, or a missing action, is NotFound.
         """
 
     async def list_open_attempts_for_recovery(self) -> list[OpenAttempt]:

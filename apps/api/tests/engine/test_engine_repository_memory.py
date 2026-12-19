@@ -1,5 +1,11 @@
 import pytest
-from tests.engine.helpers import LEG_ID, REQUEST_ID, pending_leg
+from tests.engine.helpers import (
+    LEG_ID,
+    REQUEST_ID,
+    default_spec,
+    pending_leg,
+    specs_for_action,
+)
 from tests.engine.repository_contract import (
     CONTRACT_CHECKS,
     FINGERPRINT,
@@ -33,12 +39,14 @@ def test_memory_repository_random_sequences_match_fold() -> None:
 async def test_snapshot_restore_keeps_committed_sending_leg(
     repo: InMemoryEngineRepository,
 ) -> None:
+    action = Action(request_id=REQUEST_ID, legs=(pending_leg(),))
     await repo.create_action(
         USER,
-        Action(request_id=REQUEST_ID, legs=(pending_leg(),)),
+        action,
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(action),
     )
     started = await repo.apply_event(
         LEG_ID,
@@ -61,3 +69,4 @@ async def test_snapshot_restore_keeps_committed_sending_leg(
     assert open_attempts[0].leg.leg_id == LEG_ID
     with pytest.raises(NotFound):
         await restarted.get_action("other", REQUEST_ID)
+    assert await restarted.get_order_spec(USER, LEG_ID) == default_spec()

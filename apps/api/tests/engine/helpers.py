@@ -1,8 +1,9 @@
 from decimal import Decimal
 from uuid import UUID
 
-from pluri_api.domain.enums import OrderStatus
+from pluri_api.domain.enums import OrderSide, OrderStatus, OrderType, TimeInForce
 from pluri_api.domain.ids import derive_client_order_id
+from pluri_api.domain.models import Instrument
 from pluri_api.engine.enums import AttemptState, LegStatus
 from pluri_api.engine.machine import apply
 from pluri_api.engine.models import (
@@ -21,6 +22,7 @@ from pluri_api.engine.models import (
     PreflightFailed,
     ResendRequested,
 )
+from pluri_api.engine.specs import OrderSpec
 
 REQUEST_ID = UUID("11111111-1111-1111-1111-111111111111")
 LEG_ID = UUID("22222222-2222-2222-2222-222222222222")
@@ -48,6 +50,55 @@ def pending_leg(
         status=LegStatus.PENDING,
         filled_quantity=Decimal("0"),
     )
+
+
+def default_instrument(exchange_code: str = "hyperliquid") -> Instrument:
+    return Instrument.model_validate(
+        {
+            "canonical_symbol": "BTC-USD",
+            "exchange_code": exchange_code,
+            "venue_symbol": "BTC",
+            "tick_size": "0.1",
+            "lot_size": "0.001",
+            "min_notional": "10",
+            "max_leverage": 50,
+            "contract_multiplier": "1",
+            "margin_asset": "USDC",
+            "api_tradable": True,
+        }
+    )
+
+
+def default_spec(
+    *,
+    exchange_code: str = "hyperliquid",
+    quantity: Decimal = QUANTITY,
+    limit_price: Decimal = Decimal("12.5"),
+) -> OrderSpec:
+    return OrderSpec.model_validate(
+        {
+            "instrument": default_instrument(exchange_code),
+            "order_side": OrderSide.BUY,
+            "order_type": OrderType.LIMIT,
+            "quantity": quantity,
+            "limit_price": limit_price,
+            "time_in_force": TimeInForce.GTC,
+            "reduce_only": False,
+        }
+    )
+
+
+def specs_for_action(
+    action: Action, spec: OrderSpec | None = None
+) -> dict[UUID, OrderSpec]:
+    if spec is not None:
+        return {leg.leg_id: spec for leg in action.legs}
+    return {
+        leg.leg_id: default_spec(
+            exchange_code=leg.exchange_code, quantity=leg.quantity
+        )
+        for leg in action.legs
+    }
 
 
 def attempt(
