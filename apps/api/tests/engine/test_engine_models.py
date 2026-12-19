@@ -52,6 +52,20 @@ def test_attempt_numbers_must_be_consecutive() -> None:
         )
 
 
+def test_filled_leg_requires_full_quantity() -> None:
+    with pytest.raises(ValidationError, match="FILLED requires"):
+        Leg(
+            request_id=REQUEST_ID,
+            leg_id=LEG_ID,
+            account_ref="acct-1",
+            exchange_code="hyperliquid",
+            quantity=Decimal("1"),
+            status=LegStatus.FILLED,
+            filled_quantity=Decimal("0"),
+            attempts=(attempt(1, AttemptState.PLACED, exchange_order_id="oid-1"),),
+        )
+
+
 def test_filled_quantity_cannot_exceed_quantity() -> None:
     with pytest.raises(ValidationError, match="cannot exceed"):
         pending_leg().model_copy(update={"filled_quantity": Decimal("2")}).model_validate(

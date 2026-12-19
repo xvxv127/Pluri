@@ -70,6 +70,31 @@ def test_all_terminal_without_fill_is_failed(status: LegStatus) -> None:
     assert derive_action_status(action) is ActionStatus.FAILED
 
 
+_TERMINAL = (
+    LegStatus.SKIPPED_INVALID,
+    LegStatus.FILLED,
+    LegStatus.REJECTED,
+    LegStatus.NOT_PLACED,
+    LegStatus.CANCELLED,
+    LegStatus.FAILED_NOT_SENT,
+)
+
+
+@pytest.mark.parametrize("left", _TERMINAL)
+@pytest.mark.parametrize("right", _TERMINAL)
+def test_every_terminal_status_pair_derives_action_status(
+    left: LegStatus, right: LegStatus
+) -> None:
+    action = _pair(left, right)
+    result = derive_action_status(action)
+    if left is LegStatus.FILLED and right is LegStatus.FILLED:
+        assert result is ActionStatus.COMPLETED
+    elif left is LegStatus.FILLED or right is LegStatus.FILLED:
+        assert result is ActionStatus.COMPLETED_WITH_FAILURES
+    else:
+        assert result is ActionStatus.FAILED
+
+
 def test_cancelled_with_partial_fill_and_no_filled_leg_is_failed() -> None:
     action = action_with(leg_in(LegStatus.CANCELLED, filled="0.4"))
     assert derive_action_status(action) is ActionStatus.FAILED

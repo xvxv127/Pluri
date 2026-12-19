@@ -76,9 +76,34 @@ Every adapter passes one shared contract test suite. A clearly labelled fake exc
 
 ## 7. Multi-account execution engine
 
-Concepts: **ExecutionRequest** (one user action) has many **ExecutionLegs** (one per account). A leg has **Orders**, immutable **OrderEvents** and **Fills**.
+Concepts: **Action** (one user action) has many **Legs** (one per account). A leg has **Attempts**, immutable events and fills. The pure machine lives in `pluri_api.engine`. It has no clocks, no I/O and no adapter calls. Every function that needs the time takes `now_ms`.
 
-Leg states: PENDING, VALIDATED, SUBMITTING, then ACCEPTED, REJECTED or UNKNOWN, then OPEN, PARTIALLY_FILLED, FILLED, CANCELLED, EXPIRED or FAILED. UNKNOWN always resolves by querying the exchange by client order ID, and only after UnknownOutcome.conclusive_after_ms. The parent status is derived from its legs. Pluri client ids come from domain/ids.py derive_client_order_id(request_id, leg_id, attempt): 32 lowercase hex, mapped to the Hyperliquid cloid as "0x" plus that id. A client order id identifies exactly one placement attempt and is never reused, not even after cancel. The attempt number must increase for every placement attempt, including a re-attempt after UNKNOWN. The attempt is saved BEFORE sending. After a restart the engine looks up the latest attempt's id before creating a new one. The attempt is never reset while an earlier attempt may have been sent.
+Leg states: PENDING, SKIPPED_INVALID, SENDING, OPEN, PARTIALLY_FILLED, FILLED, REJECTED, UNCLEAR, NOT_PLACED, CANCELLED, FAILED_NOT_SENT, NEEDS_REVIEW.
+
+State table:
+
+| From | Event | To |
+|---|---|---|
+| PENDING | AttemptStarted(1) | SENDING |
+| PENDING | PreflightFailed | SKIPPED_INVALID |
+| SENDING | AdapterPlaced | OPEN, PARTIALLY_FILLED, FILLED or CANCELLED |
+| SENDING | AdapterRejected | REJECTED |
+| SENDING | AdapterNotSent | FAILED_NOT_SENT |
+| SENDING | AdapterUnclear | UNCLEAR |
+| UNCLEAR | LookupFound | OPEN, PARTIALLY_FILLED, FILLED or CANCELLED |
+| UNCLEAR | LookupNotFound at or after conclusive_after_ms | NOT_PLACED |
+| UNCLEAR | LookupNotFound before conclusive_after_ms | unchanged |
+| OPEN or PARTIALLY_FILLED | FillUpdate | OPEN, PARTIALLY_FILLED or FILLED, fills never decrease |
+| OPEN or PARTIALLY_FILLED | CancelConfirmed | CANCELLED, filled quantity kept |
+| REJECTED, NOT_PLACED or FAILED_NOT_SENT | ResendRequested then AttemptStarted | PENDING then SENDING, next attempt number |
+
+UNCLEAR is resolved only by lookup events. A lookup that finds nothing before `conclusive_after_ms` is not proof. Nothing else, including a resend or an adapter result, may move an UNCLEAR leg.
+
+Contradictions go to NEEDS_REVIEW instead of being ignored: an order report for an attempt already marked NOT_PLACED, REJECTED or NOT_SENT; a fill above the leg quantity; a FillUpdate that lowers the filled quantity. NEEDS_REVIEW is absorbing until a later human resolve. FILLED, CANCELLED and SKIPPED_INVALID are absorbing.
+
+ActionStatus is derived, never stored as truth: any NEEDS_REVIEW -> NEEDS_ATTENTION; all PENDING -> PENDING; any working leg, or PENDING mixed with a started leg -> IN_PROGRESS; all FILLED -> COMPLETED; all terminal with at least one FILLED -> COMPLETED_WITH_FAILURES; all terminal with none FILLED -> FAILED.
+
+Pluri client ids come from domain/ids.py derive_client_order_id(request_id, leg_id, attempt): 32 lowercase hex, mapped to the Hyperliquid cloid as "0x" plus that id. Attempt numbers are 1..n, so the first id uses attempt 1. A client order id identifies exactly one placement attempt and is never reused, not even after cancel. The attempt number must increase for every placement attempt, including a re-attempt after UNCLEAR. The attempt is saved BEFORE sending. After a restart the engine looks up the latest attempt's id before creating a new one. The attempt is never reset while an earlier attempt may have been sent.
 
 Submission flow:
 
@@ -86,7 +111,7 @@ Submission flow:
 2. **Submit** with preview token and idempotency key: verify ownership of every account, plan limits, risk limits and kill switch. A repeated idempotency key returns the existing request.
 3. **Persist first**: write the request and all legs in one transaction before contacting any exchange.
 4. **Fan out**: one asyncio task per leg, each with a timeout and a per-exchange rate-limit token. Each placement attempt has a deterministic client order ID from derive_client_order_id.
-5. **Record** every outcome as an event; on timeout mark UNKNOWN and query before any retry.
+5. **Record** every outcome as an event; on timeout mark UNCLEAR and query before any retry.
 6. **Track fills** from private streams, with REST polling as a fallback; deduplicate by exchange trade ID.
 7. **Notify** the UI per leg state change.
 8. **Reconcile** until every leg is terminal.
