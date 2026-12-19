@@ -7,6 +7,7 @@ from pydantic import SecretStr
 
 from pluri_api.config import Settings
 from pluri_api.domain.enums import ExchangeEnvironment, PositionMode
+from pluri_api.domain.errors import UnknownOutcome
 from pluri_api.domain.models import Instrument
 from pluri_api.exchanges.fake import (
     FakeExchangeAdapter,
@@ -211,6 +212,9 @@ class FakeHarness:
     def client_id(self, label: str) -> str:
         """The fake accepts the test label unchanged."""
         return label
+
+    def advance_past_conclusive(self, error: UnknownOutcome) -> None:
+        del error
 
     @property
     def fault_injector(self) -> FakeFaultInjector:

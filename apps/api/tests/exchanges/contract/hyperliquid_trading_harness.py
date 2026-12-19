@@ -13,6 +13,7 @@ from tests.exchanges.hyperliquid.fixture_info import load_json
 from tests.exchanges.hyperliquid.sim_venue import SimVenue
 
 from pluri_api.domain.enums import ExchangeEnvironment, PositionMode
+from pluri_api.domain.errors import UnknownOutcome
 from pluri_api.domain.models import Instrument
 from pluri_api.exchanges.base import ExchangeAdapter
 from pluri_api.exchanges.hyperliquid.adapter import AGENT_SECRET_NAME, HyperliquidAdapter
@@ -239,6 +240,11 @@ class HyperliquidTradingHarness:
 
     def client_id(self, label: str) -> str:
         return hashlib.sha256(label.encode()).hexdigest()[:32]
+
+    def advance_past_conclusive(self, error: UnknownOutcome) -> None:
+        conclusive = error.conclusive_after_ms
+        if conclusive is not None and self.clock.now < conclusive:
+            self.clock.now = conclusive
 
     @property
     def fault_injector(self) -> HyperliquidTradingFaultInjector:
