@@ -67,6 +67,7 @@ OPERATIONS = [
     "get_balances",
     "get_positions",
     "get_open_orders",
+    "get_leverage",
     "get_order_by_client_id",
     "get_order_by_venue_id",
     "get_fills",
@@ -125,6 +126,9 @@ _TRADING_TESTS = frozenset(
         "test_orders_and_fills_carry_instrument_and_side",
         "test_leverage_above_the_maximum_is_rejected",
         "test_leverage_and_tp_sl_do_not_succeed_when_unclear",
+        "test_get_leverage_returns_a_leverage_setting",
+        "test_get_leverage_matches_set_leverage",
+        "test_get_leverage_rejects_a_foreign_instrument",
     }
 )
 
@@ -218,6 +222,13 @@ _TEST_CAPABILITIES: dict[str, frozenset[str]] = {
     "test_leverage_and_tp_sl_do_not_succeed_when_unclear": frozenset(
         {"trading", "supports_set_leverage", "supports_tp_sl"}
     ),
+    "test_get_leverage_returns_a_leverage_setting": frozenset(
+        {"trading", "supports_set_leverage"}
+    ),
+    "test_get_leverage_matches_set_leverage": frozenset({"trading", "supports_set_leverage"}),
+    "test_get_leverage_rejects_a_foreign_instrument": frozenset(
+        {"trading", "supports_set_leverage"}
+    ),
 }
 
 _OPERATION_CAPABILITIES: dict[str, frozenset[str]] = {
@@ -226,6 +237,7 @@ _OPERATION_CAPABILITIES: dict[str, frozenset[str]] = {
     "cancel_all": frozenset({"trading", "supports_cancel_all"}),
     "close_position": frozenset({"trading", "can_close_positions"}),
     "set_leverage": frozenset({"trading", "supports_set_leverage"}),
+    "get_leverage": frozenset({"trading", "supports_set_leverage"}),
     "set_tp_sl": frozenset({"trading", "supports_tp_sl"}),
 }
 
@@ -482,6 +494,8 @@ async def _call(
         await adapter.get_positions(session)
     elif operation == "get_open_orders":
         await adapter.get_open_orders(session)
+    elif operation == "get_leverage":
+        await adapter.get_leverage(session, instrument)
     elif operation == "get_order_by_client_id":
         await adapter.get_order_by_client_id(session, instrument, harness.client_id("missing"))
     elif operation == "get_order_by_venue_id":
@@ -1279,6 +1293,32 @@ async def test_returned_numbers_are_decimals(harness: ContractHarness) -> None:
     reject_floats(await adapter.list_instruments(session), "instruments")
     reject_floats(await adapter.get_funding_payments(session, _since()), "funding")
     reject_floats(adapter.capabilities, "capabilities")
+
+
+async def test_get_leverage_returns_a_leverage_setting(harness: ContractHarness) -> None:
+    """get_leverage returns a LeverageSetting with a whole leverage and a margin mode."""
+    adapter, session, instrument = _ready(harness)
+    setting = await adapter.get_leverage(session, instrument)
+    assert setting.leverage >= 1
+    assert setting.margin_mode in {MarginMode.CROSS, MarginMode.ISOLATED}
+
+
+async def test_get_leverage_matches_set_leverage(harness: ContractHarness) -> None:
+    """After set_leverage, get_leverage reports the same leverage and margin mode."""
+    adapter, session, instrument = _ready(harness)
+    chosen = _leverage(instrument)
+    await adapter.set_leverage(session, instrument, chosen, MarginMode.CROSS)
+    setting = await adapter.get_leverage(session, instrument)
+    assert setting.leverage == chosen
+    assert setting.margin_mode is MarginMode.CROSS
+
+
+async def test_get_leverage_rejects_a_foreign_instrument(harness: ContractHarness) -> None:
+    """get_leverage refuses an instrument that does not belong to this adapter."""
+    adapter, session, instrument = _ready(harness)
+    foreign = instrument.model_copy(update={"exchange_code": "other-venue"})
+    with pytest.raises(TradingError):
+        await adapter.get_leverage(session, foreign)
 
 
 async def test_leverage_above_the_maximum_is_rejected(harness: ContractHarness) -> None:

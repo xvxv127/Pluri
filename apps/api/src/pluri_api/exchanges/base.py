@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from pluri_api.domain.enums import MarginMode, PositionSide
-from pluri_api.domain.errors import TradingError
+from pluri_api.domain.errors import NotSupported, TradingError
 from pluri_api.domain.models import (
     Balance,
     CancelAllResult,
@@ -13,6 +13,7 @@ from pluri_api.domain.models import (
     Fill,
     FundingPayment,
     Instrument,
+    LeverageSetting,
     OrderIntent,
     Position,
     ShortId,
@@ -252,6 +253,18 @@ class ExchangeAdapter(ABC):
         UnknownOutcome instead. A timeout or any other unclear result is
         UnknownOutcome.
         """
+
+    async def get_leverage(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+    ) -> LeverageSetting:
+        """Read the live leverage and margin mode for one instrument.
+
+        Read-only. Adapters that cannot read leverage raise NotSupported.
+        An unparsable or mismatching reply must raise a TradingError, never a guess.
+        """
+        raise NotSupported("get_leverage")
 
     @abstractmethod
     async def set_leverage(

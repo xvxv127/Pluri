@@ -76,6 +76,13 @@ class Position(DomainModel):
     unrealized_pnl: DecimalValue
 
 
+class LeverageSetting(DomainModel):
+    """Live leverage and margin mode for one instrument. Read from the venue."""
+
+    leverage: PositiveInt
+    margin_mode: MarginMode
+
+
 class OrderIntent(DomainModel):
     client_order_id: ShortId
     instrument: Instrument
