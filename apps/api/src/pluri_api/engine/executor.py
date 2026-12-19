@@ -1,0 +1,467 @@
+"""Send phase for opening orders. Persist the attempt, then call the adapter once."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Protocol
+from uuid import UUID, uuid4
+
+from pluri_api.domain.enums import OrderStatus
+from pluri_api.domain.errors import (
+    AuthFailed,
+    ExchangeDown,
+    ExchangeRejected,
+    InsufficientMargin,
+    NotSupported,
+    RateLimited,
+    UnknownOutcome,
+    ValidationFailed,
+)
+from pluri_api.domain.ids import derive_client_order_id
+from pluri_api.domain.models import ExchangeOrder, OrderIntent
+from pluri_api.engine.enums import ActionStatus, LegStatus
+from pluri_api.engine.machine import IllegalTransition, derive_action_status
+from pluri_api.engine.models import (
+    PLACED_ORDER_STATUSES,
+    Action,
+    AdapterNotSent,
+    AdapterPlaced,
+    AdapterRejected,
+    AdapterUnclear,
+    AttemptStarted,
+    EngineEvent,
+    Leg,
+    fill_matches_status,
+)
+from pluri_api.engine.repository import (
+    EngineRepository,
+    EventConflict,
+    NotFound,
+    StorageBusy,
+    StorageIntegrityError,
+)
+from pluri_api.exchanges.session import AdapterSession
+
+logger = logging.getLogger(__name__)
+
+# VERIFY: Hyperliquid adapter.py keeps these as private _EXPIRES_AFTER_MS = 8000
+# and _CONCLUSIVE_AFTER_MS = 10_000. The adapter does not expose them. The fake
+# adapter hardcodes 18_000 separately on unclear cancel_all.
+UNCLEAR_MARGIN_MS = 18_000
+
+
+class Clock(Protocol):
+    def now_ms(self) -> int:
+        """Current local time in milliseconds."""
+
+
+class Sleeper(Protocol):
+    async def sleep(self, seconds: float) -> None:
+        """Wait. Tests supply a fake that does not really sleep."""
+
+
+class PlaceOrderAdapter(Protocol):
+    async def place_order(
+        self, session: AdapterSession, intent: OrderIntent
+    ) -> ExchangeOrder:
+        """Submit once. Never retry."""
+
+
+class LegSessionProvider(Protocol):
+    def open(
+        self, user_id: str, account_ref: str, exchange_code: str
+    ) -> AbstractAsyncContextManager[tuple[PlaceOrderAdapter, AdapterSession]]:
+        """Yield one adapter and session. Decrypt credentials only inside open()."""
+
+
+@dataclass(frozen=True)
+class ExecutorConfig:
+    send_timeout_s: float = 30
+    started_retries: int = 3
+    outcome_retries: int = 6
+    backoff_s: tuple[float, ...] = (0.2, 0.5, 1, 2, 4, 8)
+    unclear_margin_ms: int = UNCLEAR_MARGIN_MS
+
+
+class ResultCode(StrEnum):
+    SENT_RECORDED = "SENT_RECORDED"
+    REFUSED_RECORDED = "REFUSED_RECORDED"
+    NOT_SENT_RECORDED = "NOT_SENT_RECORDED"
+    UNCLEAR_RECORDED = "UNCLEAR_RECORDED"
+    NOT_STARTED_STORAGE = "NOT_STARTED_STORAGE"
+    OUTCOME_NOT_RECORDED = "OUTCOME_NOT_RECORDED"
+    CLAIMED_BY_OTHER = "CLAIMED_BY_OTHER"
+    SKIPPED_NOT_PENDING = "SKIPPED_NOT_PENDING"
+    INTENT_MISMATCH = "INTENT_MISMATCH"
+    PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"
+
+
+class PlaceClass(StrEnum):
+    REJECTED = "REJECTED"
+    NOT_SENT = "NOT_SENT"
+    UNCLEAR = "UNCLEAR"
+
+
+@dataclass(frozen=True)
+class LegReport:
+    leg: Leg
+    result: ResultCode
+    error_class: str | None = None
+
+
+@dataclass(frozen=True)
+class ExecutionReport:
+    legs: tuple[LegReport, ...]
+    action_status: ActionStatus
+
+
+OrderPlan = Mapping[UUID, OrderIntent]
+
+
+def classify_place_error(exc: BaseException) -> PlaceClass:
+    """Classify a place_order failure.
+
+    Adapter facts from STEP 0:
+
+    | Class | Meaning for the first call of a new id |
+    |---|---|
+    | ExchangeRejected, InsufficientMargin, AuthFailed | clear refusal |
+    | NotSupported, ValidationFailed, ExchangeDown | provably not sent |
+    | RateLimited, UnknownOutcome, asyncio.TimeoutError, any other | UNCLEAR |
+
+    Hyperliquid remaps a post-send ValidationFailed to UnknownOutcome.
+    Hyperliquid ExchangeDown is only ConnectError or ConnectTimeout, and the
+    ledger is marked NOT_SENT. The fake adapter raises ExchangeDown before
+    submit or when the adapter is closed. RateLimited on Hyperliquid is HTTP
+    429 after the post, with the ledger UNRESOLVED, so it is UNCLEAR.
+    """
+    if isinstance(exc, (ExchangeRejected, InsufficientMargin, AuthFailed)):
+        return PlaceClass.REJECTED
+    if isinstance(exc, (NotSupported, ValidationFailed, ExchangeDown)):
+        return PlaceClass.NOT_SENT
+    if isinstance(exc, (RateLimited, UnknownOutcome, TimeoutError, asyncio.TimeoutError)):
+        return PlaceClass.UNCLEAR
+    return PlaceClass.UNCLEAR
+
+
+def _reason_for(exc: BaseException) -> str:
+    """Error class name plus the exchange code only. Never exchange_text."""
+    name = type(exc).__name__
+    if isinstance(exc, ExchangeRejected) and exc.exchange_code:
+        text = f"{name} {exc.exchange_code}"
+    else:
+        text = name
+    return text[:128]
+
+
+def _intent_matches_leg(intent: OrderIntent, leg: Leg) -> bool:
+    if intent.quantity != leg.quantity:
+        return False
+    if intent.instrument.exchange_code != leg.exchange_code:
+        return False
+    return True
+
+
+def _session_matches_leg(session: AdapterSession, leg: Leg) -> bool:
+    return session.account_ref == leg.account_ref and session.exchange_code == leg.exchange_code
+
+
+class Executor:
+    """Send PENDING opening legs. Never edits a leg except through apply_event."""
+
+    def __init__(
+        self,
+        repo: EngineRepository,
+        provider: LegSessionProvider,
+        clock: Clock,
+        sleeper: Sleeper,
+        config: ExecutorConfig | None = None,
+    ) -> None:
+        self._repo = repo
+        self._provider = provider
+        self._clock = clock
+        self._sleeper = sleeper
+        self._config = config or ExecutorConfig()
+
+    async def execute_action(
+        self, user_id: str, request_id: UUID, plan: OrderPlan
+    ) -> ExecutionReport:
+        _record, action = await self._repo.get_action(user_id, request_id)
+        reports: dict[UUID, LegReport] = {}
+        pending: list[Leg] = []
+        for leg in action.legs:
+            if leg.status is not LegStatus.PENDING:
+                reports[leg.leg_id] = LegReport(leg=leg, result=ResultCode.SKIPPED_NOT_PENDING)
+            else:
+                pending.append(leg)
+
+        async def run_one(leg: Leg) -> None:
+            try:
+                reports[leg.leg_id] = await self.send_leg(user_id, leg.leg_id, plan)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
+                stored = await self._safe_leg(user_id, leg.leg_id, leg)
+                code = (
+                    ResultCode.OUTCOME_NOT_RECORDED
+                    if stored.status is LegStatus.SENDING
+                    else ResultCode.NOT_STARTED_STORAGE
+                )
+                reports[leg.leg_id] = LegReport(
+                    leg=stored, result=code, error_class=type(exc).__name__
+                )
+
+        if pending:
+            await asyncio.gather(*(run_one(leg) for leg in pending))
+
+        ordered = tuple(reports[leg.leg_id] for leg in action.legs)
+        rebuilt = Action(
+            request_id=action.request_id,
+            legs=tuple(item.leg for item in ordered),
+        )
+        return ExecutionReport(legs=ordered, action_status=derive_action_status(rebuilt))
+
+    async def send_leg(
+        self, user_id: str, leg_id: UUID, plan: OrderPlan
+    ) -> LegReport:
+        leg = await self._repo.get_leg(user_id, leg_id)
+        if leg.status is not LegStatus.PENDING:
+            return LegReport(leg=leg, result=ResultCode.SKIPPED_NOT_PENDING)
+
+        intent = plan.get(leg_id)
+        if intent is None or not _intent_matches_leg(intent, leg):
+            return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
+
+        try:
+            session_cm = self._provider.open(user_id, leg.account_ref, leg.exchange_code)
+            adapter, session = await session_cm.__aenter__()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("leg %s error %s", leg_id, type(exc).__name__)
+            return LegReport(
+                leg=leg,
+                result=ResultCode.PROVIDER_UNAVAILABLE,
+                error_class=type(exc).__name__,
+            )
+
+        try:
+            if not _session_matches_leg(session, leg):
+                return LegReport(leg=leg, result=ResultCode.PROVIDER_UNAVAILABLE)
+            return await self._claim_and_send(user_id, leg, intent, adapter, session)
+        finally:
+            await session_cm.__aexit__(None, None, None)
+
+    async def _claim_and_send(
+        self,
+        user_id: str,
+        leg: Leg,
+        intent: OrderIntent,
+        adapter: PlaceOrderAdapter,
+        session: AdapterSession,
+    ) -> LegReport:
+        claim_id = uuid4().hex
+        now = self._clock.now_ms()
+        attempt_no = len(leg.attempts) + 1
+        started = AttemptStarted(
+            sequence=leg.last_sequence + 1,
+            attempt_no=attempt_no,
+            not_before_lookup_ms=now + self._config.unclear_margin_ms,
+            claim_id=claim_id,
+        )
+        claimed = await self._commit_started(user_id, leg, started)
+        if isinstance(claimed, LegReport):
+            return claimed
+
+        if claimed.status is not LegStatus.SENDING or not claimed.attempts:
+            return await self._after_failed_claim(user_id, leg.leg_id)
+        last = claimed.attempts[-1]
+        if last.attempt_no != attempt_no:
+            return await self._after_failed_claim(user_id, leg.leg_id)
+
+        derived = derive_client_order_id(claimed.request_id, claimed.leg_id, last.attempt_no)
+        if derived != last.client_order_id:
+            raise RuntimeError("stored client_order_id is not the derived id")
+        send_intent = intent.model_copy(update={"client_order_id": derived})
+        if send_intent.client_order_id != last.client_order_id:
+            raise RuntimeError("send intent client_order_id does not match the attempt")
+
+        logger.info(
+            "leg %s attempt %s event %s",
+            claimed.leg_id,
+            last.attempt_no,
+            "AttemptStarted",
+        )
+        outcome = await self._place_once(adapter, session, send_intent)
+        event = self._event_for_outcome(claimed, last.attempt_no, outcome)
+        recorded = await self._commit_outcome(claimed, event)
+        if recorded is None:
+            stored = await self._safe_leg(user_id, claimed.leg_id, claimed)
+            logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
+            return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
+        return LegReport(leg=recorded, result=_result_for_event(event))
+
+    async def _commit_started(
+        self, user_id: str, leg: Leg, event: AttemptStarted
+    ) -> Leg | LegReport:
+        retries = self._config.started_retries
+        attempt = 0
+        while True:
+            try:
+                return await self._repo.apply_event(leg.leg_id, event, self._clock.now_ms())
+            except StorageBusy:
+                if attempt >= retries:
+                    stored = await self._safe_leg(user_id, leg.leg_id, leg)
+                    return LegReport(leg=stored, result=ResultCode.NOT_STARTED_STORAGE)
+                await self._sleeper.sleep(self._backoff(attempt))
+                attempt += 1
+            except EventConflict:
+                stored = await self._safe_leg(user_id, leg.leg_id, leg)
+                return LegReport(leg=stored, result=ResultCode.CLAIMED_BY_OTHER)
+            except IllegalTransition:
+                return await self._after_failed_claim(user_id, leg.leg_id)
+            except StorageIntegrityError as exc:
+                stored = await self._safe_leg(user_id, leg.leg_id, leg)
+                return LegReport(
+                    leg=stored,
+                    result=ResultCode.NOT_STARTED_STORAGE,
+                    error_class=type(exc).__name__,
+                )
+
+    async def _after_failed_claim(self, user_id: str, leg_id: UUID) -> LegReport:
+        stored = await self._repo.get_leg(user_id, leg_id)
+        if stored.status is LegStatus.PENDING:
+            return LegReport(leg=stored, result=ResultCode.SKIPPED_NOT_PENDING)
+        if stored.status is LegStatus.SENDING:
+            return LegReport(leg=stored, result=ResultCode.CLAIMED_BY_OTHER)
+        return LegReport(leg=stored, result=ResultCode.SKIPPED_NOT_PENDING)
+
+    async def _place_once(
+        self,
+        adapter: PlaceOrderAdapter,
+        session: AdapterSession,
+        intent: OrderIntent,
+    ) -> ExchangeOrder | BaseException:
+        try:
+            return await asyncio.wait_for(
+                adapter.place_order(session, intent),
+                timeout=self._config.send_timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("place_order error %s", type(exc).__name__)
+            if isinstance(exc, UnknownOutcome):
+                return exc
+            return exc
+
+    def _event_for_outcome(
+        self, leg: Leg, attempt_no: int, outcome: ExchangeOrder | BaseException
+    ) -> EngineEvent:
+        sequence = leg.last_sequence + 1
+        not_before = leg.attempts[-1].not_before_lookup_ms
+        if isinstance(outcome, BaseException):
+            return self._event_for_error(sequence, attempt_no, outcome, not_before)
+        return self._event_for_order(sequence, attempt_no, outcome, leg, not_before)
+
+    def _event_for_error(
+        self,
+        sequence: int,
+        attempt_no: int,
+        exc: BaseException,
+        not_before: int,
+    ) -> EngineEvent:
+        kind = classify_place_error(exc)
+        if kind is PlaceClass.REJECTED:
+            return AdapterRejected(
+                sequence=sequence, attempt_no=attempt_no, reason=_reason_for(exc)
+            )
+        if kind is PlaceClass.NOT_SENT:
+            return AdapterNotSent(
+                sequence=sequence, attempt_no=attempt_no, reason=_reason_for(exc)
+            )
+        conclusive = not_before
+        if isinstance(exc, UnknownOutcome) and exc.conclusive_after_ms is not None:
+            conclusive = exc.conclusive_after_ms
+        return AdapterUnclear(
+            sequence=sequence, attempt_no=attempt_no, conclusive_after_ms=conclusive
+        )
+
+    def _event_for_order(
+        self,
+        sequence: int,
+        attempt_no: int,
+        order: ExchangeOrder,
+        leg: Leg,
+        not_before: int,
+    ) -> EngineEvent:
+        status = order.status
+        filled = order.filled_quantity
+        oid = order.exchange_order_id
+        if status is OrderStatus.EXPIRED:
+            status = OrderStatus.CANCELLED
+        if status is OrderStatus.REJECTED:
+            return AdapterRejected(sequence=sequence, attempt_no=attempt_no, reason="REJECTED")
+        if (
+            status in PLACED_ORDER_STATUSES
+            and oid is not None
+            and fill_matches_status(status, filled, leg.quantity)
+        ):
+            return AdapterPlaced(
+                sequence=sequence,
+                attempt_no=attempt_no,
+                order_status=status,
+                filled_quantity=filled,
+                exchange_order_id=oid,
+            )
+        return AdapterUnclear(
+            sequence=sequence, attempt_no=attempt_no, conclusive_after_ms=not_before
+        )
+
+    async def _commit_outcome(self, leg: Leg, event: EngineEvent) -> Leg | None:
+        async def persist() -> Leg | None:
+            retries = self._config.outcome_retries
+            attempt = 0
+            while True:
+                try:
+                    return await self._repo.apply_event(
+                        leg.leg_id, event, self._clock.now_ms()
+                    )
+                except StorageBusy:
+                    if attempt >= retries:
+                        return None
+                    await self._sleeper.sleep(self._backoff(attempt))
+                    attempt += 1
+                except (StorageIntegrityError, IllegalTransition, EventConflict) as exc:
+                    logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
+                    return None
+
+        return await asyncio.shield(persist())
+
+    def _backoff(self, attempt: int) -> float:
+        steps = self._config.backoff_s
+        if attempt < len(steps):
+            return steps[attempt]
+        return steps[-1]
+
+    async def _safe_leg(self, user_id: str, leg_id: UUID, fallback: Leg) -> Leg:
+        try:
+            return await self._repo.get_leg(user_id, leg_id)
+        except (NotFound, StorageBusy, StorageIntegrityError):
+            return fallback
+
+
+def _result_for_event(event: EngineEvent) -> ResultCode:
+    if isinstance(event, AdapterPlaced):
+        return ResultCode.SENT_RECORDED
+    if isinstance(event, AdapterRejected):
+        return ResultCode.REFUSED_RECORDED
+    if isinstance(event, AdapterNotSent):
+        return ResultCode.NOT_SENT_RECORDED
+    return ResultCode.UNCLEAR_RECORDED

@@ -113,6 +113,18 @@ The Postgres store runs each repository call in one transaction. `apply_event` l
 
 A lock timeout, statement timeout, deadlock, serialization failure, or unreachable database raises StorageBusy, which the caller may retry. Integrity, check, trigger and data errors raise StorageIntegrityError. If StorageBusy is raised while a commit is in flight, that commit outcome is UNKNOWN. Retrying the same event is safe because an identical duplicate of the last sequence is a no-op that returns the stored leg. On StorageBusy during the write-ahead commit (AttemptStarted), never call the exchange; re-read the leg, and retry the same event.
 
+The executor is the send phase for opening orders. `execute_action` loads the action for the authenticated user, then runs `send_leg` for every PENDING leg. A leg that is not PENDING is reported as it is and is not sent. The executor never edits a leg; every change goes through `apply_event` and the machine.
+
+`send_leg` checks ownership, opens one adapter session, then writes AttemptStarted with a fresh `claim_id` before any adapter call. The claim id makes two callers' AttemptStarted events different, so a second writer of the same sequence gets EventConflict and never sends. The send uses the attempt's derived client order id. A client order id on the plan is ignored. The adapter is called at most once per attempt. The outcome is written inside `asyncio.shield` so a cancelled caller cannot drop a result that already returned.
+
+Result codes: SENT_RECORDED, REFUSED_RECORDED, NOT_SENT_RECORDED, UNCLEAR_RECORDED, NOT_STARTED_STORAGE, OUTCOME_NOT_RECORDED, CLAIMED_BY_OTHER, SKIPPED_NOT_PENDING, INTENT_MISMATCH, PROVIDER_UNAVAILABLE.
+
+Anything that is not a clear refusal and not proven unsent is UNCLEAR. A Hyperliquid `place_order` UNKNOWN status, including a GTC or ALO partial fill that rests on the book, maps to AdapterUnclear. E4's recovery lookup is what resolves that UNCLEAR leg.
+
+The executor does not yet track fills for resting orders, run recovery, re-send, close, cancel, set leverage, or persist the order spec.
+
+Executor safety argument: a crash before AttemptStarted leaves the leg PENDING and nothing was sent. A crash after that commit and before the adapter call leaves SENDING with the attempt; a later execute_action does not send again. A crash inside the adapter call, or after the adapter returned and before the outcome commit, also leaves SENDING; recovery finds it through `list_open_attempts_for_recovery`. A crash after the outcome commit leaves the recorded terminal or UNCLEAR state. The adapter is never called twice for the same attempt.
+
 Submission flow:
 
 1. **Preview** (no side effects): rounded quantity per leg, margin check, fee and liquidation estimate, warnings; returns a preview token that expires in about 30 seconds.

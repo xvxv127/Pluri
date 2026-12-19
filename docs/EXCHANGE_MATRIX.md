@@ -200,3 +200,4 @@ These are design decisions for Hyperliquid placement. Items not yet seen on a li
 - Before building any adapter feature, find its row. If it says VERIFY, confirm it first and update the row with the date and source.
 - Add a fixture of the real response for every endpoint we use.
 - New exchanges get their own section with the same rows.
+- Every new adapter must be reviewed against the place_order error rule before real use: ExchangeDown and ValidationFailed MUST mean the request provably never reached the exchange; an adapter that cannot prove that must raise UnknownOutcome instead.

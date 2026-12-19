@@ -62,6 +62,10 @@ class ExchangeAdapter(ABC):
     id is still a real order. get_order_by_venue_id looks it up by the venue's
     own id. None from either lookup is not proof that an order was not placed.
 
+    For place_order, ExchangeDown and ValidationFailed MUST mean the request
+    provably never reached the exchange; an adapter that cannot prove that
+    must raise UnknownOutcome instead.
+
     A read-only adapter declares capabilities.read_only and raises NotSupported
     from every write method and from subscribe_private. The trading engine must
     never send orders to a read-only adapter.
