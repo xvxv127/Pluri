@@ -92,7 +92,11 @@ class _WriteOutcome:
 
 
 class FillTracker:
-    """Poll resting orders by client id and record fills. Never places or cancels."""
+    """Poll resting orders by client id and record fills. Never places or cancels.
+
+    OPEN and CLOSE resting orders are tracked the same way. Other kinds stay
+    KIND_NOT_SUPPORTED.
+    """
 
     def __init__(
         self,
@@ -131,7 +135,7 @@ class FillTracker:
                     type(kind_or_error).__name__,
                 )
                 continue
-            if kind_or_error is not RequestType.OPEN:
+            if kind_or_error not in {RequestType.OPEN, RequestType.CLOSE}:
                 blocked[item.leg.leg_id] = self._done(
                     item.leg, TrackingResult.KIND_NOT_SUPPORTED
                 )

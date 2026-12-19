@@ -1,4 +1,4 @@
-"""Send phase for opening orders. Persist the attempt, then call the adapter once."""
+"""Send phase for opening and closing orders. Persist the attempt, then call the adapter once."""
 
 from __future__ import annotations
 
@@ -7,11 +7,12 @@ import logging
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
 from typing import Protocol
 from uuid import UUID, uuid4
 
-from pluri_api.domain.enums import OrderStatus, RequestType
+from pluri_api.domain.enums import OrderStatus, PositionSide, RequestType
 from pluri_api.domain.errors import (
     AuthFailed,
     ExchangeDown,
@@ -23,7 +24,7 @@ from pluri_api.domain.errors import (
     ValidationFailed,
 )
 from pluri_api.domain.ids import derive_client_order_id
-from pluri_api.domain.models import ExchangeOrder, OrderIntent
+from pluri_api.domain.models import ExchangeOrder, Instrument, OrderIntent, Position
 from pluri_api.engine.enums import ActionStatus, LegStatus
 from pluri_api.engine.machine import IllegalTransition, derive_action_status
 from pluri_api.engine.models import (
@@ -36,8 +37,10 @@ from pluri_api.engine.models import (
     AttemptStarted,
     EngineEvent,
     Leg,
+    PreflightFailed,
     fill_matches_status,
 )
+from pluri_api.engine.presend import CHECK_FAILED, PreSendChecker
 from pluri_api.engine.repository import (
     EngineRepository,
     EventConflict,
@@ -45,7 +48,7 @@ from pluri_api.engine.repository import (
     StorageBusy,
     StorageIntegrityError,
 )
-from pluri_api.engine.specs import PLACEHOLDER_CLIENT_ORDER_ID
+from pluri_api.engine.specs import PLACEHOLDER_CLIENT_ORDER_ID, OrderSpec
 from pluri_api.exchanges.session import AdapterSession
 
 logger = logging.getLogger(__name__)
@@ -72,7 +75,23 @@ class PlaceOrderAdapter(Protocol):
     async def place_order(
         self, session: AdapterSession, intent: OrderIntent
     ) -> ExchangeOrder:
-        """Submit once. Never retry."""
+        """Submit once. Never retry. This port cannot close a position."""
+
+
+class ClosePositionAdapter(Protocol):
+    async def close_position(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        quantity: Decimal | None,
+        client_order_id: str,
+        position_side: PositionSide | None = None,
+        max_slippage_bps: int | None = None,
+    ) -> ExchangeOrder:
+        """Submit one reduce-only close. Never retry. This port cannot place."""
+
+    async def get_positions(self, session: AdapterSession) -> list[Position]:
+        """Read positions for the pre-send check. The checker itself uses a read-only port."""
 
 
 class LegSessionProvider(Protocol):
@@ -105,6 +124,8 @@ class ResultCode(StrEnum):
     PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"
     UNEXPECTED_ERROR = "UNEXPECTED_ERROR"
     KIND_NOT_SUPPORTED = "KIND_NOT_SUPPORTED"
+    PRESEND_REFUSED = "PRESEND_REFUSED"
+    CHECK_UNAVAILABLE = "CHECK_UNAVAILABLE"
 
 
 class PlaceClass(StrEnum):
@@ -173,12 +194,30 @@ def _intent_matches_leg(intent: OrderIntent, leg: Leg) -> bool:
     return True
 
 
+def _spec_matches_leg(spec: OrderSpec, leg: Leg) -> bool:
+    if spec.quantity != leg.quantity:
+        return False
+    if spec.instrument.exchange_code != leg.exchange_code:
+        return False
+    return True
+
+
+def _presend_conflict_report(stored: Leg) -> LegReport:
+    if stored.status is LegStatus.SKIPPED_INVALID:
+        return LegReport(leg=stored, result=ResultCode.PRESEND_REFUSED)
+    if stored.status is LegStatus.SENDING:
+        return LegReport(leg=stored, result=ResultCode.CLAIMED_BY_OTHER)
+    if stored.status is LegStatus.PENDING:
+        return LegReport(leg=stored, result=ResultCode.UNEXPECTED_ERROR)
+    return LegReport(leg=stored, result=ResultCode.SKIPPED_NOT_PENDING)
+
+
 def _session_matches_leg(session: AdapterSession, leg: Leg) -> bool:
     return session.account_ref == leg.account_ref and session.exchange_code == leg.exchange_code
 
 
 class Executor:
-    """Send PENDING opening legs. Never edits a leg except through apply_event."""
+    """Send PENDING opening and closing legs. Never edits a leg except through apply_event."""
 
     def __init__(
         self,
@@ -187,17 +226,24 @@ class Executor:
         clock: Clock,
         sleeper: Sleeper,
         config: ExecutorConfig | None = None,
+        presend_checker: PreSendChecker | None = None,
     ) -> None:
         self._repo = repo
         self._provider = provider
         self._clock = clock
         self._sleeper = sleeper
         self._config = config or ExecutorConfig()
+        self._presend_checker = presend_checker
 
     async def execute_stored_action(
         self, user_id: str, request_id: UUID
     ) -> ExecutionReport:
         record, action = await self._repo.get_action(user_id, request_id)
+        if record.kind is RequestType.CLOSE:
+            if self._presend_checker is None:
+                return self._kind_blocked_report(action)
+            specs = await self._repo.get_order_specs(user_id, request_id)
+            return await self._execute_close_action(user_id, action, specs)
         if record.kind is not RequestType.OPEN:
             return self._kind_blocked_report(action)
         specs = await self._repo.get_order_specs(user_id, request_id)
@@ -250,6 +296,43 @@ class Executor:
         )
         return ExecutionReport(legs=ordered, action_status=derive_action_status(rebuilt))
 
+    async def _execute_close_action(
+        self, user_id: str, action: Action, specs: Mapping[UUID, OrderSpec]
+    ) -> ExecutionReport:
+        reports: dict[UUID, LegReport] = {}
+        pending: list[Leg] = []
+        for leg in action.legs:
+            if leg.status is not LegStatus.PENDING:
+                reports[leg.leg_id] = LegReport(leg=leg, result=ResultCode.SKIPPED_NOT_PENDING)
+            else:
+                pending.append(leg)
+
+        async def run_one(leg: Leg) -> None:
+            try:
+                reports[leg.leg_id] = await self.send_close_leg(
+                    user_id, leg.leg_id, specs.get(leg.leg_id)
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
+                stored = await self._safe_leg(user_id, leg.leg_id, leg)
+                reports[leg.leg_id] = LegReport(
+                    leg=stored,
+                    result=_fallback_code(stored.status),
+                    error_class=type(exc).__name__,
+                )
+
+        if pending:
+            await asyncio.gather(*(run_one(leg) for leg in pending))
+
+        ordered = tuple(reports[leg.leg_id] for leg in action.legs)
+        rebuilt = Action(
+            request_id=action.request_id,
+            legs=tuple(item.leg for item in ordered),
+        )
+        return ExecutionReport(legs=ordered, action_status=derive_action_status(rebuilt))
+
     def _kind_blocked_report(self, action: Action) -> ExecutionReport:
         reports = tuple(
             LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED) for leg in action.legs
@@ -269,6 +352,8 @@ class Executor:
 
         blocked = await self._refuse_unless_open(user_id, leg)
         if blocked is not None:
+            if blocked.result is ResultCode.KIND_NOT_SUPPORTED:
+                return await self._maybe_send_close(user_id, leg)
             return blocked
 
         intent = plan.get(leg_id)
@@ -320,6 +405,210 @@ class Executor:
             logger.info("leg %s result %s", leg.leg_id, ResultCode.KIND_NOT_SUPPORTED.value)
             return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
         return None
+
+    async def _maybe_send_close(self, user_id: str, leg: Leg) -> LegReport:
+        """CLOSE without a checker stays KIND_NOT_SUPPORTED. With a checker, send the close."""
+        try:
+            record, _action = await self._repo.get_action(user_id, leg.request_id)
+        except (NotFound, StorageBusy, StorageIntegrityError) as exc:
+            logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
+            return LegReport(
+                leg=leg,
+                result=ResultCode.NOT_STARTED_STORAGE,
+                error_class=type(exc).__name__,
+            )
+        if record.kind is not RequestType.CLOSE or self._presend_checker is None:
+            return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
+        try:
+            spec = await self._repo.get_order_spec(user_id, leg.leg_id)
+        except NotFound:
+            return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
+        return await self.send_close_leg(user_id, leg.leg_id, spec)
+
+    async def send_close_leg(
+        self, user_id: str, leg_id: UUID, spec: OrderSpec | None
+    ) -> LegReport:
+        """Send one CLOSE leg. The stored spec quantity is used. Never None."""
+        leg = await self._repo.get_leg(user_id, leg_id)
+        if leg.status is not LegStatus.PENDING:
+            return LegReport(leg=leg, result=ResultCode.SKIPPED_NOT_PENDING)
+        if self._presend_checker is None:
+            logger.info("leg %s result %s", leg.leg_id, ResultCode.KIND_NOT_SUPPORTED.value)
+            return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
+        if spec is None or not _spec_matches_leg(spec, leg):
+            return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
+        if not spec.reduce_only or spec.max_slippage_bps is None:
+            return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
+
+        try:
+            session_cm = self._provider.open(user_id, leg.account_ref, leg.exchange_code)
+            adapter, session = await session_cm.__aenter__()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("leg %s error %s", leg_id, type(exc).__name__)
+            return LegReport(
+                leg=leg,
+                result=ResultCode.PROVIDER_UNAVAILABLE,
+                error_class=type(exc).__name__,
+            )
+
+        try:
+            if not _session_matches_leg(session, leg):
+                return LegReport(leg=leg, result=ResultCode.PROVIDER_UNAVAILABLE)
+            checked = await self._run_presend(user_id, leg, spec, adapter, session)
+            if checked is not None:
+                return checked
+            close_adapter = adapter  # runtime adapter must expose close_position
+            return await self._claim_and_close(
+                user_id, leg, spec, close_adapter, session
+            )
+        finally:
+            try:
+                await session_cm.__aexit__(None, None, None)
+            except Exception as exc:
+                logger.info("leg %s error %s", leg_id, type(exc).__name__)
+
+    async def _run_presend(
+        self,
+        user_id: str,
+        leg: Leg,
+        spec: OrderSpec,
+        adapter: object,
+        session: AdapterSession,
+    ) -> LegReport | None:
+        checker = self._presend_checker
+        if checker is None:
+            return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
+        try:
+            result = await checker.check(leg, spec, session, adapter)  # type: ignore[arg-type]
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
+            return LegReport(
+                leg=leg,
+                result=ResultCode.CHECK_UNAVAILABLE,
+                error_class=type(exc).__name__,
+            )
+        if result.ok:
+            return None
+        logger.info("leg %s result %s", leg.leg_id, result.reason_code)
+        if result.reason_code == CHECK_FAILED or not result.reason_code:
+            return LegReport(leg=leg, result=ResultCode.CHECK_UNAVAILABLE)
+        return await self._record_presend_refusal(user_id, leg, result.reason_code)
+
+    async def _record_presend_refusal(
+        self, user_id: str, leg: Leg, reason_code: str
+    ) -> LegReport:
+        event = PreflightFailed(sequence=leg.last_sequence + 1, reason=reason_code)
+        try:
+            stored = await self._repo.apply_event(
+                leg.leg_id, event, self._clock.now_ms()
+            )
+            logger.info("leg %s result %s", leg.leg_id, ResultCode.PRESEND_REFUSED.value)
+            return LegReport(leg=stored, result=ResultCode.PRESEND_REFUSED)
+        except EventConflict:
+            stored = await self._safe_leg(user_id, leg.leg_id, leg)
+            return _presend_conflict_report(stored)
+        except IllegalTransition:
+            stored = await self._safe_leg(user_id, leg.leg_id, leg)
+            return _presend_conflict_report(stored)
+        except (StorageBusy, StorageIntegrityError) as exc:
+            stored = await self._safe_leg(user_id, leg.leg_id, leg)
+            return LegReport(
+                leg=stored,
+                result=ResultCode.NOT_STARTED_STORAGE,
+                error_class=type(exc).__name__,
+            )
+
+    async def _claim_and_close(
+        self,
+        user_id: str,
+        leg: Leg,
+        spec: OrderSpec,
+        adapter: object,
+        session: AdapterSession,
+    ) -> LegReport:
+        claim_id = uuid4().hex
+        now = self._clock.now_ms()
+        attempt_no = len(leg.attempts) + 1
+        started = AttemptStarted(
+            sequence=leg.last_sequence + 1,
+            attempt_no=attempt_no,
+            not_before_lookup_ms=(
+                now + self._config.unclear_margin_ms + self._config.start_slack_ms
+            ),
+            claim_id=claim_id,
+        )
+        claimed = await self._commit_started(user_id, leg, started)
+        if isinstance(claimed, LegReport):
+            return claimed
+
+        if claimed.status is not LegStatus.SENDING or not claimed.attempts:
+            return await self._after_failed_claim(user_id, leg.leg_id)
+        last = claimed.attempts[-1]
+        if last.attempt_no != attempt_no:
+            return await self._after_failed_claim(user_id, leg.leg_id)
+
+        derived = derive_client_order_id(claimed.request_id, claimed.leg_id, last.attempt_no)
+        if derived != last.client_order_id:
+            raise RuntimeError("stored client_order_id is not the derived id")
+
+        logger.info(
+            "leg %s attempt %s event %s",
+            claimed.leg_id,
+            last.attempt_no,
+            "AttemptStarted",
+        )
+        if self._clock.now_ms() > now + self._config.start_slack_ms:
+            late = AdapterNotSent(
+                sequence=claimed.last_sequence + 1,
+                attempt_no=last.attempt_no,
+                reason="StartedTooLate",
+            )
+            recorded = await self._commit_outcome(claimed, late)
+            if recorded is None:
+                stored = await self._safe_leg(user_id, claimed.leg_id, claimed)
+                logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
+                return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
+            return LegReport(leg=recorded, result=ResultCode.NOT_SENT_RECORDED)
+        outcome = await self._close_once(adapter, session, spec, derived)
+        event = self._event_for_outcome(claimed, last.attempt_no, outcome)
+        recorded = await self._commit_outcome(claimed, event)
+        if recorded is None:
+            stored = await self._safe_leg(user_id, claimed.leg_id, claimed)
+            logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
+            return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
+        return LegReport(leg=recorded, result=_result_for_event(event))
+
+    async def _close_once(
+        self,
+        adapter: object,
+        session: AdapterSession,
+        spec: OrderSpec,
+        client_order_id: str,
+    ) -> ExchangeOrder | BaseException:
+        closer = adapter
+        try:
+            return await asyncio.wait_for(
+                closer.close_position(  # type: ignore[attr-defined]
+                    session,
+                    spec.instrument,
+                    spec.quantity,
+                    client_order_id,
+                    position_side=spec.position_side,
+                    max_slippage_bps=spec.max_slippage_bps,
+                ),
+                timeout=self._config.send_timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("close_position error %s", type(exc).__name__)
+            if isinstance(exc, UnknownOutcome):
+                return exc
+            return exc
 
     async def _claim_and_send(
         self,

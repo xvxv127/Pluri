@@ -7,7 +7,14 @@ from uuid import UUID
 
 from pydantic import model_validator
 
-from pluri_api.domain.enums import MarginMode, OrderSide, OrderType, RequestType, TimeInForce
+from pluri_api.domain.enums import (
+    MarginMode,
+    OrderSide,
+    OrderType,
+    PositionSide,
+    RequestType,
+    TimeInForce,
+)
 from pluri_api.domain.models import (
     DomainModel,
     Instrument,
@@ -40,6 +47,8 @@ class OrderSpec(DomainModel):
     take_profit: PositiveDecimal | None = None
     stop_loss: PositiveDecimal | None = None
     max_slippage_bps: PositiveInt | None = None
+    # Close specs store the snapshotted position side. OPEN specs leave this unset.
+    position_side: PositionSide | None = None
 
     @model_validator(mode="after")
     def limit_price_matches_order_type(self) -> "OrderSpec":
@@ -64,6 +73,7 @@ class OrderSpec(DomainModel):
     def to_intent(self, client_order_id: str) -> OrderIntent:
         payload = self.model_dump()
         payload.pop("spec_type", None)
+        payload.pop("position_side", None)
         payload["client_order_id"] = client_order_id
         return OrderIntent.model_validate(payload)
 
