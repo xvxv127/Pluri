@@ -1,6 +1,7 @@
 """Shared engine-repository contract. Importable by any implementation."""
 
 import asyncio
+from collections.abc import Callable
 from decimal import Decimal
 
 import pytest
@@ -40,6 +41,7 @@ from pluri_api.engine.models import (
 from pluri_api.engine.repository import (
     EngineRepository,
     EventConflict,
+    InjectedTestFailure,
     InvalidNewAction,
     LegIdConflict,
     NotFound,
@@ -53,6 +55,22 @@ FINGERPRINT = "fp-1"
 NOW = 1_000
 OTHER_REQUEST_ID = REQUEST_ID.__class__("44444444-4444-4444-4444-444444444444")
 UNKNOWN_LEG_ID = REQUEST_ID.__class__("55555555-5555-5555-5555-555555555555")
+
+
+class RepositoryHarness:
+    """One repository plus restart() over the same committed storage."""
+
+    def __init__(
+        self,
+        repository: EngineRepository,
+        restart: Callable[[], EngineRepository],
+    ) -> None:
+        self.repository = repository
+        self._restart = restart
+
+    def restart(self) -> EngineRepository:
+        self.repository = self._restart()
+        return self.repository
 
 
 def _action(*legs) -> Action:
@@ -105,7 +123,7 @@ async def check_same_request_id_for_two_users(repo: EngineRepository) -> None:
 async def check_create_atomicity(repo: EngineRepository) -> None:
     action = _action(pending_leg(), with_leg_id(pending_leg(), OTHER_LEG_ID))
     repo.arm_create_failure_on_leg(1)  # type: ignore[attr-defined]
-    with pytest.raises(RuntimeError, match="injected create failure"):
+    with pytest.raises(InjectedTestFailure, match="injected create failure"):
         await _create(repo, action)
     with pytest.raises(NotFound):
         await repo.get_action(USER, REQUEST_ID)
@@ -159,7 +177,7 @@ async def check_illegal_transition_stores_nothing(repo: EngineRepository) -> Non
 async def check_apply_atomicity_between_writes(repo: EngineRepository) -> None:
     await _create(repo)
     repo.arm_apply_failure_between_writes()  # type: ignore[attr-defined]
-    with pytest.raises(RuntimeError, match="injected apply failure"):
+    with pytest.raises(InjectedTestFailure, match="injected apply failure"):
         await repo.apply_event(
             LEG_ID,
             AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
@@ -420,6 +438,28 @@ async def check_recovery_returns_owner_for_two_users(repo: EngineRepository) -> 
     assert found[OTHER_LEG_ID].request_id == REQUEST_ID
 
 
+async def check_repeat_create_with_non_fresh_leg_is_refused(repo: EngineRepository) -> None:
+    await _create(repo)
+    before_record, before_action = await repo.get_action(USER, REQUEST_ID)
+    stale = pending_leg().model_copy(update={"version": 1})
+    with pytest.raises(InvalidNewAction) as caught:
+        await repo.create_action(
+            USER,
+            _action(stale),
+            RequestType.OPEN,
+            FINGERPRINT,
+            NOW,
+        )
+    assert caught.value.code == "invalid_new_action"
+    record, action = await repo.get_action(USER, REQUEST_ID)
+    assert record == before_record
+    assert action == before_action
+    stored = await repo.get_leg(USER, LEG_ID)
+    assert stored.status is LegStatus.PENDING
+    assert stored.version == 0
+    assert await repo.list_events(USER, LEG_ID) == []
+
+
 CONTRACT_CHECKS = (
     check_create_new_repeat_and_conflict,
     check_same_request_id_for_two_users,
@@ -440,6 +480,7 @@ CONTRACT_CHECKS = (
     check_create_refuses_non_fresh_legs,
     check_create_refuses_reused_leg_id,
     check_recovery_returns_owner_for_two_users,
+    check_repeat_create_with_non_fresh_leg_is_refused,
 )
 
 
@@ -515,7 +556,7 @@ def _event(kind: str, sequence: int, attempt_no: int, filled: Decimal, now_ms: i
     return ResendRequested(sequence=sequence, attempt_no=max(attempt_no, 1), now_ms=now_ms)
 
 
-def check_random_sequences_match_fold(repo_factory) -> None:
+def check_random_sequences_match_fold(repo_factory, max_examples: int = 100) -> None:
     @given(
         kinds=st.lists(st.sampled_from(_KINDS), min_size=1, max_size=12),
         fills=st.lists(
@@ -525,7 +566,7 @@ def check_random_sequences_match_fold(repo_factory) -> None:
         ),
         times=st.lists(st.integers(min_value=0, max_value=80), min_size=12, max_size=12),
     )
-    @settings(max_examples=100, deadline=None)
+    @settings(max_examples=max_examples, deadline=None)
     def _inner(kinds: list[str], fills: list[Decimal], times: list[int]) -> None:
         asyncio.run(_run_random(repo_factory, kinds, fills, times))
 

@@ -37,6 +37,26 @@ class LegIdConflict(TradingError):
     code = "leg_id_conflict"
 
 
+class StorageBusy(TradingError):
+    """retryable: database busy or unreachable. If it was raised while a commit
+    was in flight, the outcome of that commit is UNKNOWN; retrying the SAME
+    event is always safe because an identical duplicate of the last sequence
+    is a no-op that returns the stored leg.
+    """
+
+    code = "storage_busy"
+
+
+class StorageIntegrityError(TradingError):
+    """The store rejected a write or could not rebuild a stored row."""
+
+    code = "storage_integrity_error"
+
+
+class InjectedTestFailure(Exception):
+    """TEST ONLY. Raised by repository test hooks. Never used in production."""
+
+
 class EngineRepository(Protocol):
     """Storage boundary for engine actions, legs and events.
 

@@ -30,6 +30,7 @@ CREATE TABLE engine_legs (
     version bigint NOT NULL,
     last_sequence bigint NOT NULL,
     last_attempt_state text NULL,
+    position smallint NOT NULL,
     leg jsonb NOT NULL,
     initial_leg jsonb NOT NULL,
     CONSTRAINT engine_legs_action_fk
@@ -65,6 +66,8 @@ CREATE TABLE engine_legs (
         ),
     CONSTRAINT engine_legs_version_nonneg CHECK (version >= 0),
     CONSTRAINT engine_legs_last_sequence_nonneg CHECK (last_sequence >= 0),
+    CONSTRAINT engine_legs_position_nonneg CHECK (position >= 0),
+    CONSTRAINT engine_legs_action_position_key UNIQUE (user_id, request_id, position),
     -- Keys match leg_to_payload / Leg.model_dump(mode="json"). Missing keys fail.
     CONSTRAINT engine_legs_payload_status
         CHECK (leg ? 'status' AND leg->>'status' = status),
@@ -255,6 +258,7 @@ BEGIN
         OR NEW.request_id IS DISTINCT FROM OLD.request_id
         OR NEW.account_ref IS DISTINCT FROM OLD.account_ref
         OR NEW.exchange_code IS DISTINCT FROM OLD.exchange_code
+        OR NEW.position IS DISTINCT FROM OLD.position
         OR NEW.initial_leg IS DISTINCT FROM OLD.initial_leg
     THEN
         RAISE EXCEPTION 'engine_legs immutable columns cannot change';
