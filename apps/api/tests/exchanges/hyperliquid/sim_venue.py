@@ -154,6 +154,7 @@ class SimVenue:
     fills: list[SimFill] = field(default_factory=list)
     action_calls: int = 0
     processed_actions: int = 0
+    received_actions: list[object] = field(default_factory=list)
     info_calls: list[str] = field(default_factory=list)
     delay_started: asyncio.Event = field(default_factory=asyncio.Event)
     delay_release: asyncio.Event = field(default_factory=asyncio.Event)
@@ -360,6 +361,7 @@ class SimVenue:
     ) -> dict[str, object]:
         del signature
         self.action_calls += 1
+        self.received_actions.append(_clone(action))
         if self._delay and not self._delays_released:
             self._delay = False
             self.delay_started.set()

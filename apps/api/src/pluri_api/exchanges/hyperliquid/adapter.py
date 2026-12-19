@@ -182,6 +182,10 @@ _CANCEL_ORDER_WEIGHT = (
 _VALIDATE_WEIGHT = info_weight("userAbstraction") + info_weight("extraAgents")
 # Cold-cache set_leverage: meta 20 + action 1 + activeAssetData 20.
 _SET_LEVERAGE_WEIGHT = info_weight("meta") + 1 + info_weight("activeAssetData")
+# close_position reads positions, then places one reduce-only MARKET order.
+# Declared weight is the positions read plus the place_order worst case. VERIFY.
+_GET_POSITIONS_WEIGHT = info_weight("userAbstraction") + info_weight("clearinghouseState")
+_CLOSE_POSITION_WEIGHT = _PLACE_ORDER_WEIGHT + _GET_POSITIONS_WEIGHT
 # Conservative batch size. VERIFY the real venue limit.
 _CANCEL_ALL_BATCH = 50
 # Official open-order cap is 5,000. VERIFY that cancel_all never sees more.
@@ -732,9 +736,59 @@ class HyperliquidAdapter(ExchangeAdapter):
         quantity: Decimal | None,
         client_order_id: str,
         position_side: PositionSide | None = None,
+        max_slippage_bps: int | None = None,
     ) -> ExchangeOrder:
+        """Close one net position with a reduce-only MARKET order. Never retries.
+
+        quantity None means the full open size read at call time. A given
+        quantity must be positive, on the instrument size step, and no larger
+        than the open size. max_slippage_bps is required. A repeat of the same
+        client id is answered from the placement ledger with no positions read
+        and no second send. Testnet only.
+        """
         self._session(session)
-        raise NotSupported("close_position")
+        if not self._trading:
+            raise NotSupported("close_position")
+        if session.environment is ExchangeEnvironment.LIVE:
+            raise ValidationFailed("hyperliquid placement is testnet only")
+        if instrument.exchange_code != self.exchange_code:
+            raise ValidationFailed("instrument is not a hyperliquid instrument")
+        _agent_secret(session)
+        _cloid_of(client_order_id)
+        slippage = _close_slippage(max_slippage_bps)
+        if quantity is not None:
+            _close_quantity_shape(quantity, instrument)
+        replayed = await self._replay_close(
+            session,
+            instrument,
+            quantity,
+            client_order_id,
+            position_side,
+            slippage,
+        )
+        if replayed is not None:
+            return replayed
+        close_qty, order_side = await self._close_quantity_and_side(
+            session,
+            instrument,
+            quantity,
+            position_side,
+        )
+        intent = OrderIntent.model_validate(
+            {
+                "client_order_id": client_order_id,
+                "instrument": instrument,
+                "order_side": order_side,
+                "order_type": OrderType.MARKET,
+                "quantity": close_qty,
+                "limit_price": None,
+                "time_in_force": TimeInForce.IOC,
+                "reduce_only": True,
+                "leverage": None,
+                "max_slippage_bps": slippage,
+            }
+        )
+        return await self.place_order(session, intent)
 
     async def set_leverage(
         self,
@@ -797,6 +851,71 @@ class HyperliquidAdapter(ExchangeAdapter):
         if isinstance(now, bool) or not isinstance(now, int) or now < 0:
             raise ValidationFailed("hyperliquid placement clock is invalid")
         return now
+
+    async def _replay_close(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        quantity: Decimal | None,
+        client_order_id: str,
+        position_side: PositionSide | None,
+        slippage: int,
+    ) -> ExchangeOrder | None:
+        """Answer a known close id from the ledger. No positions read and no send."""
+        async with self._ledger_lock:
+            entry = self._ledger.get(session.account_ref, client_order_id)
+            inflight = self._inflight.get((session.account_ref, client_order_id))
+            if entry is None and (inflight is None or inflight.done()):
+                return None
+            fingerprint = None if entry is None else entry.fingerprint
+        if fingerprint is None:
+            raise ValidationFailed("hyperliquid placed order could not be read")
+        stored_side = OrderSide(fingerprint[1])
+        if position_side is PositionSide.LONG and stored_side is not OrderSide.SELL:
+            raise ValidationFailed("position_side does not match the open position")
+        if position_side is PositionSide.SHORT and stored_side is not OrderSide.BUY:
+            raise ValidationFailed("position_side does not match the open position")
+        close_qty = Decimal(fingerprint[3]) if quantity is None else quantity
+        intent = OrderIntent.model_validate(
+            {
+                "client_order_id": client_order_id,
+                "instrument": instrument,
+                "order_side": stored_side,
+                "order_type": OrderType.MARKET,
+                "quantity": close_qty,
+                "limit_price": None,
+                "time_in_force": TimeInForce.IOC,
+                "reduce_only": True,
+                "leverage": None,
+                "max_slippage_bps": slippage,
+            }
+        )
+        return await self.place_order(session, intent)
+
+    async def _close_quantity_and_side(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        quantity: Decimal | None,
+        position_side: PositionSide | None,
+    ) -> tuple[Decimal, OrderSide]:
+        positions = await self.get_positions(session)
+        matches = [
+            item
+            for item in positions
+            if item.instrument.canonical_symbol == instrument.canonical_symbol
+        ]
+        if len(matches) != 1:
+            raise ValidationFailed("no open position to close")
+        position = matches[0]
+        if position_side is not None and position_side is not position.side:
+            raise ValidationFailed("position_side does not match the open position")
+        if quantity is None:
+            close_qty = position.size
+        else:
+            close_qty = _close_quantity(quantity, instrument, position.size)
+        order_side = OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY
+        return close_qty, order_side
 
     def _validate_intent(self, intent: OrderIntent) -> Fingerprint:
         if not isinstance(intent, OrderIntent):
@@ -2038,6 +2157,34 @@ def _mid_price(raw: object, coin: str) -> Decimal:
     return mid
 
 
+def _close_slippage(max_slippage_bps: object) -> int:
+    if max_slippage_bps is None:
+        raise ValidationFailed("close_position requires max_slippage_bps")
+    if isinstance(max_slippage_bps, bool) or not isinstance(max_slippage_bps, int):
+        raise ValidationFailed("max_slippage_bps must be a whole number")
+    if max_slippage_bps < 1 or max_slippage_bps > 1000:
+        raise ValidationFailed("max_slippage_bps must be from 1 to 1000")
+    return max_slippage_bps
+
+
+def _close_quantity_shape(quantity: object, instrument: Instrument) -> Decimal:
+    if isinstance(quantity, bool) or not isinstance(quantity, Decimal):
+        raise ValidationFailed("close quantity must be a decimal")
+    if not quantity.is_finite() or quantity <= 0:
+        raise ValidationFailed("close quantity must be positive")
+    steps = quantity / instrument.lot_size
+    if steps != steps.to_integral_value():
+        raise ValidationFailed("close quantity is not on the instrument size step")
+    return quantity
+
+
+def _close_quantity(quantity: object, instrument: Instrument, open_size: Decimal) -> Decimal:
+    close_qty = _close_quantity_shape(quantity, instrument)
+    if close_qty > open_size:
+        raise ValidationFailed("close quantity is larger than the open position")
+    return close_qty
+
+
 def _fingerprint(intent: OrderIntent) -> Fingerprint:
     if intent.order_type is OrderType.MARKET:
         price = "" if intent.max_slippage_bps is None else f"slip:{intent.max_slippage_bps}"
@@ -2123,7 +2270,7 @@ def _trading_capabilities() -> ExchangeCapabilities:
             "supports_set_leverage": True,
             "supports_tp_sl": False,
             "supports_private_stream": False,
-            "supports_close_position": False,
+            "supports_close_position": True,
             "max_orders_per_batch": 1,
             "has_testnet": True,
             "market_order_style": MarketOrderStyle.IOC_LIMIT_WITH_SLIPPAGE,
@@ -2135,8 +2282,8 @@ def _trading_capabilities() -> ExchangeCapabilities:
             "max_open_orders_per_account": None,
             "matrix_reviewed_on": "2026-12-18",
             "notes": (
-                "Testnet limit and market placement, cancel by client id, and cancel_all. "
-                "set_leverage is cross only. TP/SL and close come later. "
+                "Testnet limit and market placement, cancel by client id, cancel_all, "
+                "and close_position. set_leverage is cross only. TP/SL comes later. "
                 "The $10 minimum is left to the exchange."
             ),
         }
@@ -2158,6 +2305,8 @@ def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
     cancel_all weight is the open-orders read, meta, and one action per
     batch of 50, each weighing 1 plus floor(batch length / 40). The declared
     worst case assumes the official 5,000 open-order cap. VERIFY.
+    close_position weight is the positions read plus the place_order worst
+    case. VERIFY.
     """
     weights = {
         "ping": info_weight("allMids"),
@@ -2178,6 +2327,7 @@ def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
         weights["place_order"] = _PLACE_ORDER_WEIGHT
         weights["cancel_order"] = _CANCEL_ORDER_WEIGHT
         weights["cancel_all"] = _CANCEL_ALL_WEIGHT
+        weights["close_position"] = _CLOSE_POSITION_WEIGHT
         weights["set_leverage"] = _SET_LEVERAGE_WEIGHT
         weights["validate_credentials"] = _VALIDATE_WEIGHT
     return RateLimitConfig(
