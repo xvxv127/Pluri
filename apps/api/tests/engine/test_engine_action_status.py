@@ -89,12 +89,20 @@ def test_every_terminal_status_pair_derives_action_status(
     result = derive_action_status(action)
     if left is LegStatus.FILLED and right is LegStatus.FILLED:
         assert result is ActionStatus.COMPLETED
-    elif left is LegStatus.FILLED or right is LegStatus.FILLED:
+    elif any(leg.filled_quantity > 0 for leg in action.legs):
         assert result is ActionStatus.COMPLETED_WITH_FAILURES
     else:
         assert result is ActionStatus.FAILED
 
 
-def test_cancelled_with_partial_fill_and_no_filled_leg_is_failed() -> None:
+def test_cancelled_with_partial_fill_and_no_filled_leg_is_completed_with_failures() -> None:
+    action = action_with(
+        leg_in(LegStatus.CANCELLED, filled="0.4"),
+        with_leg_id(leg_in(LegStatus.REJECTED), OTHER_LEG_ID),
+    )
+    assert derive_action_status(action) is ActionStatus.COMPLETED_WITH_FAILURES
+
+
+def test_only_cancelled_leg_with_partial_fill_is_completed_with_failures() -> None:
     action = action_with(leg_in(LegStatus.CANCELLED, filled="0.4"))
-    assert derive_action_status(action) is ActionStatus.FAILED
+    assert derive_action_status(action) is ActionStatus.COMPLETED_WITH_FAILURES

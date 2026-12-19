@@ -90,9 +90,9 @@ def derive_action_status(action: Action) -> ActionStatus:
     3. Any leg SENDING, UNCLEAR, OPEN or PARTIALLY_FILLED -> IN_PROGRESS.
     4. Any leg PENDING while another leg has left PENDING -> IN_PROGRESS.
     5. Every leg FILLED -> COMPLETED.
-    6. Every leg terminal, at least one FILLED, and at least one other
-       terminal outcome -> COMPLETED_WITH_FAILURES.
-    7. Every leg terminal and none FILLED -> FAILED.
+    6. Every leg terminal, at least one leg with filled_quantity > 0, and
+       not every leg FILLED -> COMPLETED_WITH_FAILURES.
+    7. Every leg terminal and no leg with filled_quantity > 0 -> FAILED.
 
     Terminal for this table: SKIPPED_INVALID, FILLED, REJECTED, NOT_PLACED,
     CANCELLED, FAILED_NOT_SENT. A later resend can move a FAILED or
@@ -110,7 +110,7 @@ def derive_action_status(action: Action) -> ActionStatus:
     if all(status is LegStatus.FILLED for status in statuses):
         return ActionStatus.COMPLETED
     if all(status in TERMINAL_STATUSES for status in statuses):
-        if any(status is LegStatus.FILLED for status in statuses):
+        if any(leg.filled_quantity > 0 for leg in action.legs):
             return ActionStatus.COMPLETED_WITH_FAILURES
         return ActionStatus.FAILED
     raise IllegalTransition("action status could not be derived")
@@ -128,9 +128,10 @@ def apply(leg: Leg, event: EngineEvent) -> Leg:
     """Return a new leg after one event, or raise IllegalTransition.
 
     A duplicate of the last applied sequence is an exact no-op. A LookupNotFound
-    before conclusive_after_ms is also an exact no-op and does not consume the
-    sequence, so the same lookup may be retried. Absorbing statuses keep their
-    status, fills and attempts.
+    before max(conclusive_after_ms, not_before_lookup_ms) is also an exact no-op
+    and does not consume the sequence, so the same lookup may be retried.
+    A late fill on FILLED or CANCELLED, or any order report on SKIPPED_INVALID
+    or for an unknown attempt, goes to NEEDS_REVIEW.
     """
     if not isinstance(event, EngineEvent):
         raise IllegalTransition("event type is not recognised")
@@ -192,18 +193,30 @@ def _is_contradiction(leg: Leg, event: EngineEvent) -> bool:
     if isinstance(event, _ORDER_REPORT_EVENTS) and event.filled_quantity > leg.quantity:
         return True
     if isinstance(event, _ORDER_REPORT_EVENTS):
-        attempt = _attempt_by_no(leg, event.attempt_no)
-        if attempt is not None and attempt.state in CONTRADICTION_ATTEMPT_STATES:
+        if leg.status is LegStatus.SKIPPED_INVALID:
             return True
+        attempt = _attempt_by_no(leg, event.attempt_no)
+        if attempt is None:
+            return True
+        if attempt.state in CONTRADICTION_ATTEMPT_STATES:
+            return True
+        if leg.status in {LegStatus.FILLED, LegStatus.CANCELLED}:
+            if event.filled_quantity != leg.filled_quantity:
+                return True
     return False
+
+
+def _lookup_ready_at(leg: Leg) -> int:
+    last = leg.attempts[-1]
+    conclusive = last.conclusive_after_ms
+    if conclusive is None:
+        raise IllegalTransition("UNCLEAR attempt is missing conclusive_after_ms")
+    return max(conclusive, last.not_before_lookup_ms)
 
 
 def _lookup_is_early(leg: Leg, event: LookupNotFound) -> bool:
     _require_unclear(leg, event.attempt_no)
-    conclusive = leg.attempts[-1].conclusive_after_ms
-    if conclusive is None:
-        raise IllegalTransition("UNCLEAR attempt is missing conclusive_after_ms")
-    return event.now_ms < conclusive
+    return event.now_ms < _lookup_ready_at(leg)
 
 
 def _preflight_failed(leg: Leg, event: PreflightFailed) -> Leg:
@@ -276,10 +289,7 @@ def _lookup_found(leg: Leg, event: LookupFound) -> Leg:
 
 def _lookup_not_found(leg: Leg, event: LookupNotFound) -> Leg:
     _require_unclear(leg, event.attempt_no)
-    conclusive = leg.attempts[-1].conclusive_after_ms
-    if conclusive is None:
-        raise IllegalTransition("UNCLEAR attempt is missing conclusive_after_ms")
-    if event.now_ms < conclusive:
+    if event.now_ms < _lookup_ready_at(leg):
         return leg
     attempts = _update_last(
         leg,

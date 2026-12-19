@@ -161,8 +161,16 @@ def test_random_event_sequences_keep_invariants(
             raise AssertionError(f"only IllegalTransition may be raised, got {exc!r}") from exc
         if previous_status is LegStatus.UNCLEAR and nxt.status is not LegStatus.UNCLEAR:
             assert kind in {"found", "not_found"}
-        if previous_status in _ABSORBING:
-            assert nxt.status is previous_status
+        if previous_status is LegStatus.NEEDS_REVIEW:
+            assert nxt.status is LegStatus.NEEDS_REVIEW
+        if previous_status in {
+            LegStatus.FILLED,
+            LegStatus.CANCELLED,
+            LegStatus.SKIPPED_INVALID,
+        }:
+            if nxt.status is not previous_status:
+                assert nxt.status is LegStatus.NEEDS_REVIEW
+                assert kind in {"placed", "found", "fill"}
         if nxt.status is not LegStatus.NEEDS_REVIEW:
             assert nxt.filled_quantity >= previous_fill or nxt.status is LegStatus.PENDING
         _invariants(nxt)

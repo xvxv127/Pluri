@@ -70,10 +70,28 @@ def _expected(status: LegStatus, event_type: type) -> LegStatus | str:
         if event_type is ResendRequested:
             return "illegal"
         return status
-    if status in {LegStatus.FILLED, LegStatus.CANCELLED, LegStatus.SKIPPED_INVALID}:
-        if event_type in {FillUpdate, CancelConfirmed, AdapterPlaced, LookupFound}:
+    if status is LegStatus.SKIPPED_INVALID:
+        if event_type in {FillUpdate, AdapterPlaced, LookupFound}:
+            return LegStatus.NEEDS_REVIEW
+        if event_type is CancelConfirmed:
             return status
         return "illegal"
+    if status is LegStatus.FILLED:
+        if event_type is FillUpdate:
+            return status
+        if event_type in {AdapterPlaced, LookupFound}:
+            return LegStatus.NEEDS_REVIEW
+        if event_type is CancelConfirmed:
+            return status
+        return "illegal"
+    if status is LegStatus.CANCELLED:
+        if event_type is FillUpdate:
+            return LegStatus.NEEDS_REVIEW
+        if event_type in {CancelConfirmed, AdapterPlaced, LookupFound}:
+            return status
+        return "illegal"
+    if status is LegStatus.PENDING and event_type in _CONTRADICTION_EVENTS:
+        return LegStatus.NEEDS_REVIEW
     if status in _CONTRADICTION_STATUSES and event_type in _CONTRADICTION_EVENTS:
         return LegStatus.NEEDS_REVIEW
     table: dict[tuple[LegStatus, type], LegStatus] = {
@@ -386,6 +404,157 @@ def test_can_send_and_can_resend_mirror_the_rules(status: LegStatus) -> None:
     if status in {LegStatus.UNCLEAR, LegStatus.SENDING}:
         assert can_send(leg) is False
         assert can_resend(leg) is False
+
+
+def test_late_higher_fill_on_filled_goes_to_needs_review() -> None:
+    filled = leg_in(LegStatus.FILLED)
+    result = apply(
+        filled,
+        FillUpdate(
+            sequence=next_seq(filled),
+            attempt_no=1,
+            order_status=OrderStatus.FILLED,
+            filled_quantity=Decimal("1"),
+            exchange_order_id=ORDER_ID,
+        ),
+    )
+    assert result.status is LegStatus.FILLED
+    late = apply(
+        filled,
+        AdapterPlaced(
+            sequence=next_seq(filled),
+            attempt_no=1,
+            order_status=OrderStatus.FILLED,
+            filled_quantity=Decimal("1"),
+            exchange_order_id=ORDER_ID,
+        ),
+    )
+    assert late.status is LegStatus.FILLED
+    cancelled = leg_in(LegStatus.CANCELLED, filled="0.4")
+    higher = apply(
+        cancelled,
+        LookupFound(
+            sequence=next_seq(cancelled),
+            attempt_no=1,
+            order_status=OrderStatus.PARTIALLY_FILLED,
+            filled_quantity=Decimal("0.6"),
+            exchange_order_id=ORDER_ID,
+        ),
+    )
+    assert higher.status is LegStatus.NEEDS_REVIEW
+    assert higher.filled_quantity == Decimal("0.4")
+
+
+def test_late_lower_fill_on_cancelled_goes_to_needs_review() -> None:
+    cancelled = leg_in(LegStatus.CANCELLED, filled="0.4")
+    result = apply(
+        cancelled,
+        FillUpdate(
+            sequence=next_seq(cancelled),
+            attempt_no=1,
+            order_status=OrderStatus.PARTIALLY_FILLED,
+            filled_quantity=Decimal("0.2"),
+            exchange_order_id=ORDER_ID,
+        ),
+    )
+    assert result.status is LegStatus.NEEDS_REVIEW
+    equal = apply(
+        cancelled,
+        FillUpdate(
+            sequence=next_seq(cancelled),
+            attempt_no=1,
+            order_status=OrderStatus.PARTIALLY_FILLED,
+            filled_quantity=Decimal("0.4"),
+            exchange_order_id=ORDER_ID,
+        ),
+    )
+    assert equal.status is LegStatus.CANCELLED
+
+
+def test_order_report_on_skipped_invalid_goes_to_needs_review() -> None:
+    skipped = leg_in(LegStatus.SKIPPED_INVALID)
+    for event in (
+        AdapterPlaced(
+            sequence=next_seq(skipped),
+            attempt_no=1,
+            order_status=OrderStatus.OPEN,
+            filled_quantity=Decimal("0"),
+            exchange_order_id=ORDER_ID,
+        ),
+        LookupFound(
+            sequence=next_seq(skipped),
+            attempt_no=1,
+            order_status=OrderStatus.OPEN,
+            filled_quantity=Decimal("0"),
+            exchange_order_id=ORDER_ID,
+        ),
+        FillUpdate(
+            sequence=next_seq(skipped),
+            attempt_no=1,
+            order_status=OrderStatus.OPEN,
+            filled_quantity=Decimal("0"),
+            exchange_order_id=ORDER_ID,
+        ),
+    ):
+        result = apply(skipped, event)
+        assert result.status is LegStatus.NEEDS_REVIEW
+
+
+def test_order_report_for_unknown_attempt_goes_to_needs_review() -> None:
+    opened = leg_in(LegStatus.OPEN)
+    result = apply(
+        opened,
+        FillUpdate(
+            sequence=next_seq(opened),
+            attempt_no=9,
+            order_status=OrderStatus.PARTIALLY_FILLED,
+            filled_quantity=Decimal("0.4"),
+            exchange_order_id=ORDER_ID,
+        ),
+    )
+    assert result.status is LegStatus.NEEDS_REVIEW
+
+
+def test_needs_review_stays_absorbing_after_late_fill() -> None:
+    review = leg_in(LegStatus.NEEDS_REVIEW)
+    result = apply(
+        review,
+        FillUpdate(
+            sequence=next_seq(review),
+            attempt_no=1,
+            order_status=OrderStatus.FILLED,
+            filled_quantity=Decimal("1"),
+            exchange_order_id=ORDER_ID,
+        ),
+    )
+    assert result.status is LegStatus.NEEDS_REVIEW
+
+
+def _unclear_with_times(not_before: int, conclusive: int):
+    started = apply(
+        pending_leg(),
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=not_before),
+    )
+    return apply(
+        started,
+        AdapterUnclear(sequence=2, attempt_no=1, conclusive_after_ms=conclusive),
+    )
+
+
+def test_lookup_not_found_waits_when_conclusive_is_before_not_before() -> None:
+    unclear = _unclear_with_times(not_before=300, conclusive=100)
+    early = apply(unclear, LookupNotFound(sequence=3, attempt_no=1, now_ms=200))
+    assert early is unclear
+    ready = apply(unclear, LookupNotFound(sequence=3, attempt_no=1, now_ms=300))
+    assert ready.status is LegStatus.NOT_PLACED
+
+
+def test_lookup_not_found_waits_when_conclusive_is_after_not_before() -> None:
+    unclear = _unclear_with_times(not_before=100, conclusive=400)
+    early = apply(unclear, LookupNotFound(sequence=3, attempt_no=1, now_ms=200))
+    assert early is unclear
+    ready = apply(unclear, LookupNotFound(sequence=3, attempt_no=1, now_ms=400))
+    assert ready.status is LegStatus.NOT_PLACED
 
 
 def test_quantities_remain_decimal() -> None:

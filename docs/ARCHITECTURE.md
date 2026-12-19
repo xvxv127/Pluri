@@ -91,17 +91,17 @@ State table:
 | SENDING | AdapterNotSent | FAILED_NOT_SENT |
 | SENDING | AdapterUnclear | UNCLEAR |
 | UNCLEAR | LookupFound | OPEN, PARTIALLY_FILLED, FILLED or CANCELLED |
-| UNCLEAR | LookupNotFound at or after conclusive_after_ms | NOT_PLACED |
-| UNCLEAR | LookupNotFound before conclusive_after_ms | unchanged |
+| UNCLEAR | LookupNotFound at or after max(conclusive_after_ms, not_before_lookup_ms) | NOT_PLACED |
+| UNCLEAR | LookupNotFound before that time | unchanged |
 | OPEN or PARTIALLY_FILLED | FillUpdate | OPEN, PARTIALLY_FILLED or FILLED, fills never decrease |
 | OPEN or PARTIALLY_FILLED | CancelConfirmed | CANCELLED, filled quantity kept |
 | REJECTED, NOT_PLACED or FAILED_NOT_SENT | ResendRequested then AttemptStarted | PENDING then SENDING, next attempt number |
 
-UNCLEAR is resolved only by lookup events. A lookup that finds nothing before `conclusive_after_ms` is not proof. Nothing else, including a resend or an adapter result, may move an UNCLEAR leg.
+UNCLEAR is resolved only by lookup events. A lookup that finds nothing before `max(conclusive_after_ms, not_before_lookup_ms)` is not proof. Nothing else, including a resend or an adapter result, may move an UNCLEAR leg.
 
-Contradictions go to NEEDS_REVIEW instead of being ignored: an order report for an attempt already marked NOT_PLACED, REJECTED or NOT_SENT; a fill above the leg quantity; a FillUpdate that lowers the filled quantity. NEEDS_REVIEW is absorbing until a later human resolve. FILLED, CANCELLED and SKIPPED_INVALID are absorbing.
+Contradictions go to NEEDS_REVIEW instead of being ignored: an order report for an attempt already marked NOT_PLACED, REJECTED or NOT_SENT; a fill above the leg quantity; an order report that lowers the filled quantity; a FillUpdate, AdapterPlaced or LookupFound on FILLED or CANCELLED whose filled quantity is greater than the recorded fill; any order report on SKIPPED_INVALID; any order report naming an attempt that does not exist. NEEDS_REVIEW is absorbing until a later human resolve. Equal or lower reports on FILLED or CANCELLED stay absorbed, except a lower filled quantity, which is a contradiction.
 
-ActionStatus is derived, never stored as truth: any NEEDS_REVIEW -> NEEDS_ATTENTION; all PENDING -> PENDING; any working leg, or PENDING mixed with a started leg -> IN_PROGRESS; all FILLED -> COMPLETED; all terminal with at least one FILLED -> COMPLETED_WITH_FAILURES; all terminal with none FILLED -> FAILED.
+ActionStatus is derived, never stored as truth: any NEEDS_REVIEW -> NEEDS_ATTENTION; all PENDING -> PENDING; any working leg, or PENDING mixed with a started leg -> IN_PROGRESS; all FILLED -> COMPLETED; all terminal with at least one leg whose filled_quantity is greater than zero, and not every leg FILLED -> COMPLETED_WITH_FAILURES; all terminal with no fill -> FAILED.
 
 Pluri client ids come from domain/ids.py derive_client_order_id(request_id, leg_id, attempt): 32 lowercase hex, mapped to the Hyperliquid cloid as "0x" plus that id. Attempt numbers are 1..n, so the first id uses attempt 1. A client order id identifies exactly one placement attempt and is never reused, not even after cancel. The attempt number must increase for every placement attempt, including a re-attempt after UNCLEAR. The attempt is saved BEFORE sending. After a restart the engine looks up the latest attempt's id before creating a new one. The attempt is never reset while an earlier attempt may have been sent.
 
