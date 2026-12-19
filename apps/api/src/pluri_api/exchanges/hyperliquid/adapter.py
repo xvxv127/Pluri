@@ -2,7 +2,8 @@
 
 The agent private key is never stored on the adapter. It arrives per call in
 session.secrets as a SecretStr under hl_testnet_agent_private_key.
-intent.leverage is not applied by place_order; the engine calls set_leverage first.
+When intent.leverage is set, place_order checks the venue leverage and refuses
+if it differs; the engine calls set_leverage first. set_leverage is cross only.
 A restart loses the in-process ledger, so the engine must look up the latest
 attempt before creating a new client id.
 
@@ -74,6 +75,7 @@ from pluri_api.exchanges.hyperliquid.account import (
     VenueOrderState,
     agent_seconds_left,
     parse_account_abstraction,
+    parse_active_asset_data,
     parse_extra_agents,
     parse_fills,
     parse_funding,
@@ -91,6 +93,7 @@ from pluri_api.exchanges.hyperliquid.exchange_responses import (
     Waiting,
     parse_cancel_response,
     parse_order_response,
+    parse_update_leverage_response,
     safe_exchange_text,
 )
 from pluri_api.exchanges.hyperliquid.info_client import HyperliquidNetwork, info_weight
@@ -112,6 +115,7 @@ from pluri_api.exchanges.hyperliquid.signing import (
     order_action,
     order_wire,
     sign_l1_action,
+    update_leverage_action,
 )
 from pluri_api.exchanges.rate_limits import RateLimitConfig, RateLimitPolicy
 from pluri_api.exchanges.session import AdapterSession
@@ -155,10 +159,16 @@ _AUTH = "hyperliquid signing wallet is not an approved agent"
 _OX_HEX = re.compile(r"(?i)0x[0-9a-f]+")
 _ID_USED = "client order id was already used"
 _ID_ABSENT = "client order id was already used and the order was never found"
-# Cold-cache placement: meta 20 + userAbstraction 20 + allMids 2 + action 1.
-# LIMIT skips allMids; MARKET uses it. The declared weight is the MARKET worst case.
-_PLACE_ORDER_WEIGHT = (
+# Cold-cache placement without leverage: meta 20 + userAbstraction 20 + allMids 2
+# + action 1 = 43. LIMIT skips allMids; MARKET uses it.
+# When intent.leverage is set, place_order also reads activeAssetData (weight 20).
+# The declared weight is the MARKET worst case with that extra read: 63.
+_PLACE_ORDER_WEIGHT_WITHOUT_LEVERAGE = (
     1 + info_weight("meta") + info_weight("userAbstraction") + info_weight("allMids")
+)
+_PLACE_ORDER_WEIGHT = _PLACE_ORDER_WEIGHT_WITHOUT_LEVERAGE + info_weight("activeAssetData")
+_LEVERAGE_DIFFERS = (
+    "hyperliquid venue leverage differs; call set_leverage first"
 )
 # Cold-cache cancel: meta 20 + action 1 + lookup userAbstraction 20 + orderStatus 2.
 _CANCEL_ORDER_WEIGHT = (
@@ -267,6 +277,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         self._ledger_lock = asyncio.Lock()
         self._inflight: dict[tuple[str, str], asyncio.Task[ExchangeOrder]] = {}
         self._cancel_tasks: set[asyncio.Task[ExchangeOrder]] = set()
+        self._leverage_tasks: set[asyncio.Task[None]] = set()
         self._account_ref: str | None = None
 
     @property
@@ -564,8 +575,9 @@ class HyperliquidAdapter(ExchangeAdapter):
         ]
 
     async def place_order(self, session: AdapterSession, intent: OrderIntent) -> ExchangeOrder:
-        """Place one LIMIT or MARKET order. Never retries. intent.leverage is not applied here.
+        """Place one LIMIT or MARKET order. Never retries.
 
+        When intent.leverage is set, a new client id first checks activeAssetData.
         The engine calls set_leverage first. A restart loses the in-process ledger,
         so the engine must look up the latest attempt before creating a new id.
         Repeat calls for an existing id are answered from the ledger before any
@@ -586,6 +598,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         if answered is not None:
             return answered
         perpetual, price = await self._placement_preflight(intent)
+        await self._require_matching_leverage(intent)
         placed = await self._answer_from_ledger(
             session,
             intent,
@@ -654,8 +667,27 @@ class HyperliquidAdapter(ExchangeAdapter):
         leverage: int,
         margin_mode: MarginMode,
     ) -> None:
+        """Set cross leverage for one instrument. Never retries. Isolated is not supported.
+
+        Return only after activeAssetData confirms the requested cross leverage.
+        An unclear result raises UnknownOutcome.
+        """
         self._session(session)
-        raise NotSupported("set_leverage")
+        if not self._trading:
+            raise NotSupported("set_leverage")
+        if session.environment is ExchangeEnvironment.LIVE:
+            raise ValidationFailed("hyperliquid placement is testnet only")
+        if instrument.exchange_code != self.exchange_code:
+            raise ValidationFailed("instrument is not a hyperliquid instrument")
+        if margin_mode is not MarginMode.CROSS:
+            raise NotSupported("set_leverage")
+        if isinstance(leverage, bool) or not isinstance(leverage, int) or leverage < 1:
+            raise ValidationFailed("leverage must be a positive whole number")
+        secret = _agent_secret(session)
+        task = asyncio.create_task(self._set_leverage_send(instrument, leverage, secret))
+        self._leverage_tasks.add(task)
+        task.add_done_callback(self._forget_leverage)
+        await asyncio.shield(task)
 
     async def set_tp_sl(
         self,
@@ -730,6 +762,30 @@ class HyperliquidAdapter(ExchangeAdapter):
         if intent.limit_price is None:
             raise ValidationFailed("a LIMIT order requires limit_price")
         return perpetual, intent.limit_price
+
+    async def _require_matching_leverage(self, intent: OrderIntent) -> None:
+        """For a new client id, refuse when venue leverage does not match the intent.
+
+        A failed info read is not a pass. ExchangeDown and RateLimited propagate.
+        A reply that cannot be parsed is ValidationFailed, like the other info reads.
+        """
+        if intent.leverage is None:
+            return
+        coin = intent.instrument.venue_symbol
+        parsed = self._parse(
+            "activeAssetData",
+            lambda raw: parse_active_asset_data(raw, coin),
+            await self._post("activeAssetData", user=self._master_address, coin=coin),
+        )
+        if (
+            parsed.leverage_mode is not LeverageType.CROSS
+            or parsed.leverage_value != intent.leverage
+        ):
+            raise ValidationFailed(
+                f"{_LEVERAGE_DIFFERS} "
+                f"(venue {parsed.leverage_value} {parsed.leverage_mode.value}, "
+                f"requested {intent.leverage})"
+            )
 
     async def _market_cap(
         self,
@@ -833,6 +889,72 @@ class HyperliquidAdapter(ExchangeAdapter):
         self._cancel_tasks.discard(task)
         if not task.cancelled():
             task.exception()
+
+    def _forget_leverage(self, task: asyncio.Task[None]) -> None:
+        self._leverage_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    async def _set_leverage_send(
+        self,
+        instrument: Instrument,
+        leverage: int,
+        secret: SecretStr,
+    ) -> None:
+        if self._skew is None or self._exchange is None or self._nonces is None:
+            raise ValidationFailed("hyperliquid trading dependencies must be supplied together")
+        perpetual = await self._universe_perpetual(instrument)
+        if leverage > perpetual.instrument.max_leverage:
+            raise ValidationFailed("leverage is above the instrument maximum")
+        await self._skew.ensure_within_limit()
+        expires_after = self._ms_now() + _EXPIRES_AFTER_MS
+        nonce = self._nonces.next(_agent_address(secret))
+        action = update_leverage_action(perpetual.asset_index, True, leverage)
+        signature = sign_l1_action(
+            secret,
+            action,
+            nonce,
+            self._network,
+            expires_after=expires_after,
+        )
+        conclusive = expires_after + _CONCLUSIVE_AFTER_MS
+        try:
+            raw = await self._exchange.post_action(action, nonce, signature, expires_after)
+        except asyncio.CancelledError:
+            raise
+        except ExchangeRejected as error:
+            raise _map_placement_rejection(error) from None
+        except ExchangeDown:
+            raise
+        except Exception:
+            raise UnknownOutcome(_UNKNOWN, conclusive) from None
+        try:
+            parse_update_leverage_response(raw)
+        except UnknownOutcome:
+            raise UnknownOutcome(_UNKNOWN, conclusive) from None
+        except Exception:
+            raise UnknownOutcome(_UNKNOWN, conclusive) from None
+        await self._confirm_leverage(instrument, leverage, conclusive)
+
+    async def _confirm_leverage(
+        self,
+        instrument: Instrument,
+        leverage: int,
+        conclusive: int,
+    ) -> None:
+        try:
+            raw = await self._info.post_info(
+                "activeAssetData",
+                user=self._master_address,
+                coin=instrument.venue_symbol,
+            )
+            parsed = parse_active_asset_data(raw, instrument.venue_symbol)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise UnknownOutcome(_UNKNOWN, conclusive) from None
+        if parsed.leverage_mode is not LeverageType.CROSS or parsed.leverage_value != leverage:
+            raise UnknownOutcome(_UNKNOWN, conclusive)
 
     def _credential_result(self, ok: bool, message: str) -> CredentialCheck:
         return CredentialCheck(
@@ -1563,7 +1685,7 @@ def _trading_capabilities() -> ExchangeCapabilities:
             "supports_client_order_id": True,
             "supports_order_lookup_by_client_id": True,
             "supports_cancel_all": False,
-            "supports_set_leverage": False,
+            "supports_set_leverage": True,
             "supports_tp_sl": False,
             "supports_private_stream": False,
             "supports_close_position": False,
@@ -1579,7 +1701,7 @@ def _trading_capabilities() -> ExchangeCapabilities:
             "matrix_reviewed_on": "2026-12-18",
             "notes": (
                 "Testnet limit and market placement and cancel by client id. "
-                "Leverage, TP/SL, close and cancel_all come later. "
+                "set_leverage is cross only. TP/SL, close and cancel_all come later. "
                 "The $10 minimum is left to the exchange."
             ),
         }
@@ -1589,9 +1711,10 @@ def _trading_capabilities() -> ExchangeCapabilities:
 def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
     """Declared budget from the matrix. The live bucket stays in the info client.
 
-    place_order weight 43 is the cold-cache MARKET worst case: meta 20,
-    userAbstraction 20, allMids 2, and the exchange action 1. LIMIT skips
-    allMids. A warm cache skips the cached info calls.
+    place_order weight 63 is the cold-cache MARKET worst case when
+    intent.leverage is set: meta 20, userAbstraction 20, allMids 2,
+    activeAssetData 20, and the exchange action 1. Orders without leverage
+    stay at 43. LIMIT skips allMids. A warm cache skips the cached info calls.
     cancel_order weight 43 is the cold-cache worst case: meta 20, action 1,
     then lookup userAbstraction 20 and orderStatus 2.
     validate_credentials weight 40 is userAbstraction 20 plus extraAgents 20.

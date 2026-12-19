@@ -148,6 +148,17 @@ def _cases() -> list[dict[str, object]]:
                     )
                 )
                 index += 1
+    cases.append(
+        _update_leverage_case(
+            index,
+            "testnet",
+            False,
+            True,
+            3,
+            True,
+            20,
+        )
+    )
     return cases
 
 
@@ -226,6 +237,36 @@ def _cancel_by_cloid_case(
         vault,
         expires,
         {"kind": "cancel_by_cloid", "cancels": cancels},
+        action,
+    )
+
+
+def _update_leverage_case(
+    index: int,
+    network: str,
+    vault: bool,
+    expires: bool,
+    asset_index: int,
+    is_cross: bool,
+    leverage: int,
+) -> dict[str, object]:
+    action = {
+        "type": "updateLeverage",
+        "asset": asset_index,
+        "isCross": is_cross,
+        "leverage": leverage,
+    }
+    return _signed_case(
+        index,
+        network,
+        vault,
+        expires,
+        {
+            "kind": "update_leverage",
+            "asset_index": asset_index,
+            "is_cross": is_cross,
+            "leverage": leverage,
+        },
         action,
     )
 

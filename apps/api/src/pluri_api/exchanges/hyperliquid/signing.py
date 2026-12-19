@@ -169,6 +169,18 @@ def cancel_action(cancels: Sequence[Mapping[str, object]]) -> dict[str, object]:
     return {"type": "cancel", "cancels": items}
 
 
+def update_leverage_action(asset_index: int, is_cross: bool, leverage: int) -> dict[str, object]:
+    """An updateLeverage action. Key order is type, asset, isCross, leverage."""
+    if isinstance(leverage, bool) or not isinstance(leverage, int) or leverage < 1:
+        raise ValidationFailed("leverage is invalid")
+    return {
+        "type": "updateLeverage",
+        "asset": _asset_index(asset_index),
+        "isCross": _flag(is_cross, "is_cross is invalid"),
+        "leverage": leverage,
+    }
+
+
 def cancel_by_cloid_action(cancels: Sequence[Mapping[str, object]]) -> dict[str, object]:
     """A cancel-by-client-id action. Each item has asset_index and client_id."""
     items: list[dict[str, object]] = []

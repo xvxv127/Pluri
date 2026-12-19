@@ -75,6 +75,15 @@ def parse_cancel_response(raw: object, expected_count: int) -> list[CancelOutcom
     return [_cancel_status(item) for item in statuses]
 
 
+def parse_update_leverage_response(raw: object) -> None:
+    """A clear updateLeverage success is status ok and response type default."""
+    if not isinstance(raw, dict) or raw.get("status") != "ok":
+        raise UnknownOutcome("hyperliquid exchange response could not be read")
+    response = raw.get("response")
+    if not isinstance(response, dict) or response.get("type") != "default":
+        raise UnknownOutcome("hyperliquid exchange response could not be read")
+
+
 def _statuses(raw: object, expected_type: str, expected_count: int) -> list[object]:
     if (
         isinstance(expected_count, bool)

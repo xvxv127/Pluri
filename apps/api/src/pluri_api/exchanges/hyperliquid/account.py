@@ -7,6 +7,7 @@ OTHER and UNKNOWN_OID are unresolved. Callers must never treat them as final.
 """
 
 import math
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
@@ -35,6 +36,15 @@ class PositionDirection(StrEnum):
 class LeverageType(StrEnum):
     CROSS = "cross"
     ISOLATED = "isolated"
+
+
+@dataclass(frozen=True)
+class ActiveAssetLeverage:
+    """Leverage read from activeAssetData. Other reply keys are ignored."""
+
+    coin: str
+    leverage_mode: LeverageType
+    leverage_value: int
 
 
 class VenueOrderState(StrEnum):
@@ -230,6 +240,35 @@ class UserFeeRates(DomainModel):
     maker: Decimal
     spot_taker: Decimal
     spot_maker: Decimal
+
+
+def parse_active_asset_data(raw: object, expected_coin: str) -> ActiveAssetLeverage:
+    """Read leverage from an activeAssetData reply.
+
+    The reply must be an object whose coin equals expected_coin and whose
+    leverage is {type in {cross, isolated}, value a whole number >= 1}.
+    Other keys are ignored: isolated replies may carry extra fields.
+    """
+    if not isinstance(expected_coin, str) or expected_coin == "":
+        raise ValidationFailed("activeAssetData: expected coin is invalid")
+    entry = _object(raw, "activeAssetData")
+    coin = _text(_required(entry, "coin", "activeAssetData"), "activeAssetData.coin")
+    if coin != expected_coin:
+        raise ValidationFailed("activeAssetData.coin: coin does not match")
+    leverage = _object(
+        _required(entry, "leverage", "activeAssetData"),
+        "activeAssetData.leverage",
+    )
+    mode = _leverage_type(
+        _required(leverage, "type", "activeAssetData.leverage"),
+        "activeAssetData.leverage.type",
+    )
+    value = _whole(
+        _required(leverage, "value", "activeAssetData.leverage"),
+        "activeAssetData.leverage.value",
+        minimum=1,
+    )
+    return ActiveAssetLeverage(coin=coin, leverage_mode=mode, leverage_value=value)
 
 
 def parse_account_abstraction(raw: object) -> AccountMode:

@@ -10,6 +10,8 @@ What it did: clock probe, credential check, BTC listing, balances, position and 
 
 What was confirmed: clock probe offsets were -440 ms and 11 ms. The exchange Date header has whole-second resolution, so the offset varies within about one second. `validate_credentials` was ok, and the agent was valid with 88 days left. BTC was listed. Equity was about 1000 USD. Account mode was unified. Recent fills were 2, and none had a cloid key; those were older fills made in the web app. The first run showed 1 position and 1 open order left over from earlier manual testing: an old resting BTC buy limit and a small ETH long. The open order was cancelled in the web app. The second run showed 0 open orders and 1 position, the ETH long, which does not block the later stages.
 
+A later stage 1 leverage probe on 2026-12-19 read activeAssetData for BTC. The reply keys were availableToTrade, coin, leverage, markPx, maxTradeSzs, user. leverage type was cross and leverage value was 20. No amounts from that reply are recorded here.
+
 What stays VERIFY for mainnet: every stage 1 read, including the clock Date header on mainnet.
 
 ## Stage 2, resting limit then cancel
@@ -50,4 +52,5 @@ What stays VERIFY for mainnet: both rejection texts, and the adapter mapping of 
 - That an agent key cannot withdraw.
 - Partial immediate-fill reply shape.
 - Reuse of a client id after cancel.
-- Leverage and margin mode were not exercised.
+- updateLeverage was not sent.
+- Mainnet leverage reads.
