@@ -12,20 +12,32 @@ from uuid import uuid4
 import pytest
 
 _URL = os.environ.get("PLURI_TEST_DATABASE_URL")
-pytestmark = pytest.mark.skipif(
-    not _URL,
-    reason=(
-        "PLURI_TEST_DATABASE_URL is not set; schema tests need the CI throwaway Postgres"
-    ),
-)
+_MIGRATION_HEADER = "-- Engine storage schema."
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-_MIGRATIONS = _REPO_ROOT / "supabase" / "migrations"
+
+def _migrations_dir() -> Path:
+    """Find supabase/migrations by walking up from this test file."""
+    start = Path(__file__).resolve()
+    tried: list[str] = []
+    for folder in (start.parent, *start.parents):
+        candidate = folder / "supabase" / "migrations"
+        tried.append(str(candidate))
+        if candidate.is_dir():
+            return candidate
+    raise AssertionError(
+        "supabase/migrations was not found. Tried: " + "; ".join(tried)
+    )
+
+
+def _engine_schema_files() -> list[Path]:
+    return sorted(_migrations_dir().glob("*_engine_schema.sql"))
 
 
 def _migration_sql() -> str:
-    files = sorted(_MIGRATIONS.glob("*_engine_schema.sql"))
+    files = _engine_schema_files()
     assert len(files) == 1, "exactly one engine schema migration is required"
+    # Read as UTF-8 text. Path handles Windows and Linux separators.
+    # Newlines are left as stored; Postgres accepts LF and CRLF.
     return files[0].read_text(encoding="utf-8")
 
 
@@ -38,8 +50,20 @@ def _url_for_database(url: str, database: str) -> str:
     return urlunparse(parsed._replace(path="/" + database))
 
 
+def test_migration_locator_finds_one_engine_schema_file() -> None:
+    files = _engine_schema_files()
+    assert len(files) == 1, "exactly one engine schema migration is required"
+    text = files[0].read_text(encoding="utf-8")
+    assert text.strip() != ""
+    assert text.startswith(_MIGRATION_HEADER)
+
+
 @pytest.fixture
 def db() -> Iterator[object]:
+    if not _URL:
+        pytest.skip(
+            "PLURI_TEST_DATABASE_URL is not set; schema tests need the CI throwaway Postgres"
+        )
     psycopg = _psycopg()
     database = "engine_test_" + uuid4().hex
     admin = psycopg.connect(_URL, autocommit=True)
@@ -47,6 +71,7 @@ def db() -> Iterator[object]:
     try:
         admin.execute(f'CREATE DATABASE "{database}"')
         conn = psycopg.connect(_url_for_database(_URL, database))
+        # No parameters: psycopg then sends the file as-is, including '%' and '?'.
         conn.execute(_migration_sql())
         conn.commit()
         yield conn
