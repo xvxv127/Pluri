@@ -19,6 +19,7 @@ from pluri_api.engine.models import (
     Leg,
     LookupFound,
     LookupNotFound,
+    LookupRejected,
     PreflightFailed,
     ResendRequested,
 )
@@ -255,6 +256,8 @@ def sample_event(leg: Leg, event_type: type) -> object:
         )
     if event_type is LookupNotFound:
         return LookupNotFound(sequence=sequence, attempt_no=attempt_no, now_ms=NOW_LATE)
+    if event_type is LookupRejected:
+        return LookupRejected(sequence=sequence, attempt_no=attempt_no, reason="no")
     if event_type is FillUpdate:
         if leg.status is LegStatus.PARTIALLY_FILLED:
             return FillUpdate(

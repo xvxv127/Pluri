@@ -235,6 +235,10 @@ class LookupNotFound(_AttemptEvent):
     now_ms: NonNegInt
 
 
+class LookupRejected(_AttemptEvent):
+    reason: Text
+
+
 class FillUpdate(_AttemptEvent):
     order_status: OrderStatus
     filled_quantity: NonNegativeDecimal
@@ -265,6 +269,7 @@ EngineEvent = (
     | AdapterUnclear
     | LookupFound
     | LookupNotFound
+    | LookupRejected
     | FillUpdate
     | CancelConfirmed
     | ResendRequested

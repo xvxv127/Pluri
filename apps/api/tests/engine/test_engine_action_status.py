@@ -2,7 +2,8 @@ import pytest
 from tests.engine.helpers import OTHER_LEG_ID, action_with, leg_in, pending_leg, with_leg_id
 
 from pluri_api.engine.enums import ActionStatus, LegStatus
-from pluri_api.engine.machine import derive_action_status
+from pluri_api.engine.machine import apply, derive_action_status
+from pluri_api.engine.models import LookupRejected
 
 
 def _pair(left: LegStatus, right: LegStatus):
@@ -106,3 +107,12 @@ def test_cancelled_with_partial_fill_and_no_filled_leg_is_completed_with_failure
 def test_only_cancelled_leg_with_partial_fill_is_completed_with_failures() -> None:
     action = action_with(leg_in(LegStatus.CANCELLED, filled="0.4"))
     assert derive_action_status(action) is ActionStatus.COMPLETED_WITH_FAILURES
+
+
+def test_lookup_rejected_leg_is_failed_without_fill() -> None:
+    unclear = leg_in(LegStatus.UNCLEAR)
+    rejected = apply(
+        unclear, LookupRejected(sequence=3, attempt_no=1, reason="RejectedOnLookup")
+    )
+    assert rejected.status is LegStatus.REJECTED
+    assert derive_action_status(action_with(rejected)) is ActionStatus.FAILED

@@ -22,6 +22,7 @@ from pluri_api.engine.models import (
     Leg,
     LookupFound,
     LookupNotFound,
+    LookupRejected,
     PreflightFailed,
     ResendRequested,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "LegStatus",
     "LookupFound",
     "LookupNotFound",
+    "LookupRejected",
     "PreflightFailed",
     "ResendRequested",
     "apply",

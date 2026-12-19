@@ -38,6 +38,7 @@ from pluri_api.engine.models import (
     FillUpdate,
     LookupFound,
     LookupNotFound,
+    LookupRejected,
     PreflightFailed,
     ResendRequested,
 )
@@ -789,6 +790,7 @@ _KINDS = (
     "unclear",
     "found",
     "not_found",
+    "lookup_rejected",
     "fill",
     "cancel",
     "resend",
@@ -840,6 +842,10 @@ def _event(kind: str, sequence: int, attempt_no: int, filled: Decimal, now_ms: i
         )
     if kind == "not_found":
         return LookupNotFound(sequence=sequence, attempt_no=max(attempt_no, 1), now_ms=now_ms)
+    if kind == "lookup_rejected":
+        return LookupRejected(
+            sequence=sequence, attempt_no=max(attempt_no, 1), reason="no"
+        )
     if kind == "fill":
         status = OrderStatus.OPEN if filled == 0 else OrderStatus.PARTIALLY_FILLED
         if filled == Decimal("1"):

@@ -12,6 +12,7 @@ from pluri_api.engine.models import (
     Leg,
     LookupFound,
     LookupNotFound,
+    LookupRejected,
     PreflightFailed,
     ResendRequested,
 )
@@ -26,6 +27,7 @@ _EVENT_TYPES: dict[str, type] = {
     "AdapterUnclear": AdapterUnclear,
     "LookupFound": LookupFound,
     "LookupNotFound": LookupNotFound,
+    "LookupRejected": LookupRejected,
     "FillUpdate": FillUpdate,
     "CancelConfirmed": CancelConfirmed,
     "ResendRequested": ResendRequested,
