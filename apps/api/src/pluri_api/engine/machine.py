@@ -21,6 +21,8 @@ from pluri_api.engine.models import (
     LookupNotFound,
     LookupRejected,
     ManualResolved,
+    OperationDone,
+    OperationNotApplied,
     PreflightFailed,
     ResendRequested,
     fill_matches_status,
@@ -32,6 +34,7 @@ ABSORBING_STATUSES = frozenset(
         LegStatus.CANCELLED,
         LegStatus.SKIPPED_INVALID,
         LegStatus.NEEDS_REVIEW,
+        LegStatus.DONE,
     }
 )
 RESENDABLE_STATUSES = frozenset(
@@ -56,6 +59,7 @@ TERMINAL_STATUSES = frozenset(
         LegStatus.NOT_PLACED,
         LegStatus.CANCELLED,
         LegStatus.FAILED_NOT_SENT,
+        LegStatus.DONE,
     }
 )
 _ORDER_REPORT_EVENTS = (AdapterPlaced, LookupFound, FillUpdate)
@@ -91,13 +95,15 @@ def derive_action_status(action: Action) -> ActionStatus:
     2. Every leg PENDING -> PENDING.
     3. Any leg SENDING, UNCLEAR, OPEN or PARTIALLY_FILLED -> IN_PROGRESS.
     4. Any leg PENDING while another leg has left PENDING -> IN_PROGRESS.
-    5. Every leg FILLED -> COMPLETED.
-    6. Every leg terminal, at least one leg with filled_quantity > 0, and
-       not every leg FILLED -> COMPLETED_WITH_FAILURES.
-    7. Every leg terminal and no leg with filled_quantity > 0 -> FAILED.
+    5. Every leg FILLED or DONE -> COMPLETED.
+    6. Every leg terminal, at least one successful leg or fill, and
+       not every leg successful -> COMPLETED_WITH_FAILURES.
+    7. Every leg terminal and no successful leg and no fill -> FAILED.
 
-    Terminal for this table: SKIPPED_INVALID, FILLED, REJECTED, NOT_PLACED,
-    CANCELLED, FAILED_NOT_SENT. A later resend can move a FAILED or
+    A successful leg is FILLED or DONE. DONE has no fill, so it is not
+    treated as a fill for the partial-fill rule. Terminal for this table:
+    SKIPPED_INVALID, FILLED, DONE, REJECTED, NOT_PLACED, CANCELLED,
+    FAILED_NOT_SENT. A later resend can move a FAILED or
     COMPLETED_WITH_FAILURES action back to IN_PROGRESS.
     """
     statuses = [leg.status for leg in action.legs]
@@ -109,10 +115,13 @@ def derive_action_status(action: Action) -> ActionStatus:
         return ActionStatus.IN_PROGRESS
     if any(status is LegStatus.PENDING for status in statuses):
         return ActionStatus.IN_PROGRESS
-    if all(status is LegStatus.FILLED for status in statuses):
+    if all(status in {LegStatus.FILLED, LegStatus.DONE} for status in statuses):
         return ActionStatus.COMPLETED
     if all(status in TERMINAL_STATUSES for status in statuses):
-        if any(leg.filled_quantity > 0 for leg in action.legs):
+        if any(
+            leg.status in {LegStatus.FILLED, LegStatus.DONE} or leg.filled_quantity > 0
+            for leg in action.legs
+        ):
             return ActionStatus.COMPLETED_WITH_FAILURES
         return ActionStatus.FAILED
     raise IllegalTransition("action status could not be derived")
@@ -189,6 +198,10 @@ def apply(leg: Leg, event: EngineEvent) -> Leg:
         return _fill_update(leg, event)
     if isinstance(event, CancelConfirmed):
         return _cancel_confirmed(leg, event)
+    if isinstance(event, OperationDone):
+        return _operation_done(leg, event)
+    if isinstance(event, OperationNotApplied):
+        return _operation_not_applied(leg, event)
     if isinstance(event, ResendRequested):
         return _resend_requested(leg, event)
     if isinstance(event, ManualResolved):
@@ -209,7 +222,7 @@ def _is_contradiction(leg: Leg, event: EngineEvent) -> bool:
             return True
         if attempt.state in CONTRADICTION_ATTEMPT_STATES:
             return True
-        if leg.status in {LegStatus.FILLED, LegStatus.CANCELLED}:
+        if leg.status in {LegStatus.FILLED, LegStatus.CANCELLED, LegStatus.DONE}:
             if event.filled_quantity != leg.filled_quantity:
                 return True
     return False
@@ -345,6 +358,51 @@ def _fill_update(leg: Leg, event: FillUpdate) -> Leg:
     )
 
 
+def _operation_done(leg: Leg, event: OperationDone) -> Leg:
+    """Mark a cancel, cancel-all or leverage attempt as confirmed.
+
+    The machine does not know the action kind. Callers must emit this only
+    for CANCEL, CANCEL_ALL and SET_LEVERAGE.
+    """
+    if not leg.attempts:
+        raise IllegalTransition("OperationDone requires an attempt")
+    last = leg.attempts[-1]
+    if last.state not in {AttemptState.SENDING, AttemptState.UNCLEAR}:
+        raise IllegalTransition("OperationDone requires a SENDING or UNCLEAR attempt")
+    if event.attempt_no != last.attempt_no:
+        raise IllegalTransition("OperationDone must name the last attempt")
+    if leg.status not in {LegStatus.SENDING, LegStatus.UNCLEAR}:
+        raise IllegalTransition("OperationDone is allowed only while SENDING or UNCLEAR")
+    if leg.filled_quantity != 0:
+        raise IllegalTransition("DONE requires filled_quantity of zero")
+    attempts = _update_last(
+        leg,
+        state=AttemptState.PLACED,
+        conclusive_after_ms=None,
+    )
+    return _commit(leg, event, status=LegStatus.DONE, attempts=attempts)
+
+
+def _operation_not_applied(leg: Leg, event: OperationNotApplied) -> Leg:
+    """Mark an unclear operation as not applied, so the leg may be sent again.
+
+    The machine does not know the action kind. Callers must emit this only
+    for CANCEL, CANCEL_ALL and SET_LEVERAGE.
+    """
+    if leg.status is not LegStatus.UNCLEAR:
+        raise IllegalTransition("OperationNotApplied is allowed only while UNCLEAR")
+    if not leg.attempts or leg.attempts[-1].state is not AttemptState.UNCLEAR:
+        raise IllegalTransition("OperationNotApplied requires an UNCLEAR attempt")
+    if event.attempt_no != leg.attempts[-1].attempt_no:
+        raise IllegalTransition("OperationNotApplied must name the last attempt")
+    attempts = _update_last(
+        leg,
+        state=AttemptState.NOT_PLACED,
+        conclusive_after_ms=None,
+    )
+    return _commit(leg, event, status=LegStatus.NOT_PLACED, attempts=attempts)
+
+
 def _cancel_confirmed(leg: Leg, event: CancelConfirmed) -> Leg:
     if leg.status not in {LegStatus.OPEN, LegStatus.PARTIALLY_FILLED}:
         raise IllegalTransition("CancelConfirmed is allowed only while the order is working")
@@ -382,6 +440,26 @@ def _manual_resolved(leg: Leg, event: ManualResolved) -> Leg:
             leg,
             event,
             status=LegStatus.FILLED,
+            filled_quantity=event.filled_quantity,
+            attempts=attempts,
+        )
+    if event.resolution is ManualResolution.OPERATION_DONE:
+        if event.filled_quantity != 0:
+            raise IllegalTransition("OPERATION_DONE requires filled_quantity of zero")
+        attempts = _update_last(
+            leg,
+            state=AttemptState.PLACED,
+            conclusive_after_ms=None,
+            exchange_order_id=(
+                event.exchange_order_id
+                if event.exchange_order_id is not None
+                else last.exchange_order_id
+            ),
+        )
+        return _commit(
+            leg,
+            event,
+            status=LegStatus.DONE,
             filled_quantity=event.filled_quantity,
             attempts=attempts,
         )

@@ -18,6 +18,8 @@ from pluri_api.engine.models import (
     LookupNotFound,
     LookupRejected,
     ManualResolved,
+    OperationDone,
+    OperationNotApplied,
     PreflightFailed,
     ResendRequested,
 )
@@ -58,6 +60,8 @@ _EVENTS = (
         exchange_order_id=ORDER_ID,
     ),
     CancelConfirmed(sequence=3, attempt_no=1),
+    OperationDone(sequence=2, attempt_no=1),
+    OperationNotApplied(sequence=3, attempt_no=1),
     ResendRequested(sequence=3, attempt_no=1, now_ms=2000),
     ManualResolved(
         sequence=4,
@@ -87,6 +91,15 @@ def test_every_event_type_round_trips(event) -> None:
 def test_unknown_event_type_raises() -> None:
     with pytest.raises(ValueError, match="unknown event type"):
         event_from_payload({"type": "NotAnEvent", "sequence": 1})
+
+
+def test_done_leg_round_trips() -> None:
+    done = leg_in(LegStatus.DONE)
+    payload = leg_to_payload(done)
+    restored = leg_from_payload(payload)
+    assert restored == done
+    assert restored.status is LegStatus.DONE
+    assert restored.filled_quantity == Decimal("0")
 
 
 def test_leg_with_attempts_round_trips() -> None:

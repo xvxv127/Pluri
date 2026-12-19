@@ -43,6 +43,7 @@ from pluri_api.engine.models import (
     LookupNotFound,
     LookupRejected,
     ManualResolved,
+    OperationDone,
     PreflightFailed,
     ResendRequested,
 )
@@ -416,6 +417,9 @@ async def _drive_leg(repo: EngineRepository, leg_id, status: LegStatus) -> None:
         await repo.apply_event(
             leg_id, AdapterNotSent(sequence=2, attempt_no=1, reason="connect"), NOW
         )
+        return
+    if status is LegStatus.DONE:
+        await repo.apply_event(leg_id, OperationDone(sequence=2, attempt_no=1), NOW)
         return
     if status is LegStatus.UNCLEAR:
         await repo.apply_event(

@@ -27,6 +27,8 @@ from pluri_api.engine.models import (
     LookupNotFound,
     LookupRejected,
     ManualResolved,
+    OperationDone,
+    OperationNotApplied,
     PreflightFailed,
     ResendRequested,
 )
@@ -203,6 +205,8 @@ def leg_in(status: LegStatus, *, filled: str | None = None) -> Leg:
         return apply(
             started, AdapterUnclear(sequence=2, attempt_no=1, conclusive_after_ms=CONCLUSIVE)
         )
+    if status is LegStatus.DONE:
+        return apply(started, OperationDone(sequence=2, attempt_no=1))
     if status is LegStatus.NOT_PLACED:
         unclear = leg_in(LegStatus.UNCLEAR)
         return apply(
@@ -332,6 +336,14 @@ def sample_event(leg: Leg, event_type: type) -> object:
                 filled_quantity=QUANTITY,
                 exchange_order_id=ORDER_ID,
             )
+        if leg.status is LegStatus.DONE:
+            return FillUpdate(
+                sequence=sequence,
+                attempt_no=attempt_no,
+                order_status=OrderStatus.OPEN,
+                filled_quantity=Decimal("0"),
+                exchange_order_id=ORDER_ID,
+            )
         return FillUpdate(
             sequence=sequence,
             attempt_no=attempt_no,
@@ -343,6 +355,10 @@ def sample_event(leg: Leg, event_type: type) -> object:
         return CancelConfirmed(sequence=sequence, attempt_no=attempt_no)
     if event_type is ResendRequested:
         return ResendRequested(sequence=sequence, attempt_no=attempt_no, now_ms=NOW_LATE)
+    if event_type is OperationDone:
+        return OperationDone(sequence=sequence, attempt_no=attempt_no)
+    if event_type is OperationNotApplied:
+        return OperationNotApplied(sequence=sequence, attempt_no=attempt_no)
     if event_type is ManualResolved:
         return ManualResolved(
             sequence=sequence,
