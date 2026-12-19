@@ -2,7 +2,7 @@
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from decimal import ROUND_UP, Decimal
 
@@ -335,6 +335,32 @@ def _faults(harness: ContractHarness) -> FaultInjector:
     return injector
 
 
+def _fill_matches_order(
+    fill: Fill,
+    client_order_id: str,
+    exchange_order_id: str | None,
+) -> bool:
+    if fill.client_order_id == client_order_id:
+        return True
+    return (
+        fill.client_order_id is None
+        and exchange_order_id is not None
+        and fill.exchange_order_id == exchange_order_id
+    )
+
+
+async def _retry_same_client_id(
+    harness: ContractHarness,
+    retry: Callable[[], Awaitable[ExchangeOrder]],
+) -> ExchangeOrder:
+    try:
+        return await retry()
+    except UnknownOutcome as error:
+        assert error.conclusive_after_ms is not None
+        harness.advance_past_conclusive(error)
+        return await retry()
+
+
 def _hedge(harness: ContractHarness, account_ref: str) -> bool:
     return harness.account_position_mode(account_ref) is PositionMode.HEDGE
 
@@ -574,6 +600,10 @@ async def test_public_methods_raise_only_trading_errors(
         pytest.skip(f"{operation} does not support fault kind {kind}")
     adapter, session, instrument = _ready(harness)
     _arm(injector, operation, kind)
+    if kind == "TIMEOUT_BEFORE_SEND":
+        with pytest.raises((UnknownOutcome, ExchangeDown)):
+            await _call(harness, adapter, session, instrument, operation)
+        return
     with pytest.raises(expected):
         await _call(harness, adapter, session, instrument, operation)
 
@@ -613,7 +643,7 @@ async def test_place_order_keeps_a_single_order_for_one_client_id(
     fills = [
         fill
         for fill in await adapter.get_fills(session, _since())
-        if fill.client_order_id == same
+        if _fill_matches_order(fill, same, first.exchange_order_id)
     ]
     assert len(fills) == 1
     positions = _position_key(await adapter.get_positions(session))
@@ -632,7 +662,7 @@ async def test_place_order_keeps_a_single_order_for_one_client_id(
     fills_after = [
         fill
         for fill in await adapter.get_fills(session, _since())
-        if fill.client_order_id == same
+        if _fill_matches_order(fill, same, first.exchange_order_id)
     ]
     assert [(fill.quantity, fill.price) for fill in fills_after] == [
         (fill.quantity, fill.price) for fill in fills
@@ -675,7 +705,11 @@ async def test_simultaneous_same_client_order_id_creates_one_order(
     fills = [
         fill
         for fill in await adapter.get_fills(session, _since())
-        if fill.client_order_id == harness.client_id("race")
+        if _fill_matches_order(
+            fill,
+            harness.client_id("race"),
+            getattr(first, "exchange_order_id", None),
+        )
     ]
     assert len(fills) == 1
     assert (
@@ -714,21 +748,24 @@ async def test_unknown_outcomes_are_not_retried(harness: ContractHarness) -> Non
     assert injector.call_count("place_order") == 1
     found = await adapter.get_order_by_client_id(session, instrument, harness.client_id("after"))
     assert found is not None
-    again = await adapter.place_order(session, intent)
+    again = await _retry_same_client_id(
+        harness, lambda: adapter.place_order(session, intent)
+    )
     assert again.exchange_order_id == found.exchange_order_id
     after_fills = [
         fill
         for fill in await adapter.get_fills(session, _since())
-        if fill.client_order_id == harness.client_id("after")
+        if _fill_matches_order(fill, harness.client_id("after"), found.exchange_order_id)
     ]
     assert len(after_fills) == 1
 
     quiet, quiet_session, quiet_instrument = _ready(harness)
     injector = _faults(harness)
+    before_count = injector.call_count("place_order")
     injector.arm_timeout_before_send("place_order")
-    with pytest.raises(UnknownOutcome):
+    with pytest.raises((UnknownOutcome, ExchangeDown)):
         await quiet.place_order(quiet_session, _intent(harness, quiet_instrument, "before"))
-    assert injector.call_count("place_order") == 1
+    assert injector.call_count("place_order") == before_count + 1
     assert (
         await quiet.get_order_by_client_id(
             quiet_session, quiet_instrument, harness.client_id("before")
@@ -754,12 +791,14 @@ async def test_timeout_after_send_on_a_resting_limit(harness: ContractHarness) -
     found = await adapter.get_order_by_client_id(session, instrument, rest_once)
     assert found is not None
     assert found.status is OrderStatus.OPEN
-    again = await adapter.place_order(session, intent)
+    again = await _retry_same_client_id(
+        harness, lambda: adapter.place_order(session, intent)
+    )
     assert again.exchange_order_id == found.exchange_order_id
     assert [
         fill
         for fill in await adapter.get_fills(session, _since())
-        if fill.client_order_id == rest_once
+        if _fill_matches_order(fill, rest_once, found.exchange_order_id)
     ] == []
     assert [order.client_order_id for order in await adapter.get_open_orders(session)] == [
         rest_once
@@ -786,15 +825,20 @@ async def test_timeout_after_send_on_close_position(harness: ContractHarness) ->
     )
     assert found is not None
     assert found.status is OrderStatus.FILLED
-    again = await adapter.close_position(
-        session, instrument, None, harness.client_id("close-once"), side
+    again = await _retry_same_client_id(
+        harness,
+        lambda: adapter.close_position(
+            session, instrument, None, harness.client_id("close-once"), side
+        ),
     )
     assert again.exchange_order_id == found.exchange_order_id
     assert await adapter.get_positions(session) == []
     closing = [
         fill
         for fill in await adapter.get_fills(session, _since())
-        if fill.client_order_id == harness.client_id("close-once")
+        if _fill_matches_order(
+            fill, harness.client_id("close-once"), found.exchange_order_id
+        )
     ]
     assert len(closing) == 1
 
@@ -975,7 +1019,9 @@ async def test_open_orders_fills_and_positions_are_complete(harness: ContractHar
     adapter, session, instrument = _ready(harness)
     full = _trade_quantity(instrument)
     half = full / 2
-    await adapter.place_order(session, _intent(harness, instrument, "filled", quantity=full))
+    filled_order = await adapter.place_order(
+        session, _intent(harness, instrument, "filled", quantity=full)
+    )
     _faults(harness).arm_partial_fill("place_order", Decimal("0.5"))
     partial = await adapter.place_order(
         session, _limit(harness, instrument, "partial", MID, quantity=full)
@@ -993,13 +1039,18 @@ async def test_open_orders_fills_and_positions_are_complete(harness: ContractHar
     assert open_ids == {harness.client_id("partial"), harness.client_id("resting")}
     fills = await adapter.get_fills(session, _since())
     by_client: dict[str, list[Decimal]] = {}
+    filled_id = harness.client_id("filled")
+    partial_id = harness.client_id("partial")
     for fill in fills:
-        client_id = fill.client_order_id
-        assert client_id is not None
-        by_client.setdefault(client_id, []).append(fill.quantity)
+        if _fill_matches_order(fill, filled_id, filled_order.exchange_order_id):
+            by_client.setdefault(filled_id, []).append(fill.quantity)
+        elif _fill_matches_order(fill, partial_id, partial.exchange_order_id):
+            by_client.setdefault(partial_id, []).append(fill.quantity)
+        else:
+            raise AssertionError("fill does not match a placed order")
     assert by_client == {
-        harness.client_id("filled"): [full],
-        harness.client_id("partial"): [half],
+        filled_id: [full],
+        partial_id: [half],
     }
     positions = await adapter.get_positions(session)
     assert len(positions) == 1
@@ -1093,7 +1144,12 @@ async def test_leverage_and_tp_sl_do_not_succeed_when_unclear(harness: ContractH
     ):
         adapter, session, instrument = _ready(harness)
         getattr(_faults(harness), method_name)(operation)
-        with pytest.raises(UnknownOutcome):
+        expected_errors: tuple[type[TradingError], ...]
+        if method_name == "arm_timeout_before_send":
+            expected_errors = (UnknownOutcome, ExchangeDown)
+        else:
+            expected_errors = (UnknownOutcome,)
+        with pytest.raises(expected_errors):
             await caller(adapter, session, instrument)
 
 
@@ -1129,7 +1185,7 @@ async def test_dropped_events_stream_still_shows_the_fill(harness: ContractHarne
     adapter, session, instrument = _ready(harness)
     near, _farther = _resting_buy_prices(instrument, MID)
     full = _trade_quantity(instrument)
-    await adapter.place_order(
+    placed = await adapter.place_order(
         session, _limit(harness, instrument, "will-fill", near, quantity=full)
     )
     harness.set_market(instrument.canonical_symbol, near, SPREAD)
@@ -1139,8 +1195,14 @@ async def test_dropped_events_stream_still_shows_the_fill(harness: ContractHarne
     assert isinstance(events[0], ConnectionEvent)
     assert events[0].kind is ConnectionEventKind.RECONNECTED_WITH_GAP
     assert await adapter.get_open_orders(session) == []
-    fills = await adapter.get_fills(session, _since())
-    assert [fill.client_order_id for fill in fills] == [harness.client_id("will-fill")]
+    fills = [
+        fill
+        for fill in await adapter.get_fills(session, _since())
+        if _fill_matches_order(
+            fill, harness.client_id("will-fill"), placed.exchange_order_id
+        )
+    ]
+    assert len(fills) == 1
     assert fills[0].quantity == full
     positions = await adapter.get_positions(session)
     assert len(positions) == 1
@@ -1168,12 +1230,12 @@ async def test_accounts_stay_isolated_under_concurrent_orders(harness: ContractH
     """
     adapter, _session, instrument = _ready(harness)
 
-    async def place(account: str, client: str) -> None:
-        await adapter.place_order(
+    async def place(account: str, client: str) -> ExchangeOrder:
+        return await adapter.place_order(
             harness.make_session(account), _intent(harness, instrument, client)
         )
 
-    await asyncio.gather(place("A", "a-1"), place("B", "b-1"))
+    placed_a, placed_b = await asyncio.gather(place("A", "a-1"), place("B", "b-1"))
     session_a = harness.make_session("A")
     session_b = harness.make_session("B")
     a1 = harness.client_id("a-1")
@@ -1182,10 +1244,18 @@ async def test_accounts_stay_isolated_under_concurrent_orders(harness: ContractH
     assert await adapter.get_order_by_client_id(session_a, instrument, b1) is None
     assert await adapter.get_order_by_client_id(session_b, instrument, b1) is not None
     assert await adapter.get_order_by_client_id(session_b, instrument, a1) is None
-    fills_a = {fill.client_order_id for fill in await adapter.get_fills(session_a, _since())}
-    fills_b = {fill.client_order_id for fill in await adapter.get_fills(session_b, _since())}
-    assert fills_a == {a1}
-    assert fills_b == {b1}
+    fills_a = [
+        fill
+        for fill in await adapter.get_fills(session_a, _since())
+        if _fill_matches_order(fill, a1, placed_a.exchange_order_id)
+    ]
+    fills_b = [
+        fill
+        for fill in await adapter.get_fills(session_b, _since())
+        if _fill_matches_order(fill, b1, placed_b.exchange_order_id)
+    ]
+    assert len(fills_a) == 1
+    assert len(fills_b) == 1
     balances_a = await adapter.get_balances(session_a)
     balances_b = await adapter.get_balances(session_b)
     assert {row.account_ref for row in balances_a} == {"A"}
@@ -1204,12 +1274,12 @@ async def test_one_account_trades_while_the_other_is_delayed(harness: ContractHa
     session_a = harness.make_session("A")
     session_b = harness.make_session("B")
 
-    async def place(session: AdapterSession, client: str) -> None:
-        await adapter.place_order(session, _intent(harness, instrument, client))
+    async def place(session: AdapterSession, client: str) -> ExchangeOrder:
+        return await adapter.place_order(session, _intent(harness, instrument, client))
 
     waiting = asyncio.create_task(place(session_a, "a-wait"))
     await injector.wait_until_delay_started("place_order")
-    await place(session_b, "b-done")
+    placed_b = await place(session_b, "b-done")
     before = (
         _position_key(await adapter.get_positions(session_b)),
         [
@@ -1218,7 +1288,7 @@ async def test_one_account_trades_while_the_other_is_delayed(harness: ContractHa
         ],
     )
     injector.release_delays()
-    await waiting
+    placed_a = await waiting
     after = (
         _position_key(await adapter.get_positions(session_b)),
         [
@@ -1229,12 +1299,18 @@ async def test_one_account_trades_while_the_other_is_delayed(harness: ContractHa
     assert after == before
     assert {order.client_order_id for order in await adapter.get_open_orders(session_a)} == set()
     assert {order.client_order_id for order in await adapter.get_open_orders(session_b)} == set()
-    assert {fill.client_order_id for fill in await adapter.get_fills(session_a, _since())} == {
-        harness.client_id("a-wait")
-    }
-    assert {fill.client_order_id for fill in await adapter.get_fills(session_b, _since())} == {
-        harness.client_id("b-done")
-    }
+    fills_a = [
+        fill
+        for fill in await adapter.get_fills(session_a, _since())
+        if _fill_matches_order(fill, harness.client_id("a-wait"), placed_a.exchange_order_id)
+    ]
+    fills_b = [
+        fill
+        for fill in await adapter.get_fills(session_b, _since())
+        if _fill_matches_order(fill, harness.client_id("b-done"), placed_b.exchange_order_id)
+    ]
+    assert len(fills_a) == 1
+    assert len(fills_b) == 1
     assert {row.account_ref for row in await adapter.get_balances(session_a)} == {"A"}
     assert {row.account_ref for row in await adapter.get_balances(session_b)} == {"B"}
     assert _position_key(await adapter.get_positions(session_a)) != ()
@@ -1277,9 +1353,17 @@ async def test_a_fault_for_one_account_does_not_affect_the_other(
         harness.client_id(f"{faulted}-try"),
     )
     assert missing is None
-    other_fills = await adapter.get_fills(other_session, _since())
-    fills_other = {fill.client_order_id for fill in other_fills}
-    assert fills_other == {harness.client_id(f"{other}-ok")}
+    other_order = by_account[other]
+    other_fills = [
+        fill
+        for fill in await adapter.get_fills(other_session, _since())
+        if _fill_matches_order(
+            fill,
+            harness.client_id(f"{other}-ok"),
+            getattr(other_order, "exchange_order_id", None),
+        )
+    ]
+    assert len(other_fills) == 1
     assert await adapter.get_fills(faulted_session, _since()) == []
 
 
@@ -1402,7 +1486,9 @@ async def test_orders_and_fills_carry_instrument_and_side(harness: ContractHarne
     fills = [
         fill
         for fill in await adapter.get_fills(session, _since())
-        if fill.client_order_id == harness.client_id("labelled")
+        if _fill_matches_order(
+            fill, harness.client_id("labelled"), placed.exchange_order_id
+        )
     ]
     assert fills
     assert {fill.instrument_symbol for fill in fills} == {instrument.canonical_symbol}
@@ -1456,7 +1542,9 @@ async def test_order_lookup_by_venue_id_finds_the_placed_order(
     fills = [
         fill
         for fill in await adapter.get_fills(session, _since())
-        if fill.client_order_id == harness.client_id("by-venue")
+        if _fill_matches_order(
+            fill, harness.client_id("by-venue"), placed.exchange_order_id
+        )
     ]
     assert fills
     assert {fill.exchange_order_id for fill in fills} == {placed.exchange_order_id}

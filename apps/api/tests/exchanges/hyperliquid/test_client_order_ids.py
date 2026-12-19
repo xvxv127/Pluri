@@ -106,6 +106,17 @@ def _fixture_adapter(info: FixtureInfo | None = None) -> tuple[HyperliquidAdapte
     return adapter, client
 
 
+async def test_open_orders_return_the_client_id_of_an_order_placed_here() -> None:
+    adapter, _venue = _sim()
+    session = _session()
+    placed = await adapter.place_order(session, _limit())
+    assert placed.exchange_order_id is not None
+    open_orders = await adapter.get_open_orders(session)
+    assert len(open_orders) == 1
+    assert open_orders[0].client_order_id == _CLIENT_ID
+    assert open_orders[0].exchange_order_id == placed.exchange_order_id
+
+
 async def test_venue_id_lookup_returns_the_client_id_of_an_order_placed_here() -> None:
     adapter, _venue = _sim()
     session = _session()

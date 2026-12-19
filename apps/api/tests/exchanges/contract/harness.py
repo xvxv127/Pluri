@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Protocol
 
 from pluri_api.domain.enums import PositionMode
+from pluri_api.domain.errors import UnknownOutcome
 from pluri_api.domain.models import Instrument
 from pluri_api.exchanges.base import ExchangeAdapter
 from pluri_api.exchanges.session import AdapterSession
@@ -120,3 +121,11 @@ class ContractHarness(Protocol):
     @property
     def fault_injector(self) -> FaultInjector | None:
         """None when this adapter cannot simulate faults. Tests that need it skip."""
+
+    def advance_past_conclusive(self, error: UnknownOutcome) -> None:
+        """Move the harness clock to error.conclusive_after_ms when that helps a retry.
+
+        Default harnesses do nothing. A harness whose adapter waits for a
+        conclusive time may advance its clock so a later lookup can finish.
+        """
+        return None

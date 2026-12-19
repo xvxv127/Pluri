@@ -7,6 +7,7 @@ from pydantic import SecretStr
 from tests.exchanges.hyperliquid.fixture_info import FixtureInfo
 
 from pluri_api.domain.enums import ExchangeEnvironment, PositionMode
+from pluri_api.domain.errors import UnknownOutcome
 from pluri_api.domain.models import Instrument
 from pluri_api.exchanges.base import ExchangeAdapter
 from pluri_api.exchanges.hyperliquid.adapter import HyperliquidAdapter
@@ -69,6 +70,9 @@ class HyperliquidReadHarness:
         Hyperliquid client ids in this suite are 32 lowercase hex characters.
         """
         return hashlib.sha256(label.encode()).hexdigest()[:32]
+
+    def advance_past_conclusive(self, error: UnknownOutcome) -> None:
+        del error
 
     @property
     def fault_injector(self):

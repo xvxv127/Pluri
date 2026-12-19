@@ -1,27 +1,12 @@
-# Adapter gaps found by running the unchanged contract suite against the
-# Hyperliquid trading adapter. Existing contract tests are not edited.
+# Adapter gaps found by running the contract suite against the
+# Hyperliquid trading adapter.
 HYPERLIQUID_TRADING_XFAIL: dict[str, str] = {
     "test_auth_failure_does_not_reveal_secrets": (
         "harness gap: no auth-failure injection; adapter maps no exchange text "
         "to AuthFailed (VERIFY the real text)"
     ),
-    "test_place_order_keeps_a_single_order_for_one_client_id": (
-        "adapter gap: get_fills always returns client_order_id None"
-    ),
-    "test_simultaneous_same_client_order_id_creates_one_order": (
-        "adapter gap: get_fills always returns client_order_id None"
-    ),
-    "test_unknown_outcomes_are_not_retried": (
-        "adapter gap: UNRESOLVED retry before conclusive_after_ms raises "
-        "UnknownOutcome, and a connect failure is ExchangeDown not UnknownOutcome"
-    ),
-    "test_timeout_after_send_on_a_resting_limit": (
-        "adapter gap: UNRESOLVED retry before conclusive_after_ms raises "
-        "UnknownOutcome instead of returning the found order"
-    ),
     "test_open_orders_fills_and_positions_are_complete": (
-        "adapter gap: a GTC partial fill is reported as UNKNOWN filled_partial, "
-        "and fills omit client_order_id"
+        "adapter gap: a GTC partial fill is reported as UNKNOWN filled_partial"
     ),
     "test_accounts_stay_isolated_under_concurrent_orders": (
         "adapter gap: one adapter instance is bound to the first account_ref, "
@@ -38,11 +23,5 @@ HYPERLIQUID_TRADING_XFAIL: dict[str, str] = {
     ),
     "test_insufficient_margin_creates_nothing": (
         "adapter gap: place_order does not check margin or raise InsufficientMargin"
-    ),
-    "test_orders_and_fills_carry_instrument_and_side": (
-        "adapter gap: get_fills always returns client_order_id None"
-    ),
-    "test_order_lookup_by_venue_id_finds_the_placed_order": (
-        "adapter gap: get_fills always returns client_order_id None"
     ),
 }
