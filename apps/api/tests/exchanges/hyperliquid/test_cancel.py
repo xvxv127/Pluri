@@ -210,12 +210,15 @@ async def test_successful_cancel_looks_up_once_and_returns_venue_state() -> None
 
 
 async def test_success_lookup_failure_propagates() -> None:
-    adapter, info, venue, *_rest = _trading()
+    adapter, info, venue, _guard, clock = _trading()
     info.fail_after["orderStatus"] = 0
     info.fail_error = ExchangeDown("hyperliquid is unavailable")
-    with pytest.raises(ExchangeDown):
+    with pytest.raises(UnknownOutcome) as caught:
         await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
+    assert caught.value.conclusive_after_ms == clock.now + 8000 + 10000
+    assert caught.value.message == "hyperliquid exchange outcome is unknown"
     assert len(venue.calls) == 1
+    _assert_safe(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -248,13 +251,15 @@ async def test_ambiguous_error_still_open_is_rejected() -> None:
 
 
 async def test_ambiguous_error_not_found_is_never_proof_of_absence() -> None:
-    adapter, info, venue, *_rest = _trading()
+    adapter, info, venue, _guard, clock = _trading()
     venue.reply = _CANCEL_ERR
     info.order_status["0x" + _CLIENT_ID] = _UNKNOWN
-    with pytest.raises(ValidationFailed, match="never proof") as caught:
+    with pytest.raises(UnknownOutcome) as caught:
         await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
-    assert "never proof" in caught.value.message
+    assert caught.value.conclusive_after_ms == clock.now + 8000 + 10000
+    assert caught.value.message == "hyperliquid exchange outcome is unknown"
     assert len(venue.calls) == 1
+    _assert_safe(caught.value)
 
 
 async def test_top_level_err_does_not_look_up() -> None:
@@ -294,11 +299,12 @@ async def test_unrecognised_cancel_reply_is_unknown_and_not_retried() -> None:
     assert len(venue.calls) == 1
 
 
-async def test_connect_failure_is_exchange_down() -> None:
-    adapter, _info, venue, *_rest = _trading()
+async def test_connect_failure_after_send_is_unknown() -> None:
+    adapter, _info, venue, _guard, clock = _trading()
     venue.error = ExchangeDown("hyperliquid exchange is unavailable")
-    with pytest.raises(ExchangeDown):
+    with pytest.raises(UnknownOutcome) as caught:
         await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
+    assert caught.value.conclusive_after_ms == clock.now + 8000 + 10000
     assert len(venue.calls) == 1
 
 
@@ -308,6 +314,69 @@ async def test_skew_failure_sends_nothing() -> None:
     with pytest.raises(ExchangeDown):
         await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
     assert venue.calls == []
+
+
+async def test_pre_send_universe_failure_stays_exchange_down() -> None:
+    adapter, info, venue, *_rest = _trading()
+    info.fail_after["meta"] = 0
+    info.fail_error = ExchangeDown("hyperliquid is unavailable")
+    with pytest.raises(ExchangeDown):
+        await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
+    assert venue.calls == []
+
+
+async def test_pre_send_bad_key_stays_validation_failed() -> None:
+    adapter, _info, venue, *_rest = _trading()
+    with pytest.raises(ValidationFailed):
+        await adapter.cancel_order(_session(secret="not-a-key"), _btc(), _CLIENT_ID)
+    assert venue.calls == []
+
+
+async def test_lookup_unreadable_after_success_is_unknown() -> None:
+    adapter, info, venue, _guard, clock = _trading()
+    info.order_status["0x" + _CLIENT_ID] = {"status": "order"}
+    with pytest.raises(UnknownOutcome) as caught:
+        await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
+    assert caught.value.conclusive_after_ms == clock.now + 8000 + 10000
+    assert len(venue.calls) == 1
+
+
+async def test_lookup_none_after_success_is_unknown() -> None:
+    adapter, info, venue, _guard, clock = _trading()
+    info.order_status["0x" + _CLIENT_ID] = _UNKNOWN
+    with pytest.raises(UnknownOutcome) as caught:
+        await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
+    assert caught.value.conclusive_after_ms == clock.now + 8000 + 10000
+    assert len(venue.calls) == 1
+
+
+async def test_lookup_open_after_success_is_unknown() -> None:
+    adapter, info, venue, _guard, clock = _trading()
+    info.order_status["0x" + _CLIENT_ID] = _status(_OPEN, "open", "0.00039")
+    with pytest.raises(UnknownOutcome) as caught:
+        await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
+    assert caught.value.conclusive_after_ms == clock.now + 8000 + 10000
+    assert len(venue.calls) == 1
+
+
+async def test_lookup_unknown_after_error_reply_is_unknown() -> None:
+    adapter, info, venue, _guard, clock = _trading()
+    venue.reply = _CANCEL_ERR
+    info.order_status["0x" + _CLIENT_ID] = _status(_OPEN, "triggered", "0.00039")
+    with pytest.raises(UnknownOutcome) as caught:
+        await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
+    assert caught.value.conclusive_after_ms == clock.now + 8000 + 10000
+    assert len(venue.calls) == 1
+
+
+async def test_lookup_open_after_error_reply_is_rejected() -> None:
+    adapter, info, venue, *_rest = _trading()
+    venue.reply = _CANCEL_ERR
+    info.order_status["0x" + _CLIENT_ID] = _status(_OPEN, "open", "0.00039")
+    with pytest.raises(ExchangeRejected) as caught:
+        await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
+    assert "never placed" in caught.value.exchange_text
+    assert len(venue.calls) == 1
 
 
 @pytest.mark.parametrize("state", [LedgerState.SENDING, LedgerState.UNRESOLVED])
@@ -415,6 +484,80 @@ async def test_cancelled_caller_does_not_cancel_the_send() -> None:
     await asyncio.sleep(0)
     assert len(venue.calls) == 1
     assert adapter._cancel_tasks == set()
+
+
+async def test_successful_cancel_updates_placed_ledger_for_repeat_place() -> None:
+    adapter, info, venue, *_rest = _trading()
+    venue.reply = _RESTING
+    placed = await adapter.place_order(_session(), _intent())
+    assert placed.status is OrderStatus.OPEN
+    venue.reply = _CANCEL_OK
+    info.order_status["0x" + _CLIENT_ID] = _status(_OPEN, "canceled", "0.00039")
+    cancelled = await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
+    entry = adapter._ledger.get("acct-1", _CLIENT_ID)
+    assert entry is not None
+    assert entry.state is LedgerState.PLACED
+    assert entry.order is not None
+    assert entry.order.status is OrderStatus.CANCELLED
+    assert cancelled.status is OrderStatus.CANCELLED
+    info_before = len(info.calls)
+    sends_before = len(venue.calls)
+    again = await adapter.place_order(_session(), _intent())
+    assert again.status is OrderStatus.CANCELLED
+    assert again.client_order_id == _CLIENT_ID
+    assert len(info.calls) == info_before
+    assert len(venue.calls) == sends_before
+
+
+@pytest.mark.parametrize("state", [LedgerState.REJECTED, LedgerState.NOT_SENT])
+async def test_cancel_leaves_non_placed_ledger_entries_untouched(state: LedgerState) -> None:
+    adapter, info, venue, *_rest = _trading()
+    if state is LedgerState.REJECTED:
+        venue.error = ExchangeRejected("rejected", "hyperliquid", "err")
+        with pytest.raises(ExchangeRejected):
+            await adapter.place_order(_session(), _intent())
+        venue.error = None
+    else:
+        venue.error = ExchangeDown("hyperliquid exchange is unavailable")
+        with pytest.raises(ExchangeDown):
+            await adapter.place_order(_session(), _intent())
+        venue.error = None
+    before = adapter._ledger.get("acct-1", _CLIENT_ID)
+    assert before is not None
+    assert before.state is state
+    before_order = before.order
+    venue.reply = _CANCEL_OK
+    info.order_status["0x" + _CLIENT_ID] = _status(_OPEN, "canceled", "0.00039")
+    await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
+    after = adapter._ledger.get("acct-1", _CLIENT_ID)
+    assert after is not None
+    assert after.state is state
+    assert after.order is before_order
+
+
+async def test_cancelled_caller_still_updates_the_placed_ledger() -> None:
+    adapter, info, venue, *_rest = _trading()
+    venue.reply = _RESTING
+    await adapter.place_order(_session(), _intent())
+    venue.reply = _CANCEL_OK
+    info.order_status["0x" + _CLIENT_ID] = _status(_OPEN, "canceled", "0.00039")
+    venue.started.clear()
+    venue.release.clear()
+    caller = asyncio.create_task(adapter.cancel_order(_session(), _btc(), _CLIENT_ID))
+    await venue.started.wait()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    venue.release.set()
+    pending = list(adapter._cancel_tasks)
+    if pending:
+        await pending[0]
+    await asyncio.sleep(0)
+    entry = adapter._ledger.get("acct-1", _CLIENT_ID)
+    assert entry is not None
+    assert entry.state is LedgerState.PLACED
+    assert entry.order is not None
+    assert entry.order.status is OrderStatus.CANCELLED
 
 
 async def test_concurrent_cancels_each_send_once() -> None:

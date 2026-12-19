@@ -154,10 +154,6 @@ _TERMINAL = frozenset(
     {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
 )
 _OPENISH = frozenset({OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED})
-_CANCEL_MISSING = (
-    "hyperliquid cancel lookup found no order; a missing lookup is never proof "
-    "that the order was not placed"
-)
 _AGENT_MISSING = "hyperliquid agent key is not approved"
 _AGENT_EXPIRED = "hyperliquid agent key is expired"
 _AGENT_BAD = "hyperliquid agent key is invalid"
@@ -588,8 +584,8 @@ class HyperliquidAdapter(ExchangeAdapter):
     ) -> ExchangeOrder:
         """Cancel one order by client id. Never retries. The adapter keeps no cancel ledger.
 
-        A successful cancel looks the order up once. If that lookup fails, its
-        error propagates; repeating the cancel is safe for the engine.
+        After a cancel has been sent, an unclear result is always UnknownOutcome
+        and repeating the cancel is safe.
         """
         self._session(session)
         if not self._trading:
@@ -799,66 +795,88 @@ class HyperliquidAdapter(ExchangeAdapter):
         cloid: str,
         secret: SecretStr,
     ) -> ExchangeOrder:
-        sent = False
-        expires_after = 0
+        if self._skew is None or self._exchange is None or self._nonces is None:
+            raise ValidationFailed("hyperliquid trading dependencies must be supplied together")
+        perpetual = await self._universe_perpetual(instrument)
+        await self._skew.ensure_within_limit()
+        expires_after = self._ms_now() + _EXPIRES_AFTER_MS
+        nonce = self._nonces.next(_agent_address(secret))
+        action = cancel_by_cloid_action(
+            [{"asset_index": perpetual.asset_index, "client_id": cloid}]
+        )
+        signature = sign_l1_action(
+            secret,
+            action,
+            nonce,
+            self._network,
+            expires_after=expires_after,
+        )
+        sent = True
         try:
-            if self._skew is None or self._exchange is None or self._nonces is None:
-                raise ValidationFailed("hyperliquid trading dependencies must be supplied together")
-            perpetual = await self._universe_perpetual(instrument)
-            await self._skew.ensure_within_limit()
-            expires_after = self._ms_now() + _EXPIRES_AFTER_MS
-            nonce = self._nonces.next(_agent_address(secret))
-            action = cancel_by_cloid_action(
-                [{"asset_index": perpetual.asset_index, "client_id": cloid}]
-            )
-            signature = sign_l1_action(
-                secret,
-                action,
-                nonce,
-                self._network,
-                expires_after=expires_after,
-            )
-            sent = True
             raw = await self._exchange.post_action(action, nonce, signature, expires_after)
+        except asyncio.CancelledError:
+            raise
+        except ExchangeRejected:
+            raise
+        except RateLimited:
+            raise
+        except Exception:
+            if not sent:
+                raise
+            raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS) from None
+        try:
             outcomes = parse_cancel_response(raw, 1)
             outcome = outcomes[0]
             if isinstance(outcome, Success):
-                found = await self.get_order_by_client_id(session, instrument, client_order_id)
-                if found is None:
-                    raise ValidationFailed(_CANCEL_MISSING)
+                found = await self._cancel_lookup(
+                    session, instrument, client_order_id, expires_after
+                )
+                if found is None or found.status not in _TERMINAL:
+                    raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS)
+                await self._refresh_placed_order(session, client_order_id, found)
                 return found
             if isinstance(outcome, Error):
                 return await self._cancel_after_error(
-                    session, instrument, client_order_id, outcome.message
+                    session,
+                    instrument,
+                    client_order_id,
+                    outcome.message,
+                    expires_after,
                 )
             raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS)
         except asyncio.CancelledError:
             raise
         except ExchangeRejected:
             raise
-        except ExchangeDown:
+        except UnknownOutcome:
+            raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS) from None
+        except Exception:
+            raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS) from None
+
+    async def _cancel_lookup(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        client_order_id: str,
+        expires_after: int,
+    ) -> ExchangeOrder | None:
+        try:
+            return await self.get_order_by_client_id(session, instrument, client_order_id)
+        except asyncio.CancelledError:
             raise
-        except RateLimited:
-            raise
-        except UnknownOutcome as exc:
-            conclusive = (
-                expires_after + _CONCLUSIVE_AFTER_MS
-                if expires_after
-                else self._ms_now() + _EXPIRES_AFTER_MS + _CONCLUSIVE_AFTER_MS
-            )
-            raise UnknownOutcome(exc.message, conclusive) from None
-        except ValidationFailed:
-            raise
-        except Exception as exc:
-            mapped = self.map_error(exc)
-            if sent:
-                if isinstance(mapped, RateLimited):
-                    raise mapped from None
-                raise UnknownOutcome(
-                    _UNKNOWN,
-                    expires_after + _CONCLUSIVE_AFTER_MS,
-                ) from None
-            raise mapped from None
+        except Exception:
+            raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS) from None
+
+    async def _refresh_placed_order(
+        self,
+        session: AdapterSession,
+        client_order_id: str,
+        order: ExchangeOrder,
+    ) -> None:
+        async with self._ledger_lock:
+            entry = self._ledger.get(session.account_ref, client_order_id)
+            if entry is not None and entry.state is LedgerState.PLACED:
+                entry.order = order
 
     async def _cancel_after_error(
         self,
@@ -866,11 +884,13 @@ class HyperliquidAdapter(ExchangeAdapter):
         instrument: Instrument,
         client_order_id: str,
         venue_text: str,
+        expires_after: int,
     ) -> ExchangeOrder:
-        found = await self.get_order_by_client_id(session, instrument, client_order_id)
+        found = await self._cancel_lookup(session, instrument, client_order_id, expires_after)
         if found is None:
-            raise ValidationFailed(_CANCEL_MISSING)
+            raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS)
         if found.status in _TERMINAL:
+            await self._refresh_placed_order(session, client_order_id, found)
             return found
         if found.status in _OPENISH:
             text = safe_exchange_text(venue_text)
@@ -879,12 +899,7 @@ class HyperliquidAdapter(ExchangeAdapter):
                 "hyperliquid",
                 text,
             )
-        text = safe_exchange_text(venue_text)
-        raise ExchangeRejected(
-            text or "hyperliquid exchange request was rejected",
-            "hyperliquid",
-            text,
-        )
+        raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS)
 
     def _forget_send(self, key: tuple[str, str], task: asyncio.Task[ExchangeOrder]) -> None:
         current = self._inflight.get(key)
