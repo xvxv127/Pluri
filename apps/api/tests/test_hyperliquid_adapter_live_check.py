@@ -109,6 +109,7 @@ async def _simulated_runtime(module: object, venue: SimVenue, clock: _Clock):
         pause=pause,
         ms_clock=clock,
         sleep=sleep,
+        send_count=lambda: venue.action_calls,
     )
 
 

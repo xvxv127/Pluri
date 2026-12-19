@@ -489,6 +489,46 @@ async def test_cancel_all_non_string_venue_id_sends_nothing() -> None:
     assert len(venue.live_orders()) == 1
 
 
+async def test_cancel_all_trial_item_failure_sends_nothing() -> None:
+    adapter, venue, _clock = _trading()
+    await _place(adapter, _btc(), 1, "30000")
+    before = venue.action_calls
+
+    def _fail(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("trial item failed")
+
+    adapter._cancel_all_item = _fail  # type: ignore[method-assign]
+    with pytest.raises(ValidationFailed) as caught:
+        await adapter.cancel_all(_session(), None)
+    assert caught.value.message == "hyperliquid open order cannot be reported"
+    assert venue.action_calls == before
+    assert len(venue.live_orders()) == 1
+
+
+async def test_cancel_all_builder_failure_after_send_marks_current_unknown() -> None:
+    adapter, venue, clock = _trading()
+    _seed_many(venue, 51)
+    original = adapter._cancel_all_item
+    calls = {"n": 0}
+    trial_calls = 51 * 4
+
+    def _fail_first_real(*args: object, **kwargs: object) -> object:
+        calls["n"] += 1
+        if calls["n"] == trial_calls + 1:
+            raise RuntimeError("builder failed after send")
+        return original(*args, **kwargs)
+
+    adapter._cancel_all_item = _fail_first_real  # type: ignore[method-assign]
+    result = await adapter.cancel_all(_session(), None)
+    expected = clock.now + _EXPIRES + _CONCLUSIVE
+    assert venue.action_calls == 1
+    assert len(result.items) == 51
+    assert all(item.outcome is CancelOutcome.UNKNOWN for item in result.items[:50])
+    assert all(item.conclusive_after_ms == expected for item in result.items[:50])
+    assert result.items[50].outcome is CancelOutcome.NOT_SENT
+    assert result.items[50].reason == "hyperliquid cancel batch was not sent"
+
+
 async def test_get_open_orders_never_returns_an_order_without_a_venue_id() -> None:
     venue_clock = _MsClock()
     venue = SimVenue(venue_clock, agent_address=_AGENT)

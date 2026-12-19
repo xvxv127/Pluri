@@ -150,6 +150,7 @@ class CheckRuntime:
     pause: Callable[[], Awaitable[None]] | None = None
     ms_clock: Clock | None = None
     sleep: Callable[[float], Awaitable[None]] | None = None
+    send_count: Callable[[], int] | None = None
 
 
 @dataclass
@@ -1285,11 +1286,22 @@ async def _stage6_checks(
     log.check("open orders empty after cancel_all", leftover == [], str(len(leftover)))
     if leftover:
         log.check("empty cancel_all returns zero items", False)
-        log.check("empty cancel_all sent nothing", False)
+        if runtime.send_count is None:
+            log.check("empty cancel_all returned no items (no send counter live)", False)
+        else:
+            log.check("empty cancel_all sent nothing", False)
         return
+    before = None if runtime.send_count is None else runtime.send_count()
     empty = await runtime.adapter.cancel_all(runtime.session, None)
     log.check("empty cancel_all returns zero items", empty.items == [])
-    log.check("empty cancel_all sent nothing", empty.items == [])
+    if runtime.send_count is None:
+        log.check(
+            "empty cancel_all returned no items (no send counter live)",
+            empty.items == [],
+        )
+        return
+    after = runtime.send_count()
+    log.check("empty cancel_all sent nothing", after == before)
 
 
 async def run_stage6(

@@ -970,6 +970,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         if instrument is not None:
             await self._universe_perpetual(instrument)
         chosen = await self._open_orders_for_cancel(session, instrument)
+        self._trial_cancel_all_items(chosen)
         local_unresolved = await self._ledger_unresolved(session.account_ref)
         if not chosen:
             return CancelAllResult(items=[], local_unresolved=local_unresolved)
@@ -980,22 +981,37 @@ class HyperliquidAdapter(ExchangeAdapter):
             for index in range(0, len(chosen), _CANCEL_ALL_BATCH)
         ]
         for batch_index, batch in enumerate(batches):
+            self._cancel_batch_attempted = False
+            self._cancel_batch_expires = 0
             try:
-                mapped = await self._cancel_all_batch(batch, secret)
+                mapped, halt = await self._cancel_all_batch(batch, secret)
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except (ExchangeDown, RateLimited):
                 # After the first send, nothing may raise. A later batch whose
                 # post_action was never attempted, or whose post_action raised
                 # ExchangeDown or RateLimited, is NOT_SENT. A batch whose send
-                # was started and then failed in any other way is UNKNOWN and
-                # is returned by _cancel_all_batch, never raised from here.
+                # was started and then failed in any other way is UNKNOWN.
+                if not sent_any:
+                    raise
+                items.extend(self._cancel_all_not_sent(batches[batch_index:]))
+                return self._cancel_all_result(items, session.account_ref, local_unresolved)
+            except Exception:
+                if self._cancel_batch_attempted:
+                    items.extend(
+                        self._unknown_or_empty(batch, self._cancel_batch_expires)
+                    )
+                    items.extend(self._cancel_all_not_sent(batches[batch_index + 1 :]))
+                    return self._cancel_all_result(items, session.account_ref, local_unresolved)
                 if not sent_any:
                     raise
                 items.extend(self._cancel_all_not_sent(batches[batch_index:]))
                 return self._cancel_all_result(items, session.account_ref, local_unresolved)
             sent_any = True
             items.extend(mapped)
+            if halt:
+                items.extend(self._cancel_all_not_sent(batches[batch_index + 1 :]))
+                return self._cancel_all_result(items, session.account_ref, local_unresolved)
         return self._cancel_all_result(items, session.account_ref, local_unresolved)
 
     async def _open_orders_for_cancel(
@@ -1014,6 +1030,41 @@ class HyperliquidAdapter(ExchangeAdapter):
                 raise ValidationFailed("hyperliquid open order is missing a venue id")
             chosen.append((order, perpetual.asset_index, perpetual.instrument))
         return chosen
+
+    def _trial_cancel_all_items(self, chosen: list[_CancelTarget]) -> None:
+        try:
+            for order, _asset_index, instrument in chosen:
+                self._cancel_all_item(order, instrument, CancelOutcome.CANCELLED)
+                self._cancel_all_item(
+                    order,
+                    instrument,
+                    CancelOutcome.REJECTED,
+                    reason="trial",
+                )
+                self._cancel_all_item(
+                    order,
+                    instrument,
+                    CancelOutcome.UNKNOWN,
+                    conclusive_after_ms=0,
+                )
+                self._cancel_all_item(
+                    order,
+                    instrument,
+                    CancelOutcome.NOT_SENT,
+                    reason=_CANCEL_ALL_NOT_SENT,
+                )
+        except Exception:
+            raise ValidationFailed("hyperliquid open order cannot be reported") from None
+
+    def _unknown_or_empty(
+        self,
+        batch: list[_CancelTarget],
+        expires_after: int,
+    ) -> list[CancelAllItem]:
+        try:
+            return self._cancel_all_unknown(batch, expires_after)
+        except Exception:
+            return []
 
     async def _perpetual_for_symbol(self, canonical_symbol: str) -> HyperliquidPerpetual:
         if not self._by_perp:
@@ -1035,11 +1086,12 @@ class HyperliquidAdapter(ExchangeAdapter):
         self,
         batch: list[_CancelTarget],
         secret: SecretStr,
-    ) -> list[CancelAllItem]:
+    ) -> tuple[list[CancelAllItem], bool]:
         if self._skew is None or self._exchange is None or self._nonces is None:
             raise ValidationFailed("hyperliquid trading dependencies must be supplied together")
         await self._skew.ensure_within_limit()
         expires_after = self._ms_now() + _EXPIRES_AFTER_MS
+        self._cancel_batch_expires = expires_after
         nonce = self._nonces.next(_agent_address(secret))
         action = cancel_by_oid_action(
             [
@@ -1064,15 +1116,19 @@ class HyperliquidAdapter(ExchangeAdapter):
         attempted = False
         try:
             attempted = True
+            self._cancel_batch_attempted = True
             raw = await self._exchange.post_action(action, nonce, signature, expires_after)
         except asyncio.CancelledError:
             raise
         except ExchangeRejected as error:
-            return self._cancel_all_rejected(batch, _cancel_all_reason(error))
+            try:
+                return self._cancel_all_rejected(batch, _cancel_all_reason(error)), False
+            except Exception:
+                return self._unknown_or_empty(batch, expires_after), True
         except (ExchangeDown, RateLimited):
             raise
         except Exception:
-            return self._cancel_all_unknown(batch, expires_after)
+            return self._unknown_or_empty(batch, expires_after), False
         try:
             outcomes = parse_cancel_response(raw, len(batch))
             items: list[CancelAllItem] = []
@@ -1092,13 +1148,13 @@ class HyperliquidAdapter(ExchangeAdapter):
                         )
                     )
                     continue
-                return self._cancel_all_unknown(batch, expires_after)
-            return items
+                return self._unknown_or_empty(batch, expires_after), False
+            return items, False
         except asyncio.CancelledError:
             raise
         except Exception:
             if attempted:
-                return self._cancel_all_unknown(batch, expires_after)
+                return self._unknown_or_empty(batch, expires_after), True
             raise
 
     def _cancel_all_item(
