@@ -48,11 +48,14 @@ class FakeClock:
 
 
 class FakeSleeper:
-    def __init__(self) -> None:
+    def __init__(self, clock: FakeClock | None = None) -> None:
         self.calls: list[float] = []
+        self._clock = clock
 
     async def sleep(self, seconds: float) -> None:
         self.calls.append(seconds)
+        if self._clock is not None:
+            self._clock._now += int(seconds * 1000)
 
 
 def fake_instrument(exchange_code: str = "fake") -> Instrument:
@@ -148,10 +151,14 @@ class ScriptedAdapter:
     gate: asyncio.Event | None = None
     started: asyncio.Event | None = None
     calls: list[OrderIntent] = field(default_factory=list)
+    call_times_ms: list[int] = field(default_factory=list)
+    clock: FakeClock | None = None
 
     async def place_order(self, session: AdapterSession, intent: OrderIntent) -> ExchangeOrder:
         del session
         self.calls.append(intent)
+        if self.clock is not None:
+            self.call_times_ms.append(self.clock.now_ms())
         if self.started is not None:
             self.started.set()
         if self.gate is not None:
@@ -215,6 +222,8 @@ class FaultRepo:
         self.crash_after_started = False
         self.crash_before_outcome = False
         self.crash_after_outcome = False
+        self.advance_clock_after_started_ms = 0
+        self.clock: FakeClock | None = None
         self.started_writes = 0
         self.outcome_writes = 0
 
@@ -255,6 +264,8 @@ class FaultRepo:
                 raise StorageBusy("storage is busy")
             if self.crash_after_started:
                 raise CrashNow()
+            if self.advance_clock_after_started_ms and self.clock is not None:
+                self.clock._now += self.advance_clock_after_started_ms
             return stored
         if self.crash_before_outcome:
             raise CrashNow()

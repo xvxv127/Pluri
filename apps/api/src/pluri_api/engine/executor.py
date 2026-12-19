@@ -53,6 +53,8 @@ logger = logging.getLogger(__name__)
 # and _CONCLUSIVE_AFTER_MS = 10_000. The adapter does not expose them. The fake
 # adapter hardcodes 18_000 separately on unclear cancel_all.
 UNCLEAR_MARGIN_MS = 18_000
+# VERIFY: covers executor retry delays and the 2 s clock skew guard.
+START_SLACK_MS = 5_000
 
 
 class Clock(Protocol):
@@ -86,6 +88,7 @@ class ExecutorConfig:
     outcome_retries: int = 6
     backoff_s: tuple[float, ...] = (0.2, 0.5, 1, 2, 4, 8)
     unclear_margin_ms: int = UNCLEAR_MARGIN_MS
+    start_slack_ms: int = START_SLACK_MS
 
 
 class ResultCode(StrEnum):
@@ -99,6 +102,7 @@ class ResultCode(StrEnum):
     SKIPPED_NOT_PENDING = "SKIPPED_NOT_PENDING"
     INTENT_MISMATCH = "INTENT_MISMATCH"
     PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"
+    UNEXPECTED_ERROR = "UNEXPECTED_ERROR"
 
 
 class PlaceClass(StrEnum):
@@ -208,13 +212,10 @@ class Executor:
             except Exception as exc:
                 logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
                 stored = await self._safe_leg(user_id, leg.leg_id, leg)
-                code = (
-                    ResultCode.OUTCOME_NOT_RECORDED
-                    if stored.status is LegStatus.SENDING
-                    else ResultCode.NOT_STARTED_STORAGE
-                )
                 reports[leg.leg_id] = LegReport(
-                    leg=stored, result=code, error_class=type(exc).__name__
+                    leg=stored,
+                    result=_fallback_code(stored.status),
+                    error_class=type(exc).__name__,
                 )
 
         if pending:
@@ -256,7 +257,10 @@ class Executor:
                 return LegReport(leg=leg, result=ResultCode.PROVIDER_UNAVAILABLE)
             return await self._claim_and_send(user_id, leg, intent, adapter, session)
         finally:
-            await session_cm.__aexit__(None, None, None)
+            try:
+                await session_cm.__aexit__(None, None, None)
+            except Exception as exc:
+                logger.info("leg %s error %s", leg_id, type(exc).__name__)
 
     async def _claim_and_send(
         self,
@@ -272,7 +276,9 @@ class Executor:
         started = AttemptStarted(
             sequence=leg.last_sequence + 1,
             attempt_no=attempt_no,
-            not_before_lookup_ms=now + self._config.unclear_margin_ms,
+            not_before_lookup_ms=(
+                now + self._config.unclear_margin_ms + self._config.start_slack_ms
+            ),
             claim_id=claim_id,
         )
         claimed = await self._commit_started(user_id, leg, started)
@@ -298,6 +304,18 @@ class Executor:
             last.attempt_no,
             "AttemptStarted",
         )
+        if self._clock.now_ms() > now + self._config.start_slack_ms:
+            late = AdapterNotSent(
+                sequence=claimed.last_sequence + 1,
+                attempt_no=last.attempt_no,
+                reason="StartedTooLate",
+            )
+            recorded = await self._commit_outcome(claimed, late)
+            if recorded is None:
+                stored = await self._safe_leg(user_id, claimed.leg_id, claimed)
+                logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
+                return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
+            return LegReport(leg=recorded, result=ResultCode.NOT_SENT_RECORDED)
         outcome = await self._place_once(adapter, session, send_intent)
         event = self._event_for_outcome(claimed, last.attempt_no, outcome)
         recorded = await self._commit_outcome(claimed, event)
@@ -337,7 +355,7 @@ class Executor:
     async def _after_failed_claim(self, user_id: str, leg_id: UUID) -> LegReport:
         stored = await self._repo.get_leg(user_id, leg_id)
         if stored.status is LegStatus.PENDING:
-            return LegReport(leg=stored, result=ResultCode.SKIPPED_NOT_PENDING)
+            return LegReport(leg=stored, result=ResultCode.UNEXPECTED_ERROR)
         if stored.status is LegStatus.SENDING:
             return LegReport(leg=stored, result=ResultCode.CLAIMED_BY_OTHER)
         return LegReport(leg=stored, result=ResultCode.SKIPPED_NOT_PENDING)
@@ -465,3 +483,11 @@ def _result_for_event(event: EngineEvent) -> ResultCode:
     if isinstance(event, AdapterNotSent):
         return ResultCode.NOT_SENT_RECORDED
     return ResultCode.UNCLEAR_RECORDED
+
+
+def _fallback_code(status: LegStatus) -> ResultCode:
+    if status is LegStatus.PENDING:
+        return ResultCode.NOT_STARTED_STORAGE
+    if status in {LegStatus.SENDING, LegStatus.UNCLEAR}:
+        return ResultCode.OUTCOME_NOT_RECORDED
+    return ResultCode.UNEXPECTED_ERROR

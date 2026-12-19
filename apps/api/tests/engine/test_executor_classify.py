@@ -49,3 +49,5 @@ def test_classify_place_error(exc: BaseException, expected: PlaceClass) -> None:
 def test_unclear_margin_matches_hyperliquid_private_constants() -> None:
     assert _EXPIRES_AFTER_MS + _CONCLUSIVE_AFTER_MS == ExecutorConfig().unclear_margin_ms
     assert ExecutorConfig().unclear_margin_ms == 18_000
+    assert ExecutorConfig().start_slack_ms == 5_000
+    assert ExecutorConfig().start_slack_ms != ExecutorConfig().unclear_margin_ms

@@ -4,8 +4,10 @@ from uuid import UUID
 
 import pytest
 from tests.engine.executor_support import (
+    NOW,
     USER,
     CrashNow,
+    FakeClock,
     FakeProvider,
     FaultRepo,
     ScriptedAdapter,
@@ -69,3 +71,28 @@ async def test_crash_points_leave_a_safe_state(
     else:
         assert len(adapter.calls) == calls
         assert report.legs[0].result is ResultCode.SKIPPED_NOT_PENDING
+
+
+async def test_crash_inside_adapter_keeps_lookup_after_call_plus_margin(engine_store) -> None:
+    slack = 5_000
+    for delay in range(slack + 1):
+        clock = FakeClock(NOW)
+        adapter = ScriptedAdapter(error=CrashNow(), clock=clock)
+        wrapped = FaultRepo(engine_store.repo)
+        wrapped.clock = clock
+        wrapped.advance_clock_after_started_ms = delay
+        request_id = UUID(int=delay + 1)
+        leg_id = UUID(int=delay + 10_000)
+        await store_action(
+            wrapped, request_id, (pending_exec_leg(request_id=request_id, leg_id=leg_id),)
+        )
+        executor = make_executor(wrapped, FakeProvider(default=adapter), clock=clock)
+        with pytest.raises(CrashNow):
+            await executor.execute_action(USER, request_id, {leg_id: plan_intent()})
+        stored = await wrapped.get_leg(USER, leg_id)
+        assert adapter.call_times_ms
+        adapter_call_ms = adapter.call_times_ms[0]
+        assert stored.attempts[-1].not_before_lookup_ms >= adapter_call_ms + 18_000
+        adapter.calls.clear()
+        adapter.call_times_ms.clear()
+        adapter.error = CrashNow()

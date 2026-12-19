@@ -117,7 +117,9 @@ The executor is the send phase for opening orders. `execute_action` loads the ac
 
 `send_leg` checks ownership, opens one adapter session, then writes AttemptStarted with a fresh `claim_id` before any adapter call. The claim id makes two callers' AttemptStarted events different, so a second writer of the same sequence gets EventConflict and never sends. The send uses the attempt's derived client order id. A client order id on the plan is ignored. The adapter is called at most once per attempt. The outcome is written inside `asyncio.shield` so a cancelled caller cannot drop a result that already returned.
 
-Result codes: SENT_RECORDED, REFUSED_RECORDED, NOT_SENT_RECORDED, UNCLEAR_RECORDED, NOT_STARTED_STORAGE, OUTCOME_NOT_RECORDED, CLAIMED_BY_OTHER, SKIPPED_NOT_PENDING, INTENT_MISMATCH, PROVIDER_UNAVAILABLE.
+Start-slack rule: `now` is read once before the first AttemptStarted attempt. `not_before_lookup_ms` is `now + unclear_margin_ms + start_slack_ms`. After that commit, if the clock is later than `now + start_slack_ms`, the adapter is not called and the attempt is recorded as AdapterNotSent with reason StartedTooLate. The executor clock and the adapter's expiresAfter clock must be the same wall-clock domain (VERIFY when exchange #2 is added).
+
+Result codes: SENT_RECORDED, REFUSED_RECORDED, NOT_SENT_RECORDED, UNCLEAR_RECORDED, NOT_STARTED_STORAGE, OUTCOME_NOT_RECORDED, CLAIMED_BY_OTHER, SKIPPED_NOT_PENDING, INTENT_MISMATCH, PROVIDER_UNAVAILABLE, UNEXPECTED_ERROR.
 
 Anything that is not a clear refusal and not proven unsent is UNCLEAR. A Hyperliquid `place_order` UNKNOWN status, including a GTC or ALO partial fill that rests on the book, maps to AdapterUnclear. E4's recovery lookup is what resolves that UNCLEAR leg.
 
