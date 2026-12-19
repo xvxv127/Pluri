@@ -21,6 +21,7 @@ import asyncio
 import re
 import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Protocol
@@ -191,6 +192,21 @@ _CANCEL_ALL_NOT_SENT = "hyperliquid cancel batch was not sent"
 _CancelTarget = tuple[ExchangeOrder, int, Instrument]
 
 
+@dataclass
+class _CancelBatchState:
+    """Per-batch flags for one cancel_all call. Never stored on the adapter."""
+
+    attempted: bool = False
+    expires_after: int = 0
+
+
+@dataclass
+class _CancelCallState:
+    """Per-call flags for one cancel_all. Never stored on the adapter."""
+
+    dropped: bool = False
+
+
 def _cancel_batch_weight(batch_length: int) -> int:
     """Exchange action weight: 1 plus floor(batch length / 40). Official docs."""
     return 1 + batch_length // 40
@@ -318,6 +334,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         self._rate_limits = _rate_limits(trading=self._trading)
         self._ledger = PlacementLedger()
         self._ledger_lock = asyncio.Lock()
+        self._cancel_all_lock = asyncio.Lock()
         self._inflight: dict[tuple[str, str], asyncio.Task[ExchangeOrder]] = {}
         self._cancel_tasks: set[asyncio.Task[ExchangeOrder]] = set()
         self._cancel_all_tasks: set[asyncio.Task[CancelAllResult]] = set()
@@ -967,13 +984,23 @@ class HyperliquidAdapter(ExchangeAdapter):
     ) -> CancelAllResult:
         if self._skew is None or self._exchange is None or self._nonces is None:
             raise ValidationFailed("hyperliquid trading dependencies must be supplied together")
+        async with self._cancel_all_lock:
+            return await self._cancel_all_locked(session, instrument, secret)
+
+    async def _cancel_all_locked(
+        self,
+        session: AdapterSession,
+        instrument: Instrument | None,
+        secret: SecretStr,
+    ) -> CancelAllResult:
         if instrument is not None:
             await self._universe_perpetual(instrument)
         chosen = await self._open_orders_for_cancel(session, instrument)
         self._trial_cancel_all_items(chosen)
         local_unresolved = await self._ledger_unresolved(session.account_ref)
+        call = _CancelCallState()
         if not chosen:
-            return CancelAllResult(items=[], local_unresolved=local_unresolved)
+            return self._cancel_all_result([], session.account_ref, local_unresolved, call)
         items: list[CancelAllItem] = []
         sent_any = False
         batches = [
@@ -981,10 +1008,9 @@ class HyperliquidAdapter(ExchangeAdapter):
             for index in range(0, len(chosen), _CANCEL_ALL_BATCH)
         ]
         for batch_index, batch in enumerate(batches):
-            self._cancel_batch_attempted = False
-            self._cancel_batch_expires = 0
+            state = _CancelBatchState()
             try:
-                mapped, halt = await self._cancel_all_batch(batch, secret)
+                mapped, halt = await self._cancel_all_batch(batch, secret, state, call)
             except asyncio.CancelledError:
                 raise
             except (ExchangeDown, RateLimited):
@@ -994,25 +1020,27 @@ class HyperliquidAdapter(ExchangeAdapter):
                 # was started and then failed in any other way is UNKNOWN.
                 if not sent_any:
                     raise
-                items.extend(self._cancel_all_not_sent(batches[batch_index:]))
-                return self._cancel_all_result(items, session.account_ref, local_unresolved)
+                items.extend(self._not_sent_or_drop(batches[batch_index:], call))
+                return self._cancel_all_result(items, session.account_ref, local_unresolved, call)
             except Exception:
-                if self._cancel_batch_attempted:
-                    items.extend(
-                        self._unknown_or_empty(batch, self._cancel_batch_expires)
+                if state.attempted:
+                    items.extend(self._unknown_or_drop(batch, state.expires_after, call))
+                    items.extend(self._not_sent_or_drop(batches[batch_index + 1 :], call))
+                    return self._cancel_all_result(
+                        items, session.account_ref, local_unresolved, call
                     )
-                    items.extend(self._cancel_all_not_sent(batches[batch_index + 1 :]))
-                    return self._cancel_all_result(items, session.account_ref, local_unresolved)
                 if not sent_any:
                     raise
-                items.extend(self._cancel_all_not_sent(batches[batch_index:]))
-                return self._cancel_all_result(items, session.account_ref, local_unresolved)
+                items.extend(self._not_sent_or_drop(batches[batch_index:], call))
+                return self._cancel_all_result(items, session.account_ref, local_unresolved, call)
             sent_any = True
+            if len(mapped) != len(batch):
+                call.dropped = True
             items.extend(mapped)
             if halt:
-                items.extend(self._cancel_all_not_sent(batches[batch_index + 1 :]))
-                return self._cancel_all_result(items, session.account_ref, local_unresolved)
-        return self._cancel_all_result(items, session.account_ref, local_unresolved)
+                items.extend(self._not_sent_or_drop(batches[batch_index + 1 :], call))
+                return self._cancel_all_result(items, session.account_ref, local_unresolved, call)
+        return self._cancel_all_result(items, session.account_ref, local_unresolved, call)
 
     async def _open_orders_for_cancel(
         self,
@@ -1060,11 +1088,40 @@ class HyperliquidAdapter(ExchangeAdapter):
         self,
         batch: list[_CancelTarget],
         expires_after: int,
+    ) -> tuple[list[CancelAllItem], bool]:
+        try:
+            items = self._cancel_all_unknown(batch, expires_after)
+        except Exception:
+            return [], True
+        if len(items) != len(batch):
+            return items, True
+        return items, False
+
+    def _unknown_or_drop(
+        self,
+        batch: list[_CancelTarget],
+        expires_after: int,
+        call: _CancelCallState,
+    ) -> list[CancelAllItem]:
+        items, dropped = self._unknown_or_empty(batch, expires_after)
+        if dropped:
+            call.dropped = True
+        return items
+
+    def _not_sent_or_drop(
+        self,
+        batches: list[list[_CancelTarget]],
+        call: _CancelCallState,
     ) -> list[CancelAllItem]:
         try:
-            return self._cancel_all_unknown(batch, expires_after)
+            items = self._cancel_all_not_sent(batches)
         except Exception:
+            call.dropped = True
             return []
+        expected = sum(len(batch) for batch in batches)
+        if len(items) != expected:
+            call.dropped = True
+        return items
 
     async def _perpetual_for_symbol(self, canonical_symbol: str) -> HyperliquidPerpetual:
         if not self._by_perp:
@@ -1086,12 +1143,14 @@ class HyperliquidAdapter(ExchangeAdapter):
         self,
         batch: list[_CancelTarget],
         secret: SecretStr,
+        state: _CancelBatchState,
+        call: _CancelCallState,
     ) -> tuple[list[CancelAllItem], bool]:
         if self._skew is None or self._exchange is None or self._nonces is None:
             raise ValidationFailed("hyperliquid trading dependencies must be supplied together")
         await self._skew.ensure_within_limit()
         expires_after = self._ms_now() + _EXPIRES_AFTER_MS
-        self._cancel_batch_expires = expires_after
+        state.expires_after = expires_after
         nonce = self._nonces.next(_agent_address(secret))
         action = cancel_by_oid_action(
             [
@@ -1116,7 +1175,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         attempted = False
         try:
             attempted = True
-            self._cancel_batch_attempted = True
+            state.attempted = True
             raw = await self._exchange.post_action(action, nonce, signature, expires_after)
         except asyncio.CancelledError:
             raise
@@ -1124,11 +1183,17 @@ class HyperliquidAdapter(ExchangeAdapter):
             try:
                 return self._cancel_all_rejected(batch, _cancel_all_reason(error)), False
             except Exception:
-                return self._unknown_or_empty(batch, expires_after), True
+                items, dropped = self._unknown_or_empty(batch, expires_after)
+                if dropped:
+                    call.dropped = True
+                return items, True
         except (ExchangeDown, RateLimited):
             raise
         except Exception:
-            return self._unknown_or_empty(batch, expires_after), False
+            items, dropped = self._unknown_or_empty(batch, expires_after)
+            if dropped:
+                call.dropped = True
+            return items, False
         try:
             outcomes = parse_cancel_response(raw, len(batch))
             items: list[CancelAllItem] = []
@@ -1148,13 +1213,19 @@ class HyperliquidAdapter(ExchangeAdapter):
                         )
                     )
                     continue
-                return self._unknown_or_empty(batch, expires_after), False
+                items, dropped = self._unknown_or_empty(batch, expires_after)
+                if dropped:
+                    call.dropped = True
+                return items, False
             return items, False
         except asyncio.CancelledError:
             raise
         except Exception:
             if attempted:
-                return self._unknown_or_empty(batch, expires_after), True
+                items, dropped = self._unknown_or_empty(batch, expires_after)
+                if dropped:
+                    call.dropped = True
+                return items, True
             raise
 
     def _cancel_all_item(
@@ -1233,13 +1304,19 @@ class HyperliquidAdapter(ExchangeAdapter):
         items: list[CancelAllItem],
         account_ref: str,
         fallback_unresolved: bool,
+        call: _CancelCallState | None = None,
     ) -> CancelAllResult:
         unresolved = fallback_unresolved
         try:
             unresolved = self._ledger.has_unresolved(account_ref)
         except Exception:
             unresolved = True
-        return CancelAllResult(items=items, local_unresolved=unresolved)
+        if call is not None and call.dropped:
+            unresolved = True
+        try:
+            return CancelAllResult(items=items, local_unresolved=unresolved)
+        except Exception:
+            return CancelAllResult.model_construct(items=items, local_unresolved=True)
 
     async def _set_leverage_send(
         self,

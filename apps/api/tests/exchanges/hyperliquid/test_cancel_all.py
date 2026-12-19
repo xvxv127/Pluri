@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -527,6 +528,103 @@ async def test_cancel_all_builder_failure_after_send_marks_current_unknown() -> 
     assert all(item.conclusive_after_ms == expected for item in result.items[:50])
     assert result.items[50].outcome is CancelOutcome.NOT_SENT
     assert result.items[50].reason == "hyperliquid cancel batch was not sent"
+
+
+async def test_cancel_all_unknown_builder_failure_sets_local_unresolved() -> None:
+    adapter, venue, _clock = _trading()
+    _seed_many(venue, 51)
+    original = adapter._cancel_all_item
+    calls = {"n": 0}
+    trial_calls = 51 * 4
+
+    def _fail_real_and_unknown(*args: object, **kwargs: object) -> object:
+        calls["n"] += 1
+        if calls["n"] <= trial_calls:
+            return original(*args, **kwargs)
+        outcome = args[2] if len(args) > 2 else kwargs.get("outcome")
+        if outcome is CancelOutcome.CANCELLED or outcome is CancelOutcome.UNKNOWN:
+            raise RuntimeError("builder failed after send")
+        return original(*args, **kwargs)
+
+    adapter._cancel_all_item = _fail_real_and_unknown  # type: ignore[method-assign]
+    result = await adapter.cancel_all(_session(), None)
+    assert result.local_unresolved is True
+    assert venue.action_calls == 1
+
+
+async def test_cancel_all_two_concurrent_calls_send_once() -> None:
+    adapter, venue, _clock = _trading()
+    await _place(adapter, _btc(), 1, "30000")
+    await _place(adapter, _btc(), 2, "29900")
+    await _place(adapter, _btc(), 3, "29800")
+    before = venue.action_calls
+    first, second = await asyncio.gather(
+        adapter.cancel_all(_session(), None),
+        adapter.cancel_all(_session(), None),
+    )
+    results = [first, second]
+    cancelled = [item for item in results if len(item.items) == 3]
+    empty = [item for item in results if item.items == []]
+    assert venue.action_calls == before + 1
+    assert len(cancelled) == 1
+    assert all(item.outcome is CancelOutcome.CANCELLED for item in cancelled[0].items)
+    assert len(empty) == 1
+    assert venue.live_orders() == []
+
+
+async def test_cancel_all_failed_read_releases_the_lock() -> None:
+    adapter, venue, _clock = _trading()
+    await _place(adapter, _btc(), 1, "30000")
+    original = adapter.get_open_orders
+    calls = {"n": 0}
+
+    async def _fail_once(session: AdapterSession) -> list:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ExchangeDown("hyperliquid exchange is unavailable")
+        return await original(session)
+
+    adapter.get_open_orders = _fail_once  # type: ignore[method-assign]
+    with pytest.raises(ExchangeDown):
+        await adapter.cancel_all(_session(), None)
+    result = await adapter.cancel_all(_session(), None)
+    assert len(result.items) == 1
+    assert result.items[0].outcome is CancelOutcome.CANCELLED
+    assert venue.live_orders() == []
+
+
+async def test_cancel_all_five_concurrent_calls_send_no_more_than_one_call() -> None:
+    adapter, venue, _clock = _trading()
+    await _place(adapter, _btc(), 1, "30000")
+    await _place(adapter, _btc(), 2, "29900")
+    await _place(adapter, _btc(), 3, "29800")
+    before = venue.action_calls
+    results = await asyncio.gather(
+        *[adapter.cancel_all(_session(), None) for _ in range(5)]
+    )
+    assert venue.action_calls == before + 1
+    assert sum(len(item.items) for item in results) == 3
+    assert venue.live_orders() == []
+
+
+async def test_cancel_all_adapter_holds_no_per_call_batch_state() -> None:
+    adapter, venue, _clock = _trading()
+    await _place(adapter, _btc(), 1, "30000")
+    venue.arm("drop_reply")
+    other, other_venue, _other_clock = _trading()
+    await other.place_order(
+        _session(),
+        _intent(_btc(), _client_id(2), "29900"),
+    )
+    first, second = await asyncio.gather(
+        adapter.cancel_all(_session(), None),
+        other.cancel_all(_session(), None),
+    )
+    assert first.items[0].outcome is CancelOutcome.UNKNOWN
+    assert second.items[0].outcome is CancelOutcome.CANCELLED
+    assert not any(name.startswith("_cancel_batch_") for name in vars(adapter))
+    assert not any(name.startswith("_cancel_batch_") for name in vars(other))
+    assert other_venue.live_orders() == []
 
 
 async def test_get_open_orders_never_returns_an_order_without_a_venue_id() -> None:
