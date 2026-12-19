@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -45,8 +46,15 @@ class _MsClock:
 
 
 class _Guard:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.fail_on: int | None = None
+        self.error: Exception | None = None
+
     async def ensure_within_limit(self) -> None:
-        return None
+        self.calls += 1
+        if self.fail_on is not None and self.calls == self.fail_on and self.error is not None:
+            raise self.error
 
 
 def _utc() -> datetime:
@@ -80,7 +88,10 @@ def _session(*, account_ref: str = "acct-1", secret: str | None = _KEY) -> Adapt
     )
 
 
-def _trading() -> tuple[HyperliquidAdapter, SimVenue, _MsClock]:
+def _trading(
+    guard: _Guard | None = None,
+    info: object | None = None,
+) -> tuple[HyperliquidAdapter, SimVenue, _MsClock]:
     clock = _MsClock()
     venue = SimVenue(clock, agent_address=_AGENT)
     venue.set_mid("BTC", Decimal("46027.5"))
@@ -88,14 +99,37 @@ def _trading() -> tuple[HyperliquidAdapter, SimVenue, _MsClock]:
     adapter = HyperliquidAdapter(
         HyperliquidNetwork.TESTNET,
         _MASTER,
-        venue,
+        venue if info is None else info,
         _utc,
         exchange_client=venue,
         nonce_manager=NonceManager(clock),
-        skew_guard=_Guard(),
+        skew_guard=_Guard() if guard is None else guard,
         ms_clock=clock,
     )
     return adapter, venue, clock
+
+
+class _OpenOrdersOverride:
+    """SIMULATED info stand-in. Replaces only the frontendOpenOrders reply."""
+
+    SIMULATED = True
+
+    def __init__(self, venue: SimVenue, rows: object) -> None:
+        self._venue = venue
+        self._rows = rows
+
+    async def post_info(self, request_type: str, **params: object) -> object:
+        if request_type == "frontendOpenOrders":
+            return copy.deepcopy(self._rows)
+        return await self._venue.post_info(request_type, **params)
+
+
+def _open_row(**overrides: object) -> dict[str, object]:
+    raw = load_json("testnet_account/frontendOpenOrders.json")
+    assert isinstance(raw, list) and raw and isinstance(raw[0], dict)
+    row = copy.deepcopy(raw[0])
+    row.update(overrides)
+    return row
 
 
 def _client_id(index: int) -> str:
@@ -343,3 +377,110 @@ def test_cancel_all_weight_matches_the_declared_formula() -> None:
     )
     assert adapter.rate_limits.default_request_weights["cancel_all"] == expected
     assert adapter.capabilities.supports_cancel_all is True
+
+
+def _seed_many(venue: SimVenue, count: int) -> None:
+    for index in range(count):
+        venue.seed_open_order(
+            "BTC",
+            cloid="0x" + _client_id(index + 1),
+            price=Decimal("30000"),
+            size=Decimal("0.001"),
+        )
+
+
+async def test_cancel_all_unclear_first_batch_then_connect_failure_returns_mixed() -> None:
+    adapter, venue, clock = _trading()
+    _seed_many(venue, 51)
+    venue.arm("drop_reply")
+    venue.arm("fail_connect")
+    result = await adapter.cancel_all(_session(), None)
+    expected = clock.now + _EXPIRES + _CONCLUSIVE
+    assert venue.action_calls == 2
+    assert len(result.items) == 51
+    assert all(item.outcome is CancelOutcome.UNKNOWN for item in result.items[:50])
+    assert all(item.conclusive_after_ms == expected for item in result.items[:50])
+    assert result.items[50].outcome is CancelOutcome.NOT_SENT
+    assert result.items[50].reason == "hyperliquid cancel batch was not sent"
+
+
+async def test_cancel_all_skew_failure_on_second_batch_marks_later_not_sent() -> None:
+    guard = _Guard()
+    adapter, venue, _clock = _trading(guard)
+    _seed_many(venue, 51)
+    guard.fail_on = 2
+    guard.error = ValidationFailed("hyperliquid clock skew is too large")
+    result = await adapter.cancel_all(_session(), None)
+    assert venue.action_calls == 1
+    assert all(item.outcome is CancelOutcome.CANCELLED for item in result.items[:50])
+    assert result.items[50].outcome is CancelOutcome.NOT_SENT
+
+
+async def test_cancel_all_instrument_resolution_failure_sends_nothing() -> None:
+    adapter, venue, _clock = _trading()
+    await _place(adapter, _btc(), 1, "30000")
+    before = venue.action_calls
+
+    async def _fail(_symbol: str) -> object:
+        raise ValidationFailed("hyperliquid instrument is unknown")
+
+    adapter._perpetual_for_symbol = _fail  # type: ignore[method-assign]
+    with pytest.raises(ValidationFailed):
+        await adapter.cancel_all(_session(), None)
+    assert venue.action_calls == before
+
+
+async def test_cancel_all_unexpected_error_on_second_batch_marks_later_not_sent() -> None:
+    guard = _Guard()
+    adapter, venue, _clock = _trading(guard)
+    _seed_many(venue, 51)
+    guard.fail_on = 2
+    guard.error = RuntimeError("injected batch failure")
+    result = await adapter.cancel_all(_session(), None)
+    assert venue.action_calls == 1
+    assert all(item.outcome is CancelOutcome.CANCELLED for item in result.items[:50])
+    assert result.items[50].outcome is CancelOutcome.NOT_SENT
+
+
+async def test_cancel_all_result_keeps_open_orders_read_order_and_unique_ids() -> None:
+    adapter, venue, _clock = _trading()
+    await _place(adapter, _btc(), 1, "30000")
+    await _place(adapter, _eth(), 2, "2000")
+    venue.seed_open_order("BTC", cloid=None, price=Decimal("29800"), size=Decimal("0.001"))
+    opened = await adapter.get_open_orders(_session())
+    result = await adapter.cancel_all(_session(), None)
+    assert [item.exchange_order_id for item in result.items] == [
+        order.exchange_order_id for order in opened
+    ]
+    ids = [item.exchange_order_id for item in result.items]
+    assert len(ids) == len(set(ids))
+
+
+async def test_get_open_orders_never_returns_a_spot_or_unknown_coin() -> None:
+    venue_clock = _MsClock()
+    venue = SimVenue(venue_clock, agent_address=_AGENT)
+    info = _OpenOrdersOverride(venue, [_open_row(coin="@107")])
+    adapter, _venue, _clock = _trading(info=info)
+    with pytest.raises(ValidationFailed) as caught:
+        await adapter.get_open_orders(_session())
+    assert "could not be read" in caught.value.message or "universe" in caught.value.message
+    before = venue.action_calls
+    with pytest.raises(ValidationFailed):
+        await adapter.cancel_all(_session(), None)
+    assert venue.action_calls == before
+
+
+async def test_get_open_orders_never_returns_an_order_without_a_venue_id() -> None:
+    venue_clock = _MsClock()
+    venue = SimVenue(venue_clock, agent_address=_AGENT)
+    row = _open_row()
+    del row["oid"]
+    info = _OpenOrdersOverride(venue, [row])
+    adapter, _venue, _clock = _trading(info=info)
+    with pytest.raises(ValidationFailed) as caught:
+        await adapter.get_open_orders(_session())
+    assert caught.value.message == "hyperliquid frontendOpenOrders response could not be read"
+    before = venue.action_calls
+    with pytest.raises(ValidationFailed):
+        await adapter.cancel_all(_session(), None)
+    assert venue.action_calls == before
