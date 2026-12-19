@@ -190,6 +190,7 @@ class PreflightFailed(DomainModel):
 
 class AttemptStarted(_AttemptEvent):
     not_before_lookup_ms: NonNegInt
+    claim_id: ShortId
 
 
 class AdapterPlaced(_AttemptEvent):

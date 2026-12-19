@@ -114,7 +114,7 @@ async def test_postgres_restart_sees_committed_sending_leg(
     )
     started = await repo.apply_event(
         LEG_ID,
-        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
         NOW,
     )
     assert started.status is LegStatus.SENDING
@@ -139,8 +139,8 @@ async def test_postgres_concurrent_different_events_same_sequence(
         FINGERPRINT,
         NOW,
     )
-    first = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50)
-    second = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=99)
+    first = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1")
+    second = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=99, claim_id="claim1")
     results = await asyncio.gather(
         first_repo.apply_event(LEG_ID, first, NOW),
         second_repo.apply_event(LEG_ID, second, NOW),
@@ -171,7 +171,7 @@ async def test_postgres_concurrent_identical_events(
         FINGERPRINT,
         NOW,
     )
-    event = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50)
+    event = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1")
     first, second = await asyncio.gather(
         first_repo.apply_event(LEG_ID, event, NOW),
         second_repo.apply_event(LEG_ID, event, NOW),
@@ -214,7 +214,7 @@ async def test_postgres_apply_failure_leaves_both_tables_untouched(
     with pytest.raises(InjectedTestFailure, match="injected apply failure"):
         await repo.apply_event(
             LEG_ID,
-            AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+            AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
             NOW,
         )
     psycopg = psycopg_module()
@@ -244,7 +244,7 @@ async def test_postgres_recovery_after_write_ahead_crash(
     )
     started = await repo.apply_event(
         LEG_ID,
-        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
         NOW,
     )
     assert started.status is LegStatus.SENDING
@@ -296,7 +296,12 @@ async def test_postgres_lock_timeout_raises_storage_busy(
             with pytest.raises(StorageBusy) as caught:
                 await repo.apply_event(
                     LEG_ID,
-                    AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+                    AttemptStarted(
+                        sequence=1,
+                        attempt_no=1,
+                        not_before_lookup_ms=50,
+                        claim_id="claim1",
+                    ),
                     NOW,
                 )
             assert caught.value.code == "storage_busy"
@@ -391,7 +396,7 @@ async def _call_public_method(repo: PostgresEngineRepository, method: str) -> No
     if method == "apply_event":
         await repo.apply_event(
             LEG_ID,
-            AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+            AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
             NOW,
         )
         return
@@ -494,7 +499,7 @@ async def test_postgres_retry_after_unknown_commit_is_safe(
         NOW,
     )
     flaky = PostgresEngineRepository(_FailAfterCommit(migrated_database_url))
-    event = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50)
+    event = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1")
     with pytest.raises(StorageBusy):
         await flaky.apply_event(LEG_ID, event, NOW)
     retried = await good.apply_event(LEG_ID, event, NOW)

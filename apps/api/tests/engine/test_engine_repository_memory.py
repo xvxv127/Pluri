@@ -42,7 +42,7 @@ async def test_snapshot_restore_keeps_committed_sending_leg(
     )
     started = await repo.apply_event(
         LEG_ID,
-        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
         NOW,
     )
     assert started.status is LegStatus.SENDING

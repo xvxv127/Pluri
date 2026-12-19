@@ -134,7 +134,10 @@ def test_every_status_and_event_type_pair(status: LegStatus, event_type: type) -
 def test_pending_attempt_started_creates_attempt_one() -> None:
     leg = pending_leg()
     started = apply(
-        leg, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50)
+        leg,
+        AttemptStarted(
+            sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"
+        ),
     )
     assert started.status is LegStatus.SENDING
     assert started.version == 1
@@ -297,6 +300,7 @@ def test_resend_creates_the_next_attempt_only_after_attempt_started() -> None:
             sequence=next_seq(pending),
             attempt_no=2,
             not_before_lookup_ms=100,
+            claim_id="claim1",
         ),
     )
     assert started.status is LegStatus.SENDING
@@ -311,6 +315,7 @@ def test_resend_creates_the_next_attempt_only_after_attempt_started() -> None:
                 sequence=next_seq(pending),
                 attempt_no=1,
                 not_before_lookup_ms=100,
+                claim_id="claim1",
             ),
         )
 
@@ -318,11 +323,11 @@ def test_resend_creates_the_next_attempt_only_after_attempt_started() -> None:
 def test_duplicate_last_sequence_is_exact_noop() -> None:
     started = apply(
         pending_leg(),
-        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
     )
     again = apply(
         started,
-        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
     )
     assert again is started
 
@@ -330,7 +335,7 @@ def test_duplicate_last_sequence_is_exact_noop() -> None:
 def test_sequence_gap_and_out_of_order_are_illegal() -> None:
     started = apply(
         pending_leg(),
-        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
     )
     with pytest.raises(IllegalTransition, match="gap"):
         apply(started, AdapterRejected(sequence=3, attempt_no=1, reason="no"))
@@ -366,12 +371,12 @@ def test_contradiction_order_report_on_rejected_attempt() -> None:
 def test_fold_equals_live_state() -> None:
     start = pending_leg()
     events = [
-        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
         AdapterUnclear(sequence=2, attempt_no=1, conclusive_after_ms=CONCLUSIVE),
         LookupNotFound(sequence=3, attempt_no=1, now_ms=NOW_EARLY),
         LookupNotFound(sequence=3, attempt_no=1, now_ms=NOW_LATE),
         ResendRequested(sequence=4, attempt_no=1, now_ms=NOW_LATE),
-        AttemptStarted(sequence=5, attempt_no=2, not_before_lookup_ms=50),
+        AttemptStarted(sequence=5, attempt_no=2, not_before_lookup_ms=50, claim_id="claim1"),
         AdapterPlaced(
             sequence=6,
             attempt_no=2,
@@ -533,7 +538,12 @@ def test_needs_review_stays_absorbing_after_late_fill() -> None:
 def _unclear_with_times(not_before: int, conclusive: int):
     started = apply(
         pending_leg(),
-        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=not_before),
+        AttemptStarted(
+            sequence=1,
+            attempt_no=1,
+            not_before_lookup_ms=not_before,
+            claim_id="claim1",
+        ),
     )
     return apply(
         started,
