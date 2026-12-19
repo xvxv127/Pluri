@@ -252,7 +252,9 @@ def classify_cancel_error(exc: BaseException) -> PlaceClass:
     """Classify a cancel_order error.
 
     The adapter docstring does not mark any cancel_order error as provably
-    not sent. ExchangeRejected is a definite refusal. Everything else is UNCLEAR.
+    not sent. ExchangeRejected is a definite refusal. UnknownOutcome and every
+    other error stay UNCLEAR. Nothing here maps an unknown outcome to REJECTED
+    or NOT_SENT.
     """
     if isinstance(exc, ExchangeRejected):
         return PlaceClass.REJECTED
@@ -262,9 +264,12 @@ def classify_cancel_error(exc: BaseException) -> PlaceClass:
 def classify_cancel_all_error(exc: BaseException) -> PlaceClass:
     """Classify a cancel_all error.
 
-    The adapter raises a TradingError only when nothing was sent. Anything
-    else is UNCLEAR.
+    The adapter raises a TradingError only when nothing was sent, except
+    UnknownOutcome, which means the outcome is unknown. UnknownOutcome is
+    UNCLEAR. Other TradingErrors are NOT_SENT. Anything else is UNCLEAR.
     """
+    if isinstance(exc, UnknownOutcome):
+        return PlaceClass.UNCLEAR
     if isinstance(exc, TradingError):
         return PlaceClass.NOT_SENT
     return PlaceClass.UNCLEAR
@@ -1239,8 +1244,11 @@ def _partial_cancel_reason(result: CancelAllResult) -> str:
     cancelled = sum(1 for item in result.items if item.outcome is CancelOutcome.CANCELLED)
     rejected = sum(1 for item in result.items if item.outcome is CancelOutcome.REJECTED)
     not_sent = sum(1 for item in result.items if item.outcome is CancelOutcome.NOT_SENT)
+    unsupported = result.skipped_unsupported_orders
     return (
-        f"PARTIAL_CANCEL cancelled={cancelled} rejected={rejected} not_sent={not_sent}"
+        "PARTIAL_CANCEL "
+        f"cancelled={cancelled} rejected={rejected} not_sent={not_sent} "
+        f"unsupported={unsupported}"
     )
 
 

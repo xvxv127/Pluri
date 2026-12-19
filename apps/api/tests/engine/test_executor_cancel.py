@@ -640,15 +640,54 @@ async def test_cancel_all_result_mapping(engine_store, result, status, code) -> 
     stored = await repo.get_leg(USER, LEG)
     assert stored.status is status
     if status is LegStatus.REJECTED:
-        assert stored.attempts[-1].reason.startswith("PARTIAL_CANCEL")
-        assert "oid-" not in stored.attempts[-1].reason
-        assert TARGET not in stored.attempts[-1].reason
+        reason = stored.attempts[-1].reason
+        assert reason.startswith("PARTIAL_CANCEL")
+        assert "unsupported=" in reason
+        assert "oid-" not in reason
+        assert TARGET not in reason
+        assert len(reason) <= 128
 
 
-async def test_cancel_all_raised_before_send_is_not_sent(engine_store) -> None:
+async def test_all_cancelled_with_unsupported_left_is_rejected_not_done(
+    engine_store,
+) -> None:
     repo = engine_store.repo
     await _store_cancel_all(repo)
-    adapter = ScriptedCancelAll(cancel_error=ExchangeDown("down"))
+    result = CancelAllResult(
+        items=[_item(CancelOutcome.CANCELLED)],
+        local_unresolved=False,
+        skipped_unsupported_orders=2,
+    )
+    adapter = ScriptedCancelAll(result=result)
+    report = await _cancel_all_executor(repo, adapter).execute_stored_action(USER, REQUEST)
+    assert report.legs[0].result is ResultCode.REFUSED_RECORDED
+    stored = await repo.get_leg(USER, LEG)
+    assert stored.status is LegStatus.REJECTED
+    assert stored.status is not LegStatus.DONE
+    assert stored.attempts[-1].reason == (
+        "PARTIAL_CANCEL cancelled=1 rejected=0 not_sent=0 unsupported=2"
+    )
+
+
+async def test_cancel_all_unknown_outcome_is_unclear(engine_store) -> None:
+    repo = engine_store.repo
+    await _store_cancel_all(repo)
+    adapter = ScriptedCancelAll(cancel_error=UnknownOutcome("unclear"))
+    report = await _cancel_all_executor(repo, adapter).execute_stored_action(USER, REQUEST)
+    assert report.legs[0].result is ResultCode.UNCLEAR_RECORDED
+    stored = await repo.get_leg(USER, LEG)
+    assert stored.status is LegStatus.UNCLEAR
+    assert stored.status is not LegStatus.FAILED_NOT_SENT
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ValidationFailed("bad"), ExchangeDown("down"), RateLimited("slow")],
+)
+async def test_cancel_all_raised_before_send_is_not_sent(engine_store, error) -> None:
+    repo = engine_store.repo
+    await _store_cancel_all(repo)
+    adapter = ScriptedCancelAll(cancel_error=error)
     report = await _cancel_all_executor(repo, adapter).execute_stored_action(USER, REQUEST)
     assert report.legs[0].result is ResultCode.NOT_SENT_RECORDED
     stored = await repo.get_leg(USER, LEG)
