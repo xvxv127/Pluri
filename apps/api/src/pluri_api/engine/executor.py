@@ -1,4 +1,4 @@
-"""Send phase for opening and closing orders. Persist the attempt, then call the adapter once."""
+"""Send phase for opening, closing and cancel. Persist the attempt, then call once."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID, uuid4
 
-from pluri_api.domain.enums import OrderStatus, PositionSide, RequestType
+from pluri_api.domain.enums import CancelOutcome, OrderStatus, PositionSide, RequestType
 from pluri_api.domain.errors import (
     AuthFailed,
     ExchangeDown,
@@ -20,11 +20,18 @@ from pluri_api.domain.errors import (
     InsufficientMargin,
     NotSupported,
     RateLimited,
+    TradingError,
     UnknownOutcome,
     ValidationFailed,
 )
 from pluri_api.domain.ids import derive_client_order_id
-from pluri_api.domain.models import ExchangeOrder, Instrument, OrderIntent, Position
+from pluri_api.domain.models import (
+    CancelAllResult,
+    ExchangeOrder,
+    Instrument,
+    OrderIntent,
+    Position,
+)
 from pluri_api.engine.enums import ActionStatus, LegStatus
 from pluri_api.engine.machine import IllegalTransition, derive_action_status
 from pluri_api.engine.models import (
@@ -37,6 +44,7 @@ from pluri_api.engine.models import (
     AttemptStarted,
     EngineEvent,
     Leg,
+    OperationDone,
     PreflightFailed,
     fill_matches_status,
 )
@@ -48,7 +56,14 @@ from pluri_api.engine.repository import (
     StorageBusy,
     StorageIntegrityError,
 )
-from pluri_api.engine.specs import PLACEHOLDER_CLIENT_ORDER_ID, OrderSpec
+from pluri_api.engine.specs import (
+    PLACEHOLDER_CLIENT_ORDER_ID,
+    CancelAllSpec,
+    CancelSpec,
+    LegSpec,
+    OrderSpec,
+    spec_exchange_code,
+)
 from pluri_api.exchanges.session import AdapterSession
 
 logger = logging.getLogger(__name__)
@@ -92,6 +107,25 @@ class ClosePositionAdapter(Protocol):
 
     async def get_positions(self, session: AdapterSession) -> list[Position]:
         """Read positions for the pre-send check. The checker itself uses a read-only port."""
+
+
+class CancelOrderAdapter(Protocol):
+    async def cancel_order(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        client_order_id: str,
+    ) -> ExchangeOrder:
+        """Cancel one order once. Never retry. This port cannot place or close."""
+
+
+class CancelAllAdapter(Protocol):
+    async def cancel_all(
+        self,
+        session: AdapterSession,
+        instrument: Instrument | None,
+    ) -> CancelAllResult:
+        """Cancel open orders once. Never retry. This port cannot place or close."""
 
 
 class LegSessionProvider(Protocol):
@@ -202,6 +236,40 @@ def _spec_matches_leg(spec: OrderSpec, leg: Leg) -> bool:
     return True
 
 
+def _operation_spec_matches_leg(spec: LegSpec, leg: Leg, kind: RequestType) -> bool:
+    if kind is RequestType.CANCEL:
+        if not isinstance(spec, CancelSpec):
+            return False
+        return spec.instrument.exchange_code == leg.exchange_code
+    if kind is RequestType.CANCEL_ALL:
+        if not isinstance(spec, CancelAllSpec):
+            return False
+        return spec_exchange_code(spec) == leg.exchange_code
+    return False
+
+
+def classify_cancel_error(exc: BaseException) -> PlaceClass:
+    """Classify a cancel_order error.
+
+    The adapter docstring does not mark any cancel_order error as provably
+    not sent. ExchangeRejected is a definite refusal. Everything else is UNCLEAR.
+    """
+    if isinstance(exc, ExchangeRejected):
+        return PlaceClass.REJECTED
+    return PlaceClass.UNCLEAR
+
+
+def classify_cancel_all_error(exc: BaseException) -> PlaceClass:
+    """Classify a cancel_all error.
+
+    The adapter raises a TradingError only when nothing was sent. Anything
+    else is UNCLEAR.
+    """
+    if isinstance(exc, TradingError):
+        return PlaceClass.NOT_SENT
+    return PlaceClass.UNCLEAR
+
+
 def _presend_conflict_report(stored: Leg) -> LegReport:
     if stored.status is LegStatus.SKIPPED_INVALID:
         return LegReport(leg=stored, result=ResultCode.PRESEND_REFUSED)
@@ -217,7 +285,7 @@ def _session_matches_leg(session: AdapterSession, leg: Leg) -> bool:
 
 
 class Executor:
-    """Send PENDING opening and closing legs. Never edits a leg except through apply_event."""
+    """Send PENDING opening, closing and cancel legs. Edits a leg only through apply_event."""
 
     def __init__(
         self,
@@ -227,6 +295,8 @@ class Executor:
         sleeper: Sleeper,
         config: ExecutorConfig | None = None,
         presend_checker: PreSendChecker | None = None,
+        cancel_checker: PreSendChecker | None = None,
+        cancel_all_checker: PreSendChecker | None = None,
     ) -> None:
         self._repo = repo
         self._provider = provider
@@ -234,6 +304,8 @@ class Executor:
         self._sleeper = sleeper
         self._config = config or ExecutorConfig()
         self._presend_checker = presend_checker
+        self._cancel_checker = cancel_checker
+        self._cancel_all_checker = cancel_all_checker
 
     async def execute_stored_action(
         self, user_id: str, request_id: UUID
@@ -244,6 +316,20 @@ class Executor:
                 return self._kind_blocked_report(action)
             specs = await self._repo.get_order_specs(user_id, request_id)
             return await self._execute_close_action(user_id, action, specs)
+        if record.kind is RequestType.CANCEL:
+            if self._cancel_checker is None:
+                return self._kind_blocked_report(action)
+            specs = await self._repo.get_leg_specs(user_id, request_id)
+            return await self._execute_operation_action(
+                user_id, action, specs, RequestType.CANCEL
+            )
+        if record.kind is RequestType.CANCEL_ALL:
+            if self._cancel_all_checker is None:
+                return self._kind_blocked_report(action)
+            specs = await self._repo.get_leg_specs(user_id, request_id)
+            return await self._execute_operation_action(
+                user_id, action, specs, RequestType.CANCEL_ALL
+            )
         if record.kind is not RequestType.OPEN:
             return self._kind_blocked_report(action)
         specs = await self._repo.get_order_specs(user_id, request_id)
@@ -353,7 +439,7 @@ class Executor:
         blocked = await self._refuse_unless_open(user_id, leg)
         if blocked is not None:
             if blocked.result is ResultCode.KIND_NOT_SUPPORTED:
-                return await self._maybe_send_close(user_id, leg)
+                return await self._maybe_send_stored(user_id, leg)
             return blocked
 
         intent = plan.get(leg_id)
@@ -406,8 +492,8 @@ class Executor:
             return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
         return None
 
-    async def _maybe_send_close(self, user_id: str, leg: Leg) -> LegReport:
-        """CLOSE without a checker stays KIND_NOT_SUPPORTED. With a checker, send the close."""
+    async def _maybe_send_stored(self, user_id: str, leg: Leg) -> LegReport:
+        """CLOSE, CANCEL and CANCEL_ALL need a checker. SET_LEVERAGE stays refused."""
         try:
             record, _action = await self._repo.get_action(user_id, leg.request_id)
         except (NotFound, StorageBusy, StorageIntegrityError) as exc:
@@ -417,13 +503,31 @@ class Executor:
                 result=ResultCode.NOT_STARTED_STORAGE,
                 error_class=type(exc).__name__,
             )
-        if record.kind is not RequestType.CLOSE or self._presend_checker is None:
-            return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
-        try:
-            spec = await self._repo.get_order_spec(user_id, leg.leg_id)
-        except NotFound:
-            return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
-        return await self.send_close_leg(user_id, leg.leg_id, spec)
+        if record.kind is RequestType.CLOSE:
+            if self._presend_checker is None:
+                return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
+            try:
+                spec = await self._repo.get_order_spec(user_id, leg.leg_id)
+            except NotFound:
+                return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
+            return await self.send_close_leg(user_id, leg.leg_id, spec)
+        if record.kind is RequestType.CANCEL:
+            if self._cancel_checker is None:
+                return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
+            try:
+                spec = await self._repo.get_leg_spec(user_id, leg.leg_id)
+            except NotFound:
+                return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
+            return await self.send_cancel_leg(user_id, leg.leg_id, spec)
+        if record.kind is RequestType.CANCEL_ALL:
+            if self._cancel_all_checker is None:
+                return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
+            try:
+                spec = await self._repo.get_leg_spec(user_id, leg.leg_id)
+            except NotFound:
+                return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
+            return await self.send_cancel_all_leg(user_id, leg.leg_id, spec)
+        return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
 
     async def send_close_leg(
         self, user_id: str, leg_id: UUID, spec: OrderSpec | None
@@ -469,19 +573,130 @@ class Executor:
             except Exception as exc:
                 logger.info("leg %s error %s", leg_id, type(exc).__name__)
 
+    async def _execute_operation_action(
+        self,
+        user_id: str,
+        action: Action,
+        specs: Mapping[UUID, LegSpec],
+        kind: RequestType,
+    ) -> ExecutionReport:
+        reports: dict[UUID, LegReport] = {}
+        pending: list[Leg] = []
+        for leg in action.legs:
+            if leg.status is not LegStatus.PENDING:
+                reports[leg.leg_id] = LegReport(leg=leg, result=ResultCode.SKIPPED_NOT_PENDING)
+            else:
+                pending.append(leg)
+
+        async def run_one(leg: Leg) -> None:
+            try:
+                spec = specs.get(leg.leg_id)
+                if kind is RequestType.CANCEL:
+                    reports[leg.leg_id] = await self.send_cancel_leg(
+                        user_id, leg.leg_id, spec
+                    )
+                else:
+                    reports[leg.leg_id] = await self.send_cancel_all_leg(
+                        user_id, leg.leg_id, spec
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
+                stored = await self._safe_leg(user_id, leg.leg_id, leg)
+                reports[leg.leg_id] = LegReport(
+                    leg=stored,
+                    result=_fallback_code(stored.status),
+                    error_class=type(exc).__name__,
+                )
+
+        if pending:
+            await asyncio.gather(*(run_one(leg) for leg in pending))
+
+        ordered = tuple(reports[leg.leg_id] for leg in action.legs)
+        rebuilt = Action(
+            request_id=action.request_id,
+            legs=tuple(item.leg for item in ordered),
+        )
+        return ExecutionReport(legs=ordered, action_status=derive_action_status(rebuilt))
+
+    async def send_cancel_leg(
+        self, user_id: str, leg_id: UUID, spec: LegSpec | None
+    ) -> LegReport:
+        """Send one CANCEL leg. The target client id is the stored spec, never the derived id."""
+        return await self._send_operation_leg(
+            user_id, leg_id, spec, RequestType.CANCEL, self._cancel_checker
+        )
+
+    async def send_cancel_all_leg(
+        self, user_id: str, leg_id: UUID, spec: LegSpec | None
+    ) -> LegReport:
+        """Send one CANCEL_ALL leg. The scope is the stored spec."""
+        return await self._send_operation_leg(
+            user_id, leg_id, spec, RequestType.CANCEL_ALL, self._cancel_all_checker
+        )
+
+    async def _send_operation_leg(
+        self,
+        user_id: str,
+        leg_id: UUID,
+        spec: LegSpec | None,
+        kind: RequestType,
+        checker: PreSendChecker | None,
+    ) -> LegReport:
+        leg = await self._repo.get_leg(user_id, leg_id)
+        if leg.status is not LegStatus.PENDING:
+            return LegReport(leg=leg, result=ResultCode.SKIPPED_NOT_PENDING)
+        if checker is None:
+            logger.info("leg %s result %s", leg.leg_id, ResultCode.KIND_NOT_SUPPORTED.value)
+            return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
+        if spec is None or not _operation_spec_matches_leg(spec, leg, kind):
+            return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
+
+        try:
+            session_cm = self._provider.open(user_id, leg.account_ref, leg.exchange_code)
+            adapter, session = await session_cm.__aenter__()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("leg %s error %s", leg_id, type(exc).__name__)
+            return LegReport(
+                leg=leg,
+                result=ResultCode.PROVIDER_UNAVAILABLE,
+                error_class=type(exc).__name__,
+            )
+
+        try:
+            if not _session_matches_leg(session, leg):
+                return LegReport(leg=leg, result=ResultCode.PROVIDER_UNAVAILABLE)
+            checked = await self._run_presend(
+                user_id, leg, spec, adapter, session, checker
+            )
+            if checked is not None:
+                return checked
+            return await self._claim_and_operate(
+                user_id, leg, spec, adapter, session, kind
+            )
+        finally:
+            try:
+                await session_cm.__aexit__(None, None, None)
+            except Exception as exc:
+                logger.info("leg %s error %s", leg_id, type(exc).__name__)
+
     async def _run_presend(
         self,
         user_id: str,
         leg: Leg,
-        spec: OrderSpec,
+        spec: LegSpec,
         adapter: object,
         session: AdapterSession,
+        checker: PreSendChecker | None = None,
     ) -> LegReport | None:
-        checker = self._presend_checker
-        if checker is None:
+        used = self._presend_checker if checker is None else checker
+        if used is None:
             return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
         try:
-            result = await checker.check(leg, spec, session, adapter)  # type: ignore[arg-type]
+            result = await used.check(leg, spec, session, adapter)  # type: ignore[arg-type]
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -609,6 +824,203 @@ class Executor:
             if isinstance(exc, UnknownOutcome):
                 return exc
             return exc
+
+    async def _claim_and_operate(
+        self,
+        user_id: str,
+        leg: Leg,
+        spec: LegSpec,
+        adapter: object,
+        session: AdapterSession,
+        kind: RequestType,
+    ) -> LegReport:
+        claim_id = uuid4().hex
+        now = self._clock.now_ms()
+        attempt_no = len(leg.attempts) + 1
+        started = AttemptStarted(
+            sequence=leg.last_sequence + 1,
+            attempt_no=attempt_no,
+            not_before_lookup_ms=(
+                now + self._config.unclear_margin_ms + self._config.start_slack_ms
+            ),
+            claim_id=claim_id,
+        )
+        claimed = await self._commit_started(user_id, leg, started)
+        if isinstance(claimed, LegReport):
+            return claimed
+
+        if claimed.status is not LegStatus.SENDING or not claimed.attempts:
+            return await self._after_failed_claim(user_id, leg.leg_id)
+        last = claimed.attempts[-1]
+        if last.attempt_no != attempt_no:
+            return await self._after_failed_claim(user_id, leg.leg_id)
+
+        derived = derive_client_order_id(claimed.request_id, claimed.leg_id, last.attempt_no)
+        if derived != last.client_order_id:
+            raise RuntimeError("stored client_order_id is not the derived id")
+
+        logger.info(
+            "leg %s attempt %s event %s",
+            claimed.leg_id,
+            last.attempt_no,
+            "AttemptStarted",
+        )
+        if self._clock.now_ms() > now + self._config.start_slack_ms:
+            late = AdapterNotSent(
+                sequence=claimed.last_sequence + 1,
+                attempt_no=last.attempt_no,
+                reason="StartedTooLate",
+            )
+            recorded = await self._commit_outcome(claimed, late)
+            if recorded is None:
+                stored = await self._safe_leg(user_id, claimed.leg_id, claimed)
+                logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
+                return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
+            return LegReport(leg=recorded, result=ResultCode.NOT_SENT_RECORDED)
+        if kind is RequestType.CANCEL:
+            outcome = await self._cancel_once(adapter, session, spec)
+            event = self._event_for_cancel(claimed, last.attempt_no, outcome)
+        else:
+            outcome = await self._cancel_all_once(adapter, session, spec)
+            event = self._event_for_cancel_all(claimed, last.attempt_no, outcome)
+        recorded = await self._commit_outcome(claimed, event)
+        if recorded is None:
+            stored = await self._safe_leg(user_id, claimed.leg_id, claimed)
+            logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
+            return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
+        return LegReport(leg=recorded, result=_result_for_event(event))
+
+    async def _cancel_once(
+        self,
+        adapter: object,
+        session: AdapterSession,
+        spec: LegSpec,
+    ) -> ExchangeOrder | BaseException:
+        if not isinstance(spec, CancelSpec):
+            return ValidationFailed("cancel spec is required")
+        try:
+            return await asyncio.wait_for(
+                adapter.cancel_order(  # type: ignore[attr-defined]
+                    session, spec.instrument, spec.target_order_ref
+                ),
+                timeout=self._config.send_timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("cancel_order error %s", type(exc).__name__)
+            if isinstance(exc, UnknownOutcome):
+                return exc
+            return exc
+
+    async def _cancel_all_once(
+        self,
+        adapter: object,
+        session: AdapterSession,
+        spec: LegSpec,
+    ) -> CancelAllResult | BaseException:
+        if not isinstance(spec, CancelAllSpec):
+            return ValidationFailed("cancel-all spec is required")
+        try:
+            return await asyncio.wait_for(
+                adapter.cancel_all(session, spec.instrument),  # type: ignore[attr-defined]
+                timeout=self._config.send_timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("cancel_all error %s", type(exc).__name__)
+            if isinstance(exc, UnknownOutcome):
+                return exc
+            return exc
+
+    def _event_for_cancel(
+        self,
+        leg: Leg,
+        attempt_no: int,
+        outcome: ExchangeOrder | BaseException,
+    ) -> EngineEvent:
+        sequence = leg.last_sequence + 1
+        not_before = leg.attempts[-1].not_before_lookup_ms
+        if isinstance(outcome, BaseException):
+            return self._event_for_cancel_error(sequence, attempt_no, outcome, not_before)
+        if not isinstance(outcome, ExchangeOrder):
+            return AdapterUnclear(
+                sequence=sequence, attempt_no=attempt_no, conclusive_after_ms=not_before
+            )
+        if outcome.status is OrderStatus.CANCELLED:
+            return OperationDone(sequence=sequence, attempt_no=attempt_no)
+        if outcome.status in {
+            OrderStatus.FILLED,
+            OrderStatus.REJECTED,
+            OrderStatus.EXPIRED,
+        }:
+            return AdapterRejected(
+                sequence=sequence, attempt_no=attempt_no, reason="TARGET_NOT_CANCELLED"
+            )
+        return AdapterUnclear(
+            sequence=sequence, attempt_no=attempt_no, conclusive_after_ms=not_before
+        )
+
+    def _event_for_cancel_error(
+        self,
+        sequence: int,
+        attempt_no: int,
+        exc: BaseException,
+        not_before: int,
+    ) -> EngineEvent:
+        kind = classify_cancel_error(exc)
+        if kind is PlaceClass.REJECTED:
+            return AdapterRejected(
+                sequence=sequence, attempt_no=attempt_no, reason=_reason_for(exc)
+            )
+        conclusive = not_before
+        if isinstance(exc, UnknownOutcome) and exc.conclusive_after_ms is not None:
+            conclusive = exc.conclusive_after_ms
+        return AdapterUnclear(
+            sequence=sequence, attempt_no=attempt_no, conclusive_after_ms=conclusive
+        )
+
+    def _event_for_cancel_all(
+        self,
+        leg: Leg,
+        attempt_no: int,
+        outcome: CancelAllResult | BaseException,
+    ) -> EngineEvent:
+        sequence = leg.last_sequence + 1
+        not_before = leg.attempts[-1].not_before_lookup_ms
+        if isinstance(outcome, BaseException):
+            kind = classify_cancel_all_error(outcome)
+            if kind is PlaceClass.NOT_SENT:
+                return AdapterNotSent(
+                    sequence=sequence, attempt_no=attempt_no, reason=_reason_for(outcome)
+                )
+            conclusive = not_before
+            if isinstance(outcome, UnknownOutcome) and outcome.conclusive_after_ms is not None:
+                conclusive = outcome.conclusive_after_ms
+            return AdapterUnclear(
+                sequence=sequence, attempt_no=attempt_no, conclusive_after_ms=conclusive
+            )
+        if not isinstance(outcome, CancelAllResult):
+            return AdapterUnclear(
+                sequence=sequence, attempt_no=attempt_no, conclusive_after_ms=not_before
+            )
+        if outcome.local_unresolved or any(
+            item.outcome is CancelOutcome.UNKNOWN for item in outcome.items
+        ):
+            return AdapterUnclear(
+                sequence=sequence, attempt_no=attempt_no, conclusive_after_ms=not_before
+            )
+        if (
+            all(item.outcome is CancelOutcome.CANCELLED for item in outcome.items)
+            and outcome.skipped_unsupported_orders == 0
+        ):
+            return OperationDone(sequence=sequence, attempt_no=attempt_no)
+        return AdapterRejected(
+            sequence=sequence,
+            attempt_no=attempt_no,
+            reason=_partial_cancel_reason(outcome),
+        )
 
     async def _claim_and_send(
         self,
@@ -823,8 +1235,17 @@ class Executor:
             return fallback
 
 
+def _partial_cancel_reason(result: CancelAllResult) -> str:
+    cancelled = sum(1 for item in result.items if item.outcome is CancelOutcome.CANCELLED)
+    rejected = sum(1 for item in result.items if item.outcome is CancelOutcome.REJECTED)
+    not_sent = sum(1 for item in result.items if item.outcome is CancelOutcome.NOT_SENT)
+    return (
+        f"PARTIAL_CANCEL cancelled={cancelled} rejected={rejected} not_sent={not_sent}"
+    )
+
+
 def _result_for_event(event: EngineEvent) -> ResultCode:
-    if isinstance(event, AdapterPlaced):
+    if isinstance(event, (AdapterPlaced, OperationDone)):
         return ResultCode.SENT_RECORDED
     if isinstance(event, AdapterRejected):
         return ResultCode.REFUSED_RECORDED
