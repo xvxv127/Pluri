@@ -54,7 +54,7 @@ from pluri_api.engine.models import (
     LookupFound,
 )
 from pluri_api.engine.recovery import RecoveryResult
-from pluri_api.engine.repository import NotFound, StorageIntegrityError
+from pluri_api.engine.repository import NotFound, StorageBusy, StorageIntegrityError
 from pluri_api.engine.serialization import event_from_payload
 
 NOTE = "checked-by-hand"
@@ -176,6 +176,41 @@ async def test_happy_path_resolves_review_and_unclear(
     assert payload["note"] == NOTE
     assert payload["resolution"] == resolution.value
     assert payload["filled_quantity"] == filled
+
+
+class KindReadRepo(FaultRepo):
+    """TEST ONLY. Makes the action-kind read fail."""
+
+    def __init__(self, inner, error: BaseException) -> None:
+        super().__init__(inner)
+        self.error = error
+
+    async def get_action(self, user_id: str, request_id: UUID):
+        del user_id, request_id
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        StorageBusy("storage is busy"),
+        StorageIntegrityError("storage integrity check failed"),
+        NotFound("action was not found"),
+    ],
+)
+async def test_kind_read_error_writes_nothing(engine_store, error) -> None:
+    inner = engine_store.repo
+    stored = await seed_unclear(inner)
+    before = await inner.list_events(USER, LEG)
+    repo = KindReadRepo(inner, error)
+    with pytest.raises(type(error)):
+        await _resolve(
+            _service(repo),
+            resolution=ManualResolution.CANCELLED,
+            filled="0",
+        )
+    assert await inner.get_leg(USER, LEG) == stored
+    assert await inner.list_events(USER, LEG) == before
 
 
 async def test_other_user_leg_is_not_found_and_writes_nothing(engine_store) -> None:
