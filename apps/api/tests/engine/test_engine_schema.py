@@ -45,6 +45,13 @@ def _psycopg():
     return pytest.importorskip("psycopg")
 
 
+def _sql():
+    _psycopg()
+    from psycopg import sql
+
+    return sql
+
+
 def _url_for_database(url: str, database: str) -> str:
     parsed = urlparse(url)
     return urlunparse(parsed._replace(path="/" + database))
@@ -65,11 +72,12 @@ def db() -> Iterator[object]:
             "PLURI_TEST_DATABASE_URL is not set; schema tests need the CI throwaway Postgres"
         )
     psycopg = _psycopg()
+    sql = _sql()
     database = "engine_test_" + uuid4().hex
     admin = psycopg.connect(_URL, autocommit=True)
     conn = None
     try:
-        admin.execute(f'CREATE DATABASE "{database}"')
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
         conn = psycopg.connect(_url_for_database(_URL, database))
         # No parameters: psycopg then sends the file as-is, including '%' and '?'.
         conn.execute(_migration_sql())
@@ -78,7 +86,11 @@ def db() -> Iterator[object]:
     finally:
         if conn is not None:
             conn.close()
-        admin.execute(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)')
+        admin.execute(
+            sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
+                sql.Identifier(database)
+            )
+        )
         admin.close()
 
 
@@ -469,24 +481,40 @@ def test_rls_is_enabled_on_all_three_tables(db) -> None:
 
 def test_rls_blocks_ordinary_role_reads_and_inserts(db) -> None:
     psycopg = _psycopg()
+    sql = _sql()
     user_id, request_id, _leg_id = _seed(db)
     role = "engine_rls_" + uuid4().hex
-    db.execute(
-        f'CREATE ROLE "{role}" NOSUPERUSER NOBYPASSRLS NOINHERIT LOGIN PASSWORD %s',
-        ("rls-throwaway",),
-    )
-    db.execute(f'GRANT CONNECT ON DATABASE "{db.info.dbname}" TO "{role}"')
-    db.execute(f'GRANT USAGE ON SCHEMA public TO "{role}"')
-    db.execute(
-        f'GRANT SELECT, INSERT, UPDATE ON engine_actions, engine_legs, engine_events TO "{role}"'
-    )
-    db.commit()
-    other = psycopg.connect(
-        _url_for_database(_URL, db.info.dbname),
-        user=role,
-        password="rls-throwaway",
-    )
+    password = uuid4().hex
+    other = None
     try:
+        db.execute(
+            sql.SQL(
+                "CREATE ROLE {} NOSUPERUSER NOBYPASSRLS NOINHERIT LOGIN PASSWORD {}"
+            ).format(sql.Identifier(role), sql.Literal(password))
+        )
+        db.execute(
+            sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                sql.Identifier(db.info.dbname),
+                sql.Identifier(role),
+            )
+        )
+        db.execute(
+            sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
+                sql.Identifier("public"),
+                sql.Identifier(role),
+            )
+        )
+        db.execute(
+            sql.SQL(
+                "GRANT SELECT, INSERT, UPDATE ON engine_actions, engine_legs, engine_events TO {}"
+            ).format(sql.Identifier(role))
+        )
+        db.commit()
+        other = psycopg.connect(
+            _url_for_database(_URL, db.info.dbname),
+            user=role,
+            password=password,
+        )
         assert other.execute("SELECT count(*) FROM engine_actions").fetchone()[0] == 0
         assert other.execute("SELECT count(*) FROM engine_legs").fetchone()[0] == 0
         assert other.execute("SELECT count(*) FROM engine_events").fetchone()[0] == 0
@@ -506,9 +534,14 @@ def test_rls_blocks_ordinary_role_reads_and_inserts(db) -> None:
         assert user_id == "user-1"
         assert request_id
     finally:
-        other.close()
-        db.execute(f'DROP OWNED BY "{role}"')
-        db.execute(f'DROP ROLE "{role}"')
+        if other is not None:
+            other.close()
+        db.rollback()
+        try:
+            db.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
+        except psycopg.Error:
+            db.rollback()
+        db.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
         db.commit()
 
 
