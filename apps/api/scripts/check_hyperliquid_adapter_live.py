@@ -1,7 +1,7 @@
 """Live testnet check for the Hyperliquid adapter. Dry run unless --run is given.
 
 The application never imports this. Testnet only. Nothing is sent unless --run
-is given. Stages 2, 3 and 4 also need --allow-orders. The key, addresses, order
+is given. Stages 2, 3, 4 and 5 also need --allow-orders. The key, addresses, order
 ids, venue ids and raw replies are never printed. CI never runs this.
 """
 
@@ -31,6 +31,7 @@ from pydantic import SecretStr, ValidationError  # noqa: E402
 
 from pluri_api.domain.enums import (  # noqa: E402
     ExchangeEnvironment,
+    MarginMode,
     OrderSide,
     OrderStatus,
     OrderType,
@@ -42,14 +43,18 @@ from pluri_api.domain.errors import (  # noqa: E402
     ExchangeRejected,
     InsufficientMargin,
     TradingError,
+    UnknownOutcome,
     ValidationFailed,
 )
 from pluri_api.domain.ids import derive_client_order_id  # noqa: E402
 from pluri_api.domain.models import ExchangeOrder, Instrument, OrderIntent  # noqa: E402
 from pluri_api.exchanges.hyperliquid.account import (  # noqa: E402
     AccountMode,
+    ActiveAssetLeverage,
+    LeverageType,
     agent_seconds_left,
     parse_account_abstraction,
+    parse_active_asset_data,
     parse_extra_agents,
 )
 from pluri_api.exchanges.hyperliquid.adapter import (  # noqa: E402
@@ -94,6 +99,7 @@ _STAGE2_FRACTION = Decimal("0.80")
 _STAGE4_FRACTION = Decimal("0.50")
 _STAGE4_MIN_NOTIONAL = Decimal("100000")
 _STAGE4_EQUITY_MULT = Decimal("200")
+_STAGE5_TARGET = 5
 _DAY_SECONDS = 86_400
 _FILL_LOOKBACK = timedelta(days=7)
 _OX_HEX = re.compile(r"(?i)0x[0-9a-f]+")
@@ -228,7 +234,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument("--run", action="store_true")
     parser.add_argument("--allow-orders", action="store_true")
-    parser.add_argument("--stage", type=int, choices=(1, 2, 3, 4))
+    parser.add_argument("--stage", type=int, choices=(1, 2, 3, 4, 5))
     return parser.parse_args(argv[1:])
 
 
@@ -238,9 +244,9 @@ def print_plan(output: Output) -> None:
     output("dry run, nothing sent")
     output("testnet only; mainnet is refused")
     output("nothing is sent unless --run is given")
-    output("exactly one stage runs per invocation: --stage 1|2|3|4")
+    output("exactly one stage runs per invocation: --stage 1|2|3|4|5")
     output("stage 1 needs --run only")
-    output("stages 2, 3 and 4 also need --allow-orders")
+    output("stages 2, 3, 4 and 5 also need --allow-orders")
     output("stage 1 read-only sends: clock probe, validate_credentials, list_instruments,")
     output("  balances, positions, open orders, recent fills, raw userFillsByTime, account mode")
     output("stage 1 places no order")
@@ -257,6 +263,11 @@ def print_plan(output: Output) -> None:
     output("  never below 100000 USD, expected to be rejected for margin")
     output("stage 4b sends: one small far-from-market BUY GTC limit signed with a throwaway key")
     output("stage 4 prices and sizes are computed from the live mid, equity and BTC rules")
+    output("stage 5 refuses to start unless BTC leverage is cross and there is no open order")
+    output("  and no BTC position")
+    output("stage 5 sends: set BTC cross leverage to 5, read it back, restore the starting")
+    output("  leverage, and read it back")
+    output("stage 5 restores the starting leverage even if the change or confirm failed")
     output("computed prices and sizes cannot be known offline")
 
 
@@ -962,6 +973,131 @@ async def run_stage4(
         _handle_stage4_place_error(log, "stage 4b", agent_id, error)
 
 
+async def _read_btc_leverage(runtime: CheckRuntime) -> ActiveAssetLeverage:
+    """Read BTC leverage with the adapter's activeAssetData parser."""
+    raw = await runtime.info.post_info(
+        "activeAssetData",
+        user=runtime.master,
+        coin="BTC",
+    )
+    return parse_active_asset_data(raw, "BTC")
+
+
+def _print_first_update_leverage(log: CheckLog, error: BaseException | None) -> None:
+    if error is None:
+        log.emit("updateLeverage reply ok")
+        return
+    log.emit(type(error).__name__)
+    if isinstance(error, ExchangeRejected):
+        log.emit(f"exchange_code {redact_exchange_text(error.exchange_code)}")
+        log.emit(f"exchange_text {redact_exchange_text(error.exchange_text)}")
+
+
+def _leverage_is(parsed: ActiveAssetLeverage, mode: LeverageType, value: int) -> bool:
+    return parsed.leverage_mode is mode and parsed.leverage_value == value
+
+
+async def _restore_btc_leverage(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    instrument: Instrument,
+    starting: int,
+) -> None:
+    """Put BTC leverage back. Always attempt the confirm read. Never retry a send."""
+    log.emit("stage 5 restore")
+    send_error: BaseException | None = None
+    try:
+        await runtime.adapter.set_leverage(
+            runtime.session,
+            instrument,
+            starting,
+            MarginMode.CROSS,
+        )
+    except UnknownOutcome as error:
+        send_error = error
+        log.emit(type(error).__name__)
+        log.emit("MANUAL CHECK NEEDED (BTC leverage may have changed)")
+        log.failed = True
+    except Exception as error:
+        send_error = error
+        if isinstance(error, ExchangeRejected):
+            log.emit(type(error).__name__)
+            log.emit(f"exchange_code {redact_exchange_text(error.exchange_code)}")
+            log.emit(f"exchange_text {redact_exchange_text(error.exchange_text)}")
+        else:
+            log.emit(f"FAIL unexpected {type(error).__name__}")
+        log.failed = True
+    try:
+        parsed = await _read_btc_leverage(runtime)
+    except Exception as error:
+        log.emit(f"FAIL unexpected {type(error).__name__}")
+        log.check("BTC leverage restored", False)
+        return
+    restored = _leverage_is(parsed, LeverageType.CROSS, starting)
+    if send_error is not None:
+        log.check("BTC leverage restored", False, str(parsed.leverage_value))
+        return
+    log.check("BTC leverage restored", restored, str(parsed.leverage_value))
+
+
+async def run_stage5(runtime: CheckRuntime, log: CheckLog) -> None:
+    if await _probe_or_stop(runtime, log) is None:
+        return
+    instruments = await runtime.adapter.list_instruments(runtime.session)
+    instrument = _btc_instrument(instruments)
+    try:
+        start = await _read_btc_leverage(runtime)
+    except Exception as error:
+        log.emit(f"FAIL unexpected {type(error).__name__}")
+        log.failed = True
+        return
+    if start.leverage_mode is not LeverageType.CROSS:
+        log.check("BTC leverage type is cross", False, start.leverage_mode.value)
+        log.emit("stage 5 refused: BTC leverage is not cross")
+        return
+    log.check("BTC leverage type is cross", True, "cross")
+    starting = start.leverage_value
+    log.emit(f"BTC starting leverage {starting}")
+    positions = await runtime.adapter.get_positions(runtime.session)
+    open_orders = await runtime.adapter.get_open_orders(runtime.session)
+    if _btc_positions(positions) or open_orders:
+        log.check("stage 5 refuses existing position or open order", False)
+        log.emit("stage 5 refused: a BTC position or an open order already exists")
+        return
+    log.check("stage 5 refuses existing position or open order", True, "clear")
+    try:
+        try:
+            await runtime.adapter.set_leverage(
+                runtime.session,
+                instrument,
+                _STAGE5_TARGET,
+                MarginMode.CROSS,
+            )
+            _print_first_update_leverage(log, None)
+            log.check("set BTC leverage to 5", True)
+        except UnknownOutcome as error:
+            _print_first_update_leverage(log, error)
+            log.emit("MANUAL CHECK NEEDED (BTC leverage may have changed)")
+            log.failed = True
+        except ExchangeRejected as error:
+            _print_first_update_leverage(log, error)
+            log.check("set BTC leverage to 5", False)
+        except Exception as error:
+            log.emit(type(error).__name__)
+            log.emit(f"FAIL unexpected {type(error).__name__}")
+            log.failed = True
+        try:
+            current = await _read_btc_leverage(runtime)
+            confirmed = _leverage_is(current, LeverageType.CROSS, _STAGE5_TARGET)
+            detail = f"{current.leverage_mode.value} {current.leverage_value}"
+            log.check("BTC leverage is cross 5", confirmed, detail)
+        except Exception as error:
+            log.emit(f"FAIL unexpected {type(error).__name__}")
+            log.failed = True
+    finally:
+        await _restore_btc_leverage(runtime, log, instrument, starting)
+
+
 def _print_paste(log: CheckLog, stage: int, output: Output, simulated: bool) -> None:
     output("PASTE")
     if simulated:
@@ -987,10 +1123,10 @@ async def run_check(
         print_plan(emit)
         return 0
     if args.stage is None:
-        emit("ERROR: --run needs --stage 1|2|3|4")
+        emit("ERROR: --run needs --stage 1|2|3|4|5")
         return 1
-    if args.stage in {2, 3, 4} and not args.allow_orders:
-        emit("ERROR: stages 2, 3 and 4 need --allow-orders")
+    if args.stage in {2, 3, 4, 5} and not args.allow_orders:
+        emit("ERROR: stages 2, 3, 4 and 5 need --allow-orders")
         return 1
     require_testnet_network(HyperliquidNetwork.TESTNET)
     owned = runtime is None
@@ -1007,8 +1143,10 @@ async def run_check(
                 await run_stage2(runtime, log, run_id)
             elif args.stage == 3:
                 await run_stage3(runtime, log, run_id)
-            else:
+            elif args.stage == 4:
                 await run_stage4(runtime, log, run_id)
+            else:
+                await run_stage5(runtime, log)
         except Exception as error:
             log.emit(f"FAIL unexpected {type(error).__name__}")
             if args.stage in {2, 3, 4}:

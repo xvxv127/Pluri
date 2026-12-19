@@ -142,6 +142,7 @@ async def test_dry_run_makes_zero_network_calls(monkeypatch: pytest.MonkeyPatch)
     assert "stage 2" in text
     assert "stage 3" in text
     assert "stage 4" in text
+    assert "stage 5" in text
 
 
 @pytest.mark.asyncio
@@ -168,7 +169,7 @@ async def test_order_stages_without_allow_orders_refuse() -> None:
     venue = SimVenue(clock, agent_address=_AGENT)
     runtime = await _simulated_runtime(module, venue, clock)
     try:
-        for stage in ("2", "3", "4"):
+        for stage in ("2", "3", "4", "5"):
             lines: list[object] = []
             code = await module.run_check(
                 ["check_hyperliquid_adapter_live.py", "--run", "--stage", stage],
@@ -193,6 +194,9 @@ def test_plan_lists_what_each_stage_sends() -> None:
     assert "SELL MARKET reduce_only" in text
     assert "notional 200 times equity" in text
     assert "throwaway key" in text
+    assert "stage 5" in text
+    assert "set BTC cross leverage to 5" in text
+    assert "restore the starting" in text
     assert "cannot be known offline" in text
 
 
@@ -560,7 +564,7 @@ async def test_simulated_stage_output_contains_no_secrets_or_venue_ids() -> None
     runtime = await _simulated_runtime(module, venue, clock)
     texts: list[str] = []
     try:
-        for stage in ("1", "2", "3"):
+        for stage in ("1", "2", "3", "5"):
             code, text = await _run_simulated(module, runtime, stage)
             assert code == 0, text
             _paste_block(text)
@@ -655,7 +659,7 @@ async def test_run_output_is_only_the_paste_block() -> None:
     venue = SimVenue(clock, agent_address=_AGENT)
     runtime = await _simulated_runtime(module, venue, clock)
     try:
-        for stage in ("1", "2", "3"):
+        for stage in ("1", "2", "3", "5"):
             code, text = await _run_simulated(module, runtime, stage)
             assert code == 0, text
             _paste_block(text)
@@ -675,3 +679,169 @@ async def test_run_output_is_only_the_paste_block() -> None:
         _paste_block(text)
     finally:
         await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_dry_run_lists_stage_5() -> None:
+    module = _script()
+    lines: list[object] = []
+    code = await module.run_check(["check_hyperliquid_adapter_live.py"], output=lines.append)
+    text = "\n".join(str(item) for item in lines)
+    assert code == 0
+    assert "stage 5" in text
+    assert "set BTC cross leverage to 5" in text
+    assert "restore the starting" in text
+
+
+@pytest.mark.asyncio
+async def test_stage5_without_allow_orders_refuses() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    lines: list[object] = []
+    try:
+        code = await module.run_check(
+            ["check_hyperliquid_adapter_live.py", "--run", "--stage", "5"],
+            output=lines.append,
+            runtime=runtime,
+        )
+    finally:
+        await runtime.close()
+    assert code == 1
+    assert any("allow-orders" in str(item) for item in lines)
+    assert venue.action_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_simulated_stage5_leverage_round_trip_passes() -> None:
+    assert SIMULATED is True
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "5")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 0, text
+    assert "SIMULATED" in block
+    assert "updateLeverage reply ok" in block
+    assert "PASS BTC leverage is cross 5" in block
+    assert "PASS BTC leverage restored 20" in block
+    assert "STAGE PASS" in block
+    assert venue.coin_leverage("BTC") == {"type": "cross", "value": 20}
+
+
+@pytest.mark.asyncio
+async def test_stage5_refuses_when_btc_leverage_is_not_cross() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.set_coin_leverage("BTC", "isolated", 20)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "5")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "stage 5 refused: BTC leverage is not cross" in block
+    assert venue.action_calls == 0
+    assert venue.coin_leverage("BTC") == {"type": "isolated", "value": 20}
+
+
+@pytest.mark.asyncio
+async def test_stage5_unknown_outcome_prints_manual_check_and_restores() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.arm("drop_reply")
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "5")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "UnknownOutcome" in block
+    assert "MANUAL CHECK NEEDED (BTC leverage may have changed)" in block
+    assert "stage 5 restore" in block
+    assert "PASS BTC leverage restored 20" in block
+    assert "STAGE FAIL" in block
+    assert venue.coin_leverage("BTC") == {"type": "cross", "value": 20}
+    assert venue.action_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_stage5_restore_failure_is_its_own_fail_line() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    original = runtime.adapter.set_leverage
+    calls = {"n": 0}
+
+    async def flaky(*args: object, **kwargs: object) -> None:
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise RuntimeError("restore failed")
+        await original(*args, **kwargs)
+
+    runtime.adapter.set_leverage = flaky
+    try:
+        code, text = await _run_simulated(module, runtime, "5")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "PASS BTC leverage is cross 5" in block
+    assert "FAIL BTC leverage restored" in block
+    assert "STAGE FAIL" in block
+    assert calls["n"] == 2
+
+
+@pytest.mark.parametrize("blocker", ["order", "position"])
+@pytest.mark.asyncio
+async def test_stage5_refuses_when_open_order_or_btc_position_exists(blocker: str) -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    if blocker == "order":
+        venue._store("BTC", 0, True, Decimal("0.001"), Decimal("100"), "Gtc", False, None)
+    else:
+        venue._positions["BTC"] = Decimal("0.001")
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "5")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "stage 5 refused: a BTC position or an open order already exists" in block
+    assert venue.action_calls == 0
+    assert venue.coin_leverage("BTC") == {"type": "cross", "value": 20}
+
+
+@pytest.mark.asyncio
+async def test_simulated_stage5_output_contains_no_secrets() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "5")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 0, text
+    assert _KEY not in text
+    assert _MASTER not in text
+    assert _AGENT not in text
+    assert "87654321" not in text
+    assert "87654322" not in text
+    assert "76543210" not in text
+    assert "76543211" not in text
+    assert "65432109" not in text
+    assert "STAGE PASS" in block
