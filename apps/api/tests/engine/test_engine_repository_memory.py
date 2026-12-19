@@ -1,0 +1,62 @@
+import pytest
+from tests.engine.helpers import LEG_ID, REQUEST_ID, pending_leg
+from tests.engine.repository_contract import (
+    CONTRACT_CHECKS,
+    FINGERPRINT,
+    NOW,
+    USER,
+    check_random_sequences_match_fold,
+)
+
+from pluri_api.domain.enums import RequestType
+from pluri_api.engine.enums import AttemptState, LegStatus
+from pluri_api.engine.memory_repository import InMemoryEngineRepository
+from pluri_api.engine.models import Action, AttemptStarted
+from pluri_api.engine.repository import NotFound
+from pluri_api.engine.serialization import event_from_payload
+
+
+@pytest.fixture
+def repo() -> InMemoryEngineRepository:
+    return InMemoryEngineRepository()
+
+
+@pytest.mark.parametrize("check", CONTRACT_CHECKS, ids=lambda item: item.__name__)
+async def test_memory_repository_contract(repo: InMemoryEngineRepository, check) -> None:
+    await check(repo)
+
+
+def test_memory_repository_random_sequences_match_fold() -> None:
+    check_random_sequences_match_fold(InMemoryEngineRepository)
+
+
+async def test_snapshot_restore_keeps_committed_sending_leg(
+    repo: InMemoryEngineRepository,
+) -> None:
+    await repo.create_action(
+        USER,
+        Action(request_id=REQUEST_ID, legs=(pending_leg(),)),
+        RequestType.OPEN,
+        FINGERPRINT,
+        NOW,
+    )
+    started = await repo.apply_event(
+        LEG_ID,
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+        NOW,
+    )
+    assert started.status is LegStatus.SENDING
+    snapshot = repo.snapshot()
+    restarted = InMemoryEngineRepository()
+    restarted.restore(snapshot)
+    restored = await restarted.get_leg(LEG_ID)
+    assert restored == started
+    assert restored.attempts[-1].state is AttemptState.SENDING
+    events = await restarted.list_events(LEG_ID)
+    assert len(events) == 1
+    assert event_from_payload(events[0].payload).sequence == 1
+    open_legs = await restarted.list_open_attempts_for_recovery()
+    assert len(open_legs) == 1
+    assert open_legs[0].leg_id == LEG_ID
+    with pytest.raises(NotFound):
+        await restarted.get_action("other", REQUEST_ID)

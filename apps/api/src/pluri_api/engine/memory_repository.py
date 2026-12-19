@@ -1,0 +1,205 @@
+import asyncio
+import copy
+from uuid import UUID
+
+from pluri_api.domain.enums import RequestType
+from pluri_api.engine.enums import AttemptState
+from pluri_api.engine.machine import apply
+from pluri_api.engine.models import Action, EngineEvent, Leg, LookupNotFound
+from pluri_api.engine.records import ActionRecord, EventRecord
+from pluri_api.engine.repository import EventConflict, NotFound, RequestIdConflict
+from pluri_api.engine.serialization import (
+    event_from_payload,
+    event_to_payload,
+    payloads_equal,
+)
+
+_OPEN_ATTEMPTS = frozenset({AttemptState.SENDING, AttemptState.UNCLEAR})
+
+
+class InMemoryEngineRepository:
+    """In-process engine store. Test double for the later Postgres repository.
+
+    SIMULATED storage: nothing here is a database. Snapshot and restore exist
+    only so tests can prove a restart sees the last committed state.
+    """
+
+    def __init__(self) -> None:
+        self._actions: dict[tuple[str, UUID], ActionRecord] = {}
+        self._action_legs: dict[tuple[str, UUID], tuple[UUID, ...]] = {}
+        self._legs: dict[UUID, Leg] = {}
+        self._initial_legs: dict[UUID, Leg] = {}
+        self._events: dict[UUID, list[EventRecord]] = {}
+        self._leg_locks: dict[UUID, asyncio.Lock] = {}
+        self._create_lock = asyncio.Lock()
+        self._fail_create_on_leg_index: int | None = None
+        self._fail_apply_between_writes = False
+
+    def arm_create_failure_on_leg(self, index: int) -> None:
+        """Test only. Fail while storing this leg index, then store nothing."""
+        self._fail_create_on_leg_index = index
+
+    def arm_apply_failure_between_writes(self) -> None:
+        """Test only. Fail after the new leg is computed and before either write."""
+        self._fail_apply_between_writes = True
+
+    def snapshot(self) -> dict[str, object]:
+        """Test only. Deep copy of committed state."""
+        return {
+            "actions": copy.deepcopy(self._actions),
+            "action_legs": copy.deepcopy(self._action_legs),
+            "legs": copy.deepcopy(self._legs),
+            "initial_legs": copy.deepcopy(self._initial_legs),
+            "events": copy.deepcopy(self._events),
+        }
+
+    def restore(self, snapshot: dict[str, object]) -> None:
+        """Test only. Replace live state with a snapshot, as after a restart."""
+        self._actions = copy.deepcopy(snapshot["actions"])  # type: ignore[assignment]
+        self._action_legs = copy.deepcopy(snapshot["action_legs"])  # type: ignore[assignment]
+        self._legs = copy.deepcopy(snapshot["legs"])  # type: ignore[assignment]
+        self._initial_legs = copy.deepcopy(snapshot["initial_legs"])  # type: ignore[assignment]
+        self._events = copy.deepcopy(snapshot["events"])  # type: ignore[assignment]
+        self._leg_locks = {}
+        self._fail_create_on_leg_index = None
+        self._fail_apply_between_writes = False
+
+    def initial_leg(self, leg_id: UUID) -> Leg:
+        """Test only. The leg as stored at create_action, before any event."""
+        leg = self._initial_legs.get(leg_id)
+        if leg is None:
+            raise NotFound("leg was not found")
+        return _copy_leg(leg)
+
+    async def create_action(
+        self,
+        user_id: str,
+        action: Action,
+        kind: RequestType,
+        request_fingerprint: str,
+        now_ms: int,
+    ) -> tuple[ActionRecord, Action, bool]:
+        async with self._create_lock:
+            key = (user_id, action.request_id)
+            existing = self._actions.get(key)
+            if existing is not None:
+                if existing.request_fingerprint != request_fingerprint:
+                    raise RequestIdConflict("request_id was reused with a different fingerprint")
+                return _copy_record(existing), self._action_from_store(key), False
+            record = ActionRecord(
+                user_id=user_id,
+                request_id=action.request_id,
+                kind=kind,
+                request_fingerprint=request_fingerprint,
+                created_ms=now_ms,
+            )
+            pending_legs: dict[UUID, Leg] = {}
+            pending_events: dict[UUID, list[EventRecord]] = {}
+            for index, leg in enumerate(action.legs):
+                if self._fail_create_on_leg_index == index:
+                    self._fail_create_on_leg_index = None
+                    raise RuntimeError("injected create failure")
+                if leg.leg_id in self._legs or leg.leg_id in pending_legs:
+                    raise RequestIdConflict("leg_id is already stored")
+                pending_legs[leg.leg_id] = _copy_leg(leg)
+                pending_events[leg.leg_id] = []
+            self._actions[key] = record
+            self._action_legs[key] = tuple(leg.leg_id for leg in action.legs)
+            for leg_id, stored in pending_legs.items():
+                self._legs[leg_id] = stored
+                self._initial_legs[leg_id] = _copy_leg(stored)
+                self._events[leg_id] = pending_events[leg_id]
+            return _copy_record(record), self._action_from_store(key), True
+
+    async def get_action(self, user_id: str, request_id: UUID) -> tuple[ActionRecord, Action]:
+        key = (user_id, request_id)
+        record = self._actions.get(key)
+        if record is None:
+            raise NotFound("action was not found")
+        return _copy_record(record), self._action_from_store(key)
+
+    async def get_leg(self, leg_id: UUID) -> Leg:
+        leg = self._legs.get(leg_id)
+        if leg is None:
+            raise NotFound("leg was not found")
+        return _copy_leg(leg)
+
+    async def list_events(self, leg_id: UUID) -> list[EventRecord]:
+        if leg_id not in self._legs:
+            raise NotFound("leg was not found")
+        return [_copy_event(item) for item in self._events[leg_id]]
+
+    async def apply_event(self, leg_id: UUID, event: EngineEvent, now_ms: int) -> Leg:
+        lock = self._leg_locks.setdefault(leg_id, asyncio.Lock())
+        async with lock:
+            current = self._legs.get(leg_id)
+            if current is None:
+                raise NotFound("leg was not found")
+            payload = event_to_payload(event)
+            if current.last_sequence > 0 and event.sequence == current.last_sequence:
+                stored = self._event_at(leg_id, event.sequence)
+                if stored is None:
+                    raise EventConflict("stored sequence has no event row")
+                if payloads_equal(stored.payload, payload):
+                    return _copy_leg(current)
+                raise EventConflict("sequence was reused with a different payload")
+            updated = apply(current, event)
+            if _unchanged(current, updated):
+                if isinstance(event, LookupNotFound):
+                    return _copy_leg(current)
+                return _copy_leg(current)
+            record = EventRecord(
+                leg_id=leg_id,
+                sequence=event.sequence,
+                event_type=type(event).__name__,
+                payload=payload,
+                recorded_ms=now_ms,
+                resulting_status=updated.status,
+                resulting_version=updated.version,
+            )
+            if self._fail_apply_between_writes:
+                self._fail_apply_between_writes = False
+                raise RuntimeError("injected apply failure")
+            self._legs[leg_id] = _copy_leg(updated)
+            self._events[leg_id] = [*self._events[leg_id], record]
+            return _copy_leg(updated)
+
+    async def list_open_attempts_for_recovery(self) -> list[Leg]:
+        found: list[Leg] = []
+        for leg in self._legs.values():
+            if leg.attempts and leg.attempts[-1].state in _OPEN_ATTEMPTS:
+                found.append(_copy_leg(leg))
+        return found
+
+    def _action_from_store(self, key: tuple[str, UUID]) -> Action:
+        record = self._actions[key]
+        legs = tuple(_copy_leg(self._legs[leg_id]) for leg_id in self._action_legs[key])
+        return Action(request_id=record.request_id, legs=legs)
+
+    def _event_at(self, leg_id: UUID, sequence: int) -> EventRecord | None:
+        for item in self._events[leg_id]:
+            if item.sequence == sequence:
+                return item
+        return None
+
+
+def _copy_leg(leg: Leg) -> Leg:
+    return Leg.model_validate(leg.model_dump())
+
+
+def _copy_record(record: ActionRecord) -> ActionRecord:
+    return ActionRecord.model_validate(record.model_dump())
+
+
+def _copy_event(record: EventRecord) -> EventRecord:
+    copied = EventRecord.model_validate(record.model_dump())
+    event_from_payload(copied.payload)
+    return copied
+
+
+def _unchanged(before: Leg, after: Leg) -> bool:
+    return (
+        after.version == before.version
+        and after.last_sequence == before.last_sequence
+        and after.status is before.status
+    )

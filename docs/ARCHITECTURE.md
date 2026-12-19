@@ -105,6 +105,8 @@ ActionStatus is derived, never stored as truth: any NEEDS_REVIEW -> NEEDS_ATTENT
 
 Pluri client ids come from domain/ids.py derive_client_order_id(request_id, leg_id, attempt): 32 lowercase hex, mapped to the Hyperliquid cloid as "0x" plus that id. Attempt numbers are 1..n, so the first id uses attempt 1. A client order id identifies exactly one placement attempt and is never reused, not even after cancel. The attempt number must increase for every placement attempt, including a re-attempt after UNCLEAR. The attempt is saved BEFORE sending. After a restart the engine looks up the latest attempt's id before creating a new one. The attempt is never reset while an earlier attempt may have been sent.
 
+The repository is the storage boundary. The machine stays the only code that changes a leg. `apply_event` loads the leg, calls `machine.apply`, and commits the new leg and the event row together. It returns only after that commit, so a returned SENDING leg is already durable before any adapter call. An early LookupNotFound stores no event. A duplicate sequence with the same payload is a no-op; a different payload is EventConflict. Rows are scoped by user. `list_open_attempts_for_recovery` is recovery-only and reads every user.
+
 Submission flow:
 
 1. **Preview** (no side effects): rounded quantity per leg, margin check, fee and liquidation estimate, warnings; returns a preview token that expires in about 30 seconds.
