@@ -91,6 +91,12 @@ async def _simulated_runtime(module: object, venue: SimVenue, clock: _Clock):
     async def pause() -> None:
         return None
 
+    async def sleep(seconds: float) -> None:
+        millis = int(seconds * 1000)
+        if millis < 1:
+            millis = 1
+        clock.now += millis
+
     return module.CheckRuntime(
         adapter=adapter,
         session=session,
@@ -101,6 +107,8 @@ async def _simulated_runtime(module: object, venue: SimVenue, clock: _Clock):
         simulated=True,
         agent_address=_AGENT,
         pause=pause,
+        ms_clock=clock,
+        sleep=sleep,
     )
 
 
@@ -759,6 +767,16 @@ async def test_stage5_unknown_outcome_prints_manual_check_and_restores() -> None
     venue = SimVenue(clock, agent_address=_AGENT)
     venue.arm("drop_reply")
     runtime = await _simulated_runtime(module, venue, clock)
+    slept: list[float] = []
+    inner = runtime.sleep
+
+    async def tracking(seconds: float) -> None:
+        slept.append(seconds)
+        assert inner is not None
+        await inner(seconds)
+
+    runtime.sleep = tracking
+    started = clock.now
     try:
         code, text = await _run_simulated(module, runtime, "5")
     finally:
@@ -767,6 +785,9 @@ async def test_stage5_unknown_outcome_prints_manual_check_and_restores() -> None
     assert code == 1
     assert "UnknownOutcome" in block
     assert "MANUAL CHECK NEEDED (BTC leverage may have changed)" in block
+    assert "waiting for the unclear send to become conclusive" in block
+    assert slept
+    assert clock.now >= started + 18_000
     assert "stage 5 restore" in block
     assert "PASS BTC leverage restored 20" in block
     assert "STAGE FAIL" in block
@@ -798,6 +819,7 @@ async def test_stage5_restore_failure_is_its_own_fail_line() -> None:
     assert code == 1
     assert "PASS BTC leverage is cross 5" in block
     assert "FAIL BTC leverage restored" in block
+    assert "MANUAL CHECK NEEDED (BTC leverage may still be at the test value)" in block
     assert "STAGE FAIL" in block
     assert calls["n"] == 2
 
@@ -845,3 +867,109 @@ async def test_simulated_stage5_output_contains_no_secrets() -> None:
     assert "76543211" not in text
     assert "65432109" not in text
     assert "STAGE PASS" in block
+
+
+@pytest.mark.asyncio
+async def test_stage5_unclear_send_that_did_not_apply_skips_restore() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.arm("drop_reply")
+    original = venue.post_action
+
+    async def drop_without_apply(
+        action: object,
+        nonce: int,
+        signature: object,
+        expires_after: int | None = None,
+    ) -> dict[str, object]:
+        before = venue.coin_leverage("BTC")
+        try:
+            return await original(action, nonce, signature, expires_after)
+        except Exception:
+            kind = before.get("type")
+            value = before.get("value")
+            if isinstance(kind, str) and isinstance(value, int):
+                venue.set_coin_leverage("BTC", kind, value)
+            raise
+
+    venue.post_action = drop_without_apply
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "5")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "MANUAL CHECK NEEDED (BTC leverage may have changed)" in block
+    assert "waiting for the unclear send to become conclusive" in block
+    assert "PASS BTC leverage restored 20" in block
+    assert "STAGE FAIL" in block
+    assert venue.action_calls == 1
+    assert venue.coin_leverage("BTC") == {"type": "cross", "value": 20}
+
+
+@pytest.mark.asyncio
+async def test_stage5_rejected_first_set_skips_restore() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.arm("top_level_err")
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "5")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "ExchangeRejected" in block
+    assert "BTC leverage already at start" in block
+    assert venue.action_calls == 1
+    assert venue.coin_leverage("BTC") == {"type": "cross", "value": 20}
+
+
+@pytest.mark.asyncio
+async def test_stage5_starting_leverage_5_uses_test_leverage_4() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.set_coin_leverage("BTC", "cross", 5)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "5")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 0, text
+    assert "BTC test leverage 4" in block
+    assert "PASS BTC leverage is cross 4" in block
+    assert "PASS BTC leverage restored 5" in block
+    assert "STAGE PASS" in block
+    assert venue.coin_leverage("BTC") == {"type": "cross", "value": 5}
+
+
+@pytest.mark.asyncio
+async def test_stage5_failed_restore_send_prints_manual_check() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    original = runtime.adapter.set_leverage
+    calls = {"n": 0}
+
+    async def flaky(*args: object, **kwargs: object) -> None:
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise RuntimeError("restore failed")
+        await original(*args, **kwargs)
+
+    runtime.adapter.set_leverage = flaky
+    try:
+        code, text = await _run_simulated(module, runtime, "5")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "MANUAL CHECK NEEDED (BTC leverage may still be at the test value)" in block
+    assert "STAGE FAIL" in block
+    assert calls["n"] == 2

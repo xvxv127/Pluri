@@ -138,6 +138,8 @@ class CheckRuntime:
     simulated: bool = False
     agent_address: str = ""
     pause: Callable[[], Awaitable[None]] | None = None
+    ms_clock: Clock | None = None
+    sleep: Callable[[float], Awaitable[None]] | None = None
 
 
 @dataclass
@@ -381,6 +383,8 @@ async def build_live_runtime(settings: HyperliquidTestnetSecrets) -> CheckRuntim
         close=close,
         simulated=False,
         agent_address=agent,
+        ms_clock=clock,
+        sleep=asyncio.sleep,
     )
 
 
@@ -997,15 +1001,45 @@ def _leverage_is(parsed: ActiveAssetLeverage, mode: LeverageType, value: int) ->
     return parsed.leverage_mode is mode and parsed.leverage_value == value
 
 
-async def _restore_btc_leverage(
+def _runtime_now(runtime: CheckRuntime) -> int:
+    clock = now_ms if runtime.ms_clock is None else runtime.ms_clock
+    return clock()
+
+
+async def _runtime_sleep(runtime: CheckRuntime, seconds: float) -> None:
+    sleeper = asyncio.sleep if runtime.sleep is None else runtime.sleep
+    await sleeper(seconds)
+
+
+async def _wait_until_conclusive(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    conclusive_after_ms: int | None,
+) -> None:
+    log.emit("waiting for the unclear send to become conclusive")
+    if isinstance(conclusive_after_ms, bool) or not isinstance(conclusive_after_ms, int):
+        return
+    for _ in range(40):
+        now = _runtime_now(runtime)
+        if now >= conclusive_after_ms:
+            return
+        remaining_ms = conclusive_after_ms - now
+        await _runtime_sleep(runtime, remaining_ms / 1000)
+
+
+def _stage5_target(starting: int) -> int:
+    if starting == _STAGE5_TARGET:
+        return 4
+    return _STAGE5_TARGET
+
+
+async def _send_restore_once(
     runtime: CheckRuntime,
     log: CheckLog,
     instrument: Instrument,
     starting: int,
-) -> None:
-    """Put BTC leverage back. Always attempt the confirm read. Never retry a send."""
-    log.emit("stage 5 restore")
-    send_error: BaseException | None = None
+) -> bool:
+    """Send the restore once. Return True when the send failed."""
     try:
         await runtime.adapter.set_leverage(
             runtime.session,
@@ -1013,31 +1047,56 @@ async def _restore_btc_leverage(
             starting,
             MarginMode.CROSS,
         )
-    except UnknownOutcome as error:
-        send_error = error
-        log.emit(type(error).__name__)
-        log.emit("MANUAL CHECK NEEDED (BTC leverage may have changed)")
-        log.failed = True
+        return False
     except Exception as error:
-        send_error = error
         if isinstance(error, ExchangeRejected):
             log.emit(type(error).__name__)
             log.emit(f"exchange_code {redact_exchange_text(error.exchange_code)}")
             log.emit(f"exchange_text {redact_exchange_text(error.exchange_text)}")
+        elif isinstance(error, UnknownOutcome):
+            log.emit(type(error).__name__)
         else:
             log.emit(f"FAIL unexpected {type(error).__name__}")
+        log.emit("MANUAL CHECK NEEDED (BTC leverage may still be at the test value)")
         log.failed = True
+        return True
+
+
+async def _restore_btc_leverage(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    instrument: Instrument,
+    starting: int,
+    unclear: UnknownOutcome | None,
+) -> None:
+    """Put BTC leverage back. Never retry a send."""
+    log.emit("stage 5 restore")
+    if unclear is not None:
+        await _wait_until_conclusive(runtime, log, unclear.conclusive_after_ms)
     try:
         parsed = await _read_btc_leverage(runtime)
     except Exception as error:
         log.emit(f"FAIL unexpected {type(error).__name__}")
         log.check("BTC leverage restored", False)
+        parsed = None
+    if parsed is not None and _leverage_is(parsed, LeverageType.CROSS, starting):
+        if unclear is not None:
+            log.check("BTC leverage restored", True, str(parsed.leverage_value))
+        else:
+            log.emit("BTC leverage already at start")
         return
-    restored = _leverage_is(parsed, LeverageType.CROSS, starting)
-    if send_error is not None:
-        log.check("BTC leverage restored", False, str(parsed.leverage_value))
+    send_failed = await _send_restore_once(runtime, log, instrument, starting)
+    try:
+        after = await _read_btc_leverage(runtime)
+    except Exception as error:
+        log.emit(f"FAIL unexpected {type(error).__name__}")
+        log.check("BTC leverage restored", False)
         return
-    log.check("BTC leverage restored", restored, str(parsed.leverage_value))
+    restored = _leverage_is(after, LeverageType.CROSS, starting)
+    if send_failed:
+        log.check("BTC leverage restored", False, str(after.leverage_value))
+        return
+    log.check("BTC leverage restored", restored, str(after.leverage_value))
 
 
 async def run_stage5(runtime: CheckRuntime, log: CheckLog) -> None:
@@ -1057,7 +1116,9 @@ async def run_stage5(runtime: CheckRuntime, log: CheckLog) -> None:
         return
     log.check("BTC leverage type is cross", True, "cross")
     starting = start.leverage_value
+    target = _stage5_target(starting)
     log.emit(f"BTC starting leverage {starting}")
+    log.emit(f"BTC test leverage {target}")
     positions = await runtime.adapter.get_positions(runtime.session)
     open_orders = await runtime.adapter.get_open_orders(runtime.session)
     if _btc_positions(positions) or open_orders:
@@ -1065,37 +1126,40 @@ async def run_stage5(runtime: CheckRuntime, log: CheckLog) -> None:
         log.emit("stage 5 refused: a BTC position or an open order already exists")
         return
     log.check("stage 5 refuses existing position or open order", True, "clear")
+    unclear: UnknownOutcome | None = None
     try:
         try:
             await runtime.adapter.set_leverage(
                 runtime.session,
                 instrument,
-                _STAGE5_TARGET,
+                target,
                 MarginMode.CROSS,
             )
             _print_first_update_leverage(log, None)
-            log.check("set BTC leverage to 5", True)
+            log.check(f"set BTC leverage to {target}", True)
         except UnknownOutcome as error:
+            unclear = error
             _print_first_update_leverage(log, error)
             log.emit("MANUAL CHECK NEEDED (BTC leverage may have changed)")
             log.failed = True
         except ExchangeRejected as error:
             _print_first_update_leverage(log, error)
-            log.check("set BTC leverage to 5", False)
+            log.check(f"set BTC leverage to {target}", False)
         except Exception as error:
-            log.emit(type(error).__name__)
             log.emit(f"FAIL unexpected {type(error).__name__}")
+            if not isinstance(error, TradingError):
+                log.emit("MANUAL CHECK NEEDED (BTC leverage may have changed)")
             log.failed = True
         try:
             current = await _read_btc_leverage(runtime)
-            confirmed = _leverage_is(current, LeverageType.CROSS, _STAGE5_TARGET)
+            confirmed = _leverage_is(current, LeverageType.CROSS, target)
             detail = f"{current.leverage_mode.value} {current.leverage_value}"
-            log.check("BTC leverage is cross 5", confirmed, detail)
+            log.check(f"BTC leverage is cross {target}", confirmed, detail)
         except Exception as error:
             log.emit(f"FAIL unexpected {type(error).__name__}")
             log.failed = True
     finally:
-        await _restore_btc_leverage(runtime, log, instrument, starting)
+        await _restore_btc_leverage(runtime, log, instrument, starting, unclear)
 
 
 def _print_paste(log: CheckLog, stage: int, output: Output, simulated: bool) -> None:
