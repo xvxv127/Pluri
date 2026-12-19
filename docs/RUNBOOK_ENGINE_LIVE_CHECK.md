@@ -12,10 +12,16 @@ anything from `apps/api/.env.local` or `apps/api/captures_raw`.
 1. `apps/api/.env.local` must already hold the testnet master address, agent
    address, and agent key. Do not put those values in chat.
 2. Use the project virtualenv Python.
-3. Run the stages in this order: **1, then 2, then 3, then 5, then 4**.
-   Stage 4 needs a flat ETH account: no ETH position and no ETH open order.
-   Stage 1 leaves a small ETH position, so stage 5 must close it before
-   stage 4 can change leverage.
+3. Run the stages in this order: **1, then 2, then 5, then 3, then 4**.
+   The test account may already hold an ETH position, and stage 1 opens one.
+   The leverage check refuses with POSITION_OPEN before it looks at orders,
+   so stage 5 (close) must run before stage 3. Then stage 3 can prove the
+   OPEN_ORDERS refusal on a flat account. Stage 4 needs no position and no
+   open order.
+   On a flat account, stage 3 should show PRESEND_REFUSED with OPEN_ORDERS.
+   If the account still holds a position, stage 3 shows PRESEND_REFUSED with
+   POSITION_OPEN. That is a PASS, but it means the OPEN_ORDERS branch was
+   not exercised live.
 4. Stop if a stage prints `STAGE FAIL` or `MANUAL CHECK NEEDED`.
 5. Never press Ctrl+C or close the window during a stage.
 6. Paste text only. Do not send screenshots of the terminal.
@@ -47,19 +53,19 @@ Stage 2, far ETH limit order, then cancel:
 .\.venv\Scripts\python.exe scripts\engine_live_check.py --stage 2
 ```
 
-Stage 3, refuse leverage while an order is open, then cancel all ETH orders:
-
-```
-.\.venv\Scripts\python.exe scripts\engine_live_check.py --stage 3
-```
-
 Stage 5, close the ETH position from stage 1:
 
 ```
 .\.venv\Scripts\python.exe scripts\engine_live_check.py --stage 5
 ```
 
-Stage 4, change ETH leverage and put it back. Run this last, after stage 5:
+Stage 3, refuse leverage while an order is open, then cancel all ETH orders:
+
+```
+.\.venv\Scripts\python.exe scripts\engine_live_check.py --stage 3
+```
+
+Stage 4, change ETH leverage and put it back. Run this last, after stage 3:
 
 ```
 .\.venv\Scripts\python.exe scripts\engine_live_check.py --stage 4

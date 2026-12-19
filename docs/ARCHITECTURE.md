@@ -224,7 +224,7 @@ Invariants that tests must prove:
 - Rounding never exceeds the requested notional by more than a defined tolerance.
 - The kill switch stops new submissions within one request cycle.
 
-The engine live testnet check (`apps/api/scripts/engine_live_check.py`) drives the real Hyperliquid testnet adapter through the executor, recovery job, operation recovery job and fill tracker, using the in-memory engine store. It proves that OPEN, CLOSE, CANCEL, CANCEL_ALL and SET_LEVERAGE can be sent and read back on testnet when the operator runs each stage by hand. It does not inject an unclear exchange outcome, and it never talks to mainnet. Production wiring, encryption and the Postgres store are out of scope for that check. See `docs/RUNBOOK_ENGINE_LIVE_CHECK.md`.
+The engine live testnet check (`apps/api/scripts/engine_live_check.py`) drives the real Hyperliquid testnet adapter through the executor, recovery job, operation recovery job and fill tracker, using the in-memory engine store. It proves that OPEN, CLOSE, CANCEL, CANCEL_ALL and SET_LEVERAGE can be sent and read back on testnet when the operator runs each stage by hand, in the order 1, 2, 5, 3, 4 so stage 3 can refuse leverage for OPEN_ORDERS on a flat account. It does not inject an unclear exchange outcome, and it never talks to mainnet. Production wiring, encryption and the Postgres store are out of scope for that check. See `docs/RUNBOOK_ENGINE_LIVE_CHECK.md`.
 
 ## 8. Data model (summary)
 

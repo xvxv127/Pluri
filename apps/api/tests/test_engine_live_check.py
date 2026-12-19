@@ -197,6 +197,22 @@ async def test_stage3_passes_on_the_fake() -> None:
     assert "PRESEND_REFUSED" in text
     assert "OPEN_ORDERS" in text
     assert "NO_OPEN_ORDERS" in text
+    assert "OPEN_ORDERS branch was not exercised live" not in text
+    _scan(text)
+
+
+@pytest.mark.asyncio
+async def test_stage3_with_a_position_reports_open_orders_not_exercised() -> None:
+    module = _script()
+    runtime = await _runtime(module)
+    assert await _run(module, 1, runtime, []) == 0
+    lines: list[str] = []
+    code = await _run(module, 3, runtime, lines)
+    text = "\n".join(lines)
+    assert code == 0
+    assert "PASS stage 3" in text
+    assert "POSITION_OPEN" in text
+    assert "OPEN_ORDERS branch was not exercised live" in text
     _scan(text)
 
 

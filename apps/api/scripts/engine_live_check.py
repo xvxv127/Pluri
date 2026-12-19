@@ -784,6 +784,8 @@ async def run_stage3(
         _cleanup(log, "an ETH resting order may still be open; cancel it by hand")
         return
     log.emit(f"SET_LEVERAGE refused {lev_reason}")
+    if lev_reason == POSITION_OPEN:
+        log.emit("OPEN_ORDERS branch was not exercised live")
     cancel_all_spec = CancelAllSpec(
         exchange_code=instrument.exchange_code, instrument=instrument
     )
