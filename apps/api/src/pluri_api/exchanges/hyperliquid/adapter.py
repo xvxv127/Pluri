@@ -143,6 +143,7 @@ _VENUE_STATE = {
 # Existing scripts and tests already use this settings name for the agent key.
 AGENT_SECRET_NAME = "hl_testnet_agent_private_key"
 _CLIENT_ID = re.compile(r"^[0-9a-f]{32}$")
+_VENUE_CLOID = re.compile(r"^0x[0-9a-f]{32}$")
 _EXPIRES_AFTER_MS = 8000
 _CONCLUSIVE_AFTER_MS = 10_000
 _WIRE_TIF = {TimeInForce.GTC: "Gtc", TimeInForce.IOC: "Ioc", TimeInForce.ALO: "Alo"}
@@ -206,7 +207,10 @@ class SkewGuard(Protocol):
 
 
 class HyperliquidAdapter(ExchangeAdapter):
-    """Translate Hyperliquid reads, and limit-order placement when trading deps exist."""
+    """Translate Hyperliquid reads, and limit-order placement when trading deps exist.
+
+    One adapter instance per account; the engine must build one per account.
+    """
 
     def __init__(
         self,
@@ -258,6 +262,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         self._ledger_lock = asyncio.Lock()
         self._inflight: dict[tuple[str, str], asyncio.Task[ExchangeOrder]] = {}
         self._cancel_tasks: set[asyncio.Task[ExchangeOrder]] = set()
+        self._account_ref: str | None = None
 
     @property
     def exchange_code(self) -> str:
@@ -1172,6 +1177,10 @@ class HyperliquidAdapter(ExchangeAdapter):
         )
         if session.environment is not expected:
             raise ValidationFailed("session network does not match the adapter")
+        if self._account_ref is None:
+            self._account_ref = session.account_ref
+        elif session.account_ref != self._account_ref:
+            raise ValidationFailed("hyperliquid adapter is bound to a different account")
 
     async def _require_unified_account(self) -> None:
         now = self._clock()
@@ -1325,7 +1334,7 @@ class HyperliquidAdapter(ExchangeAdapter):
             ExchangeOrder,
             {
                 "exchange_order_id": str(order.oid),
-                "client_order_id": None,
+                "client_order_id": _client_id_from_cloid(order.cloid),
                 "instrument_symbol": instrument.canonical_symbol,
                 "order_side": side,
                 "order_type": order_type,
@@ -1375,6 +1384,13 @@ def _cloid_of(client_order_id: str) -> str:
     if not isinstance(client_order_id, str) or _CLIENT_ID.fullmatch(client_order_id) is None:
         raise ValidationFailed("hyperliquid client order id is not a valid cloid")
     return "0x" + client_order_id
+
+
+def _client_id_from_cloid(cloid: str | None) -> str | None:
+    """Surface a venue cloid only when it is exactly 0x plus 32 lowercase hex."""
+    if not isinstance(cloid, str) or _VENUE_CLOID.fullmatch(cloid) is None:
+        return None
+    return cloid[2:]
 
 
 def _agent_secret(session: AdapterSession) -> SecretStr:

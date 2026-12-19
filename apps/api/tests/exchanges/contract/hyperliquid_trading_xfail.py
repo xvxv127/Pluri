@@ -21,18 +21,19 @@ HYPERLIQUID_TRADING_XFAIL: dict[str, str] = {
     ),
     "test_open_orders_fills_and_positions_are_complete": (
         "adapter gap: a GTC partial fill is reported as UNKNOWN filled_partial, "
-        "and fills and open orders omit client_order_id"
+        "and fills omit client_order_id"
     ),
     "test_accounts_stay_isolated_under_concurrent_orders": (
-        "adapter gap: one adapter is bound to one master address, so two "
-        "sessions share the same venue account"
+        "adapter gap: one adapter instance is bound to the first account_ref, "
+        "so a second account is refused"
     ),
     "test_one_account_trades_while_the_other_is_delayed": (
-        "adapter gap: one adapter is bound to one master address, so account B's "
-        "position changes when delayed account A later fills on the same venue account"
+        "adapter gap: one adapter instance is bound to the first account_ref, "
+        "so account B is refused after account A has used the adapter"
     ),
     "test_a_fault_for_one_account_does_not_affect_the_other": (
-        "adapter gap: one adapter is bound to one master address, so a fault "
+        "adapter gap: one adapter instance is bound to the first account_ref, "
+        "so concurrent calls for two accounts cannot both proceed, and a fault "
         "cannot be limited to one session"
     ),
     "test_insufficient_margin_creates_nothing": (
@@ -42,7 +43,6 @@ HYPERLIQUID_TRADING_XFAIL: dict[str, str] = {
         "adapter gap: get_fills always returns client_order_id None"
     ),
     "test_order_lookup_by_venue_id_finds_the_placed_order": (
-        "adapter gap: get_order_by_venue_id leaves client_order_id None, and "
-        "get_fills always returns client_order_id None"
+        "adapter gap: get_fills always returns client_order_id None"
     ),
 }
