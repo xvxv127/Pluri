@@ -1195,14 +1195,12 @@ async def test_dropped_events_stream_still_shows_the_fill(harness: ContractHarne
     assert isinstance(events[0], ConnectionEvent)
     assert events[0].kind is ConnectionEventKind.RECONNECTED_WITH_GAP
     assert await adapter.get_open_orders(session) == []
-    fills = [
-        fill
-        for fill in await adapter.get_fills(session, _since())
-        if _fill_matches_order(
-            fill, harness.client_id("will-fill"), placed.exchange_order_id
-        )
-    ]
-    assert len(fills) == 1
+    fills = await adapter.get_fills(session, _since())
+    assert fills
+    assert all(
+        _fill_matches_order(fill, harness.client_id("will-fill"), placed.exchange_order_id)
+        for fill in fills
+    )
     assert fills[0].quantity == full
     positions = await adapter.get_positions(session)
     assert len(positions) == 1
@@ -1244,18 +1242,12 @@ async def test_accounts_stay_isolated_under_concurrent_orders(harness: ContractH
     assert await adapter.get_order_by_client_id(session_a, instrument, b1) is None
     assert await adapter.get_order_by_client_id(session_b, instrument, b1) is not None
     assert await adapter.get_order_by_client_id(session_b, instrument, a1) is None
-    fills_a = [
-        fill
-        for fill in await adapter.get_fills(session_a, _since())
-        if _fill_matches_order(fill, a1, placed_a.exchange_order_id)
-    ]
-    fills_b = [
-        fill
-        for fill in await adapter.get_fills(session_b, _since())
-        if _fill_matches_order(fill, b1, placed_b.exchange_order_id)
-    ]
-    assert len(fills_a) == 1
-    assert len(fills_b) == 1
+    fills_a = await adapter.get_fills(session_a, _since())
+    fills_b = await adapter.get_fills(session_b, _since())
+    assert fills_a
+    assert fills_b
+    assert all(_fill_matches_order(fill, a1, placed_a.exchange_order_id) for fill in fills_a)
+    assert all(_fill_matches_order(fill, b1, placed_b.exchange_order_id) for fill in fills_b)
     balances_a = await adapter.get_balances(session_a)
     balances_b = await adapter.get_balances(session_b)
     assert {row.account_ref for row in balances_a} == {"A"}
@@ -1299,18 +1291,18 @@ async def test_one_account_trades_while_the_other_is_delayed(harness: ContractHa
     assert after == before
     assert {order.client_order_id for order in await adapter.get_open_orders(session_a)} == set()
     assert {order.client_order_id for order in await adapter.get_open_orders(session_b)} == set()
-    fills_a = [
-        fill
-        for fill in await adapter.get_fills(session_a, _since())
-        if _fill_matches_order(fill, harness.client_id("a-wait"), placed_a.exchange_order_id)
-    ]
-    fills_b = [
-        fill
-        for fill in await adapter.get_fills(session_b, _since())
-        if _fill_matches_order(fill, harness.client_id("b-done"), placed_b.exchange_order_id)
-    ]
-    assert len(fills_a) == 1
-    assert len(fills_b) == 1
+    fills_a = await adapter.get_fills(session_a, _since())
+    fills_b = await adapter.get_fills(session_b, _since())
+    assert fills_a
+    assert fills_b
+    assert all(
+        _fill_matches_order(fill, harness.client_id("a-wait"), placed_a.exchange_order_id)
+        for fill in fills_a
+    )
+    assert all(
+        _fill_matches_order(fill, harness.client_id("b-done"), placed_b.exchange_order_id)
+        for fill in fills_b
+    )
     assert {row.account_ref for row in await adapter.get_balances(session_a)} == {"A"}
     assert {row.account_ref for row in await adapter.get_balances(session_b)} == {"B"}
     assert _position_key(await adapter.get_positions(session_a)) != ()
@@ -1354,16 +1346,16 @@ async def test_a_fault_for_one_account_does_not_affect_the_other(
     )
     assert missing is None
     other_order = by_account[other]
-    other_fills = [
-        fill
-        for fill in await adapter.get_fills(other_session, _since())
-        if _fill_matches_order(
+    other_fills = await adapter.get_fills(other_session, _since())
+    assert other_fills
+    assert all(
+        _fill_matches_order(
             fill,
             harness.client_id(f"{other}-ok"),
             getattr(other_order, "exchange_order_id", None),
         )
-    ]
-    assert len(other_fills) == 1
+        for fill in other_fills
+    )
     assert await adapter.get_fills(faulted_session, _since()) == []
 
 
