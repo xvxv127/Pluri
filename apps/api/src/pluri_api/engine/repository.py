@@ -1,0 +1,89 @@
+from typing import Protocol
+from uuid import UUID
+
+from pluri_api.domain.enums import RequestType
+from pluri_api.domain.errors import TradingError
+from pluri_api.engine.models import Action, EngineEvent, Leg
+from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt
+
+
+class RequestIdConflict(TradingError):
+    """The same user reused a request_id with a different fingerprint."""
+
+    code = "request_id_conflict"
+
+
+class EventConflict(TradingError):
+    """The same leg sequence was reused with a different event payload."""
+
+    code = "event_conflict"
+
+
+class NotFound(TradingError):
+    """The action or leg is missing, or it belongs to another user."""
+
+    code = "not_found"
+
+
+class InvalidNewAction(TradingError):
+    """create_action was given a leg that is not a fresh PENDING leg."""
+
+    code = "invalid_new_action"
+
+
+class LegIdConflict(TradingError):
+    """A new action reused a leg_id that is already stored."""
+
+    code = "leg_id_conflict"
+
+
+class EngineRepository(Protocol):
+    """Storage boundary for engine actions, legs and events.
+
+    Every call takes now_ms from the caller. The repository never reads a clock
+    and never edits a leg except by calling the machine.
+    """
+
+    async def create_action(
+        self,
+        user_id: str,
+        action: Action,
+        kind: RequestType,
+        request_fingerprint: str,
+        now_ms: int,
+    ) -> tuple[ActionRecord, Action, bool]:
+        """Store the action and every leg, or store nothing.
+
+        Every leg must be fresh: PENDING, no attempts, filled_quantity 0,
+        version 0, last_sequence 0. Otherwise InvalidNewAction, and nothing
+        is stored. A reused leg_id raises LegIdConflict.
+        The same user, request_id and fingerprint returns the existing action
+        with created=False. A different fingerprint raises RequestIdConflict.
+        """
+
+    async def get_action(self, user_id: str, request_id: UUID) -> tuple[ActionRecord, Action]:
+        """Return the action for this user. Another user's request_id is NotFound."""
+
+    async def get_leg(self, user_id: str, leg_id: UUID) -> Leg:
+        """Return the stored leg for this user.
+
+        Another user's leg, or a missing leg, is NotFound. The same error is
+        used for both, so existence is not revealed.
+        """
+
+    async def list_events(self, user_id: str, leg_id: UUID) -> list[EventRecord]:
+        """Return committed events for this user's leg, ordered by sequence.
+
+        Another user's leg, or a missing leg, is NotFound.
+        """
+
+    async def apply_event(self, leg_id: UUID, event: EngineEvent, now_ms: int) -> Leg:
+        """Apply one event through the machine and commit the leg and event together.
+
+        System-level, engine internal. Never call with an id that came from a
+        client without first reading the leg through get_leg(user_id, leg_id).
+        Returns only after the commit. An early LookupNotFound stores no event.
+        """
+
+    async def list_open_attempts_for_recovery(self) -> list[OpenAttempt]:
+        """Recovery only. Stuck SENDING or UNCLEAR attempts, all users, with owner."""
