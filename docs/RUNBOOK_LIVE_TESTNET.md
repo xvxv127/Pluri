@@ -94,9 +94,10 @@ script. Never trade on mainnet for this.
 
 ## Stage order
 
-1. Dry run
-2. Stage 1
-3. Stage 2
-4. Stage 3
-5. Stage 4
-6. Stage 5
+Dry run
+
+1. Stage 1
+2. Stage 2
+3. Stage 3
+4. Stage 4
+5. Stage 5
