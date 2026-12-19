@@ -201,6 +201,9 @@ async def test_market_buy_fills_partial_and_no_match() -> None:
     filled = await adapter.place_order(_session(), _market())
     assert filled.status is OrderStatus.FILLED
     assert len(venue.fills) == 1
+    assert venue.fills[0].px == _MID
+    stored = next(iter(venue.orders.values()))
+    assert stored.price > _MID
     assert venue.live_orders() == []
 
     adapter, venue, _clock = _trading()
@@ -210,6 +213,7 @@ async def test_market_buy_fills_partial_and_no_match() -> None:
     assert partial.raw_status == "filled_partial"
     assert len(venue.fills) == 1
     assert venue.fills[0].sz == Decimal("0.1")
+    assert venue.fills[0].px == _MID
     assert venue.live_orders() == []
 
     adapter, venue, _clock = _trading()
@@ -318,6 +322,132 @@ async def test_venue_does_not_deduplicate_client_ids() -> None:
     assert second["status"] == "ok"
     assert len(venue.orders_for_cloid("0x" + _CLIENT_ID)) == 2
     assert len(venue.orders) == 2
+
+
+def _resting_action(cloid: str) -> dict[str, object]:
+    wire = order_wire(3, True, Decimal("99.9"), Decimal("0.2"), False, "Gtc", cloid)
+    return order_action([wire])
+
+
+async def test_out_of_order_unused_nonce_is_accepted() -> None:
+    clock = _MsClock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.set_mid("BTC", _MID)
+    first = await venue.post_action(
+        _resting_action("0x" + "11" * 16), clock.now + 10, {"r": "0x1", "s": "0x1", "v": 27}, None
+    )
+    second = await venue.post_action(
+        _resting_action("0x" + "22" * 16), clock.now + 5, {"r": "0x1", "s": "0x1", "v": 27}, None
+    )
+    assert first["status"] == "ok"
+    assert second["status"] == "ok"
+    assert len(venue.orders) == 2
+
+
+async def test_reused_nonce_is_rejected() -> None:
+    clock = _MsClock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.set_mid("BTC", _MID)
+    await venue.post_action(
+        _resting_action("0x" + "11" * 16), clock.now, {"r": "0x1", "s": "0x1", "v": 27}, None
+    )
+    with pytest.raises(ExchangeRejected, match="Invalid nonce"):
+        await venue.post_action(
+            _resting_action("0x" + "22" * 16), clock.now, {"r": "0x1", "s": "0x1", "v": 27}, None
+        )
+    assert len(venue.orders) == 1
+
+
+async def test_nonce_outside_the_time_window_is_rejected() -> None:
+    clock = _MsClock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.set_mid("BTC", _MID)
+    two_days = 2 * 86_400_000
+    one_day = 86_400_000
+    with pytest.raises(ExchangeRejected, match="Invalid nonce"):
+        await venue.post_action(
+            _resting_action("0x" + "11" * 16),
+            clock.now - two_days,
+            {"r": "0x1", "s": "0x1", "v": 27},
+            None,
+        )
+    with pytest.raises(ExchangeRejected, match="Invalid nonce"):
+        await venue.post_action(
+            _resting_action("0x" + "22" * 16),
+            clock.now + one_day,
+            {"r": "0x1", "s": "0x1", "v": 27},
+            None,
+        )
+    assert venue.orders == {}
+
+
+async def test_nonce_below_the_smallest_of_one_hundred_is_rejected() -> None:
+    clock = _MsClock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.set_mid("BTC", _MID)
+    for index in range(100):
+        cloid = f"0x{index:032x}"
+        await venue.post_action(
+            _resting_action(cloid), clock.now + index, {"r": "0x1", "s": "0x1", "v": 27}, None
+        )
+    with pytest.raises(ExchangeRejected, match="Invalid nonce"):
+        await venue.post_action(
+            _resting_action("0x" + "ff" * 16),
+            clock.now - 1,
+            {"r": "0x1", "s": "0x1", "v": 27},
+            None,
+        )
+    assert len(venue.orders) == 100
+
+
+async def test_ghost_fill_drop_reply_then_conclusive_lookup() -> None:
+    adapter, venue, clock = _trading()
+    venue.arm("drop_reply")
+    with pytest.raises(UnknownOutcome) as caught:
+        await adapter.place_order(_session(), _market())
+    assert len(venue.fills) == 1
+    assert venue.action_calls == 1
+    conclusive = caught.value.conclusive_after_ms
+    assert conclusive is not None
+    clock.now = conclusive - 1
+    with pytest.raises(UnknownOutcome):
+        await adapter.place_order(_session(), _market())
+    assert venue.action_calls == 1
+    clock.now = conclusive
+    found = await adapter.place_order(_session(), _market())
+    assert found.status is OrderStatus.FILLED
+    assert _ledger(adapter) is not None
+    assert _ledger(adapter).state is LedgerState.PLACED
+    assert len(venue.fills) == 1
+    assert venue.action_calls == 1
+
+
+async def test_bad_reply_leaves_one_order_unresolved() -> None:
+    adapter, venue, _clock = _trading()
+    venue.arm("bad_reply")
+    with pytest.raises(UnknownOutcome):
+        await adapter.place_order(_session(), _limit())
+    entry = _ledger(adapter)
+    assert entry is not None
+    assert entry.state is LedgerState.UNRESOLVED
+    assert len(venue.orders) == 1
+    assert venue.action_calls == 1
+    with pytest.raises(UnknownOutcome):
+        await adapter.place_order(_session(), _limit())
+    assert venue.action_calls == 1
+    assert len(venue.orders) == 1
+
+
+async def test_top_level_err_rejects_and_leaves_venue_empty() -> None:
+    adapter, venue, _clock = _trading()
+    venue.arm("top_level_err")
+    with pytest.raises(ExchangeRejected):
+        await adapter.place_order(_session(), _limit())
+    entry = _ledger(adapter)
+    assert entry is not None
+    assert entry.state is LedgerState.REJECTED
+    assert venue.orders == {}
+    assert venue.processed_actions == 0
 
 
 async def test_private_key_never_appears_in_venue_state() -> None:

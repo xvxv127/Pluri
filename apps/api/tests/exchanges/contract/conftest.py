@@ -29,8 +29,8 @@ _HYPERLIQUID_TRADING_XFAIL: dict[str, str] = {
         "sessions share the same venue account"
     ),
     "test_one_account_trades_while_the_other_is_delayed": (
-        "adapter gap: one adapter is bound to one master address, and a delayed "
-        "earlier nonce can arrive after a later nonce"
+        "adapter gap: one adapter is bound to one master address, so account B's "
+        "position changes when delayed account A later fills on the same venue account"
     ),
     "test_a_fault_for_one_account_does_not_affect_the_other": (
         "adapter gap: one adapter is bound to one master address, so a fault "

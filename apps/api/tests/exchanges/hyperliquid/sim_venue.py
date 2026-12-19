@@ -43,6 +43,9 @@ _NONCE = "Invalid nonce"
 # VERIFY: no recorded filled exchange-action reply exists. The filled status is
 # built to the parser's required fields, not copied from a recorded action reply.
 _TOP_LEVEL_REJECT = "Order was rejected"
+_TWO_DAYS_MS = 2 * 86_400_000
+_ONE_DAY_MS = 86_400_000
+_NONCE_SET = 100
 
 
 def load_json(relative: str) -> object:
@@ -176,7 +179,7 @@ class SimVenue:
     _entry: dict[str, Decimal] = field(default_factory=dict)
     _next_oid: int = 1
     _next_tid: int = 1
-    _highest_nonce: int | None = None
+    _used_nonces: set[int] = field(default_factory=set)
     _faults: list[_Fault] = field(default_factory=list)
     _info_fail: dict[str, int] = field(default_factory=dict)
     _info_seen: dict[str, int] = field(default_factory=dict)
@@ -299,10 +302,10 @@ class SimVenue:
             self._raise_expired()
         if not isinstance(nonce, int) or isinstance(nonce, bool) or nonce < 0:
             raise ExchangeRejected("exchange nonce is invalid", "hyperliquid", "err")
-        if self._highest_nonce is not None and nonce <= self._highest_nonce:
+        if not self._nonce_accepted(nonce):
             raise ExchangeRejected(_NONCE, "hyperliquid", "err")
         reply = self._process(action, fault)
-        self._highest_nonce = nonce
+        self._remember_nonce(nonce)
         self.processed_actions += 1
         if fault is not None and fault.kind == "drop_reply":
             self.faults_fired.append(FaultRecord("drop_reply", True))
@@ -377,23 +380,43 @@ class SimVenue:
         if tif == "Alo" and crosses:
             return self._alo_reject(asset)
         fill_size = self._fill_size(size, fault)
+        fill_price = self._fill_price(coin, is_buy, price)
         if tif == "Ioc":
             if not crosses or fill_size <= 0:
                 return self._order_error(_IOC_NO_MATCH.format(asset=asset))
             order = self._store(coin, asset, is_buy, size, price, tif, reduce_only, cloid_text)
-            self._fill(order, fill_size, price)
+            self._fill(order, fill_size, fill_price)
             if order.remaining > 0:
                 order.status = "canceled"
                 order.remaining = Decimal("0")
-            return self._filled_reply(order, fill_size, price)
+            return self._filled_reply(order, fill_size, fill_price)
         if crosses and fill_size > 0:
             order = self._store(coin, asset, is_buy, size, price, tif, reduce_only, cloid_text)
-            self._fill(order, fill_size, price)
-            if order.remaining == 0:
-                return self._filled_reply(order, fill_size, price)
-            return self._filled_reply(order, fill_size, price)
+            self._fill(order, fill_size, fill_price)
+            return self._filled_reply(order, fill_size, fill_price)
         order = self._store(coin, asset, is_buy, size, price, tif, reduce_only, cloid_text)
         return self._resting_reply(order)
+
+    def _nonce_accepted(self, nonce: int) -> bool:
+        now = self.now()
+        if nonce <= now - _TWO_DAYS_MS or nonce >= now + _ONE_DAY_MS:
+            return False
+        if nonce in self._used_nonces:
+            return False
+        if len(self._used_nonces) >= _NONCE_SET and nonce <= min(self._used_nonces):
+            return False
+        return True
+
+    def _remember_nonce(self, nonce: int) -> None:
+        self._used_nonces.add(nonce)
+        if len(self._used_nonces) > _NONCE_SET:
+            self._used_nonces.remove(min(self._used_nonces))
+
+    def _fill_price(self, coin: str, is_buy: bool, limit: Decimal) -> Decimal:
+        mid = self.mid(coin)
+        if is_buy:
+            return mid if mid <= limit else limit
+        return mid if mid >= limit else limit
 
     def _fill_size(self, size: Decimal, fault: _Fault | None) -> Decimal:
         fraction = self._partial_fraction
