@@ -33,6 +33,7 @@ from pluri_api.engine.serialization import event_from_payload
 
 REQUEST = UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 LEG = UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+LEG2 = UUID("cccccccc-cccc-cccc-cccc-cccccccccccc")
 
 
 async def _ready(engine_store, adapter: ScriptedAdapter):
@@ -223,6 +224,27 @@ async def test_write_ahead_is_visible_when_adapter_is_called(engine_store) -> No
     assert seen["status"] is LegStatus.SENDING
     assert seen["client"] == derived
     assert seen["intent"] == derived
+
+
+async def test_execute_stored_action_sends_once_with_derived_id(engine_store) -> None:
+    repo = engine_store.repo
+    legs = (
+        pending_exec_leg(request_id=REQUEST, leg_id=LEG),
+        pending_exec_leg(request_id=REQUEST, leg_id=LEG2, account_ref="acct-2"),
+    )
+    await store_action(repo, REQUEST, legs)
+    adapters = {"acct-1": ScriptedAdapter(), "acct-2": ScriptedAdapter()}
+    executor = make_executor(repo, FakeProvider(adapters=adapters))
+    report = await executor.execute_stored_action(USER, REQUEST)
+    assert len(adapters["acct-1"].calls) == 1
+    assert len(adapters["acct-2"].calls) == 1
+    first_id = derive_client_order_id(REQUEST, LEG, 1)
+    second_id = derive_client_order_id(REQUEST, LEG2, 1)
+    assert adapters["acct-1"].calls[0].client_order_id == first_id
+    assert adapters["acct-2"].calls[0].client_order_id == second_id
+    assert adapters["acct-1"].calls[0].client_order_id != "placeholder"
+    assert adapters["acct-2"].calls[0].client_order_id != "placeholder"
+    assert {item.result for item in report.legs} == {ResultCode.SENT_RECORDED}
 
 
 async def test_rejected_reason_omits_exchange_text(engine_store) -> None:

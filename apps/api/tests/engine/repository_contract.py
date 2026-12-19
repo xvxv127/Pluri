@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 from hypothesis import given, settings
@@ -16,8 +17,10 @@ from tests.engine.helpers import (
     OTHER_LEG_ID,
     REQUEST_ID,
     attempt,
+    default_spec,
     leg_in,
     pending_leg,
+    specs_for_action,
     with_leg_id,
 )
 
@@ -78,12 +81,14 @@ def _action(*legs) -> Action:
 
 
 async def _create(repo: EngineRepository, action: Action | None = None, user: str = USER):
+    stored = action or _action()
     return await repo.create_action(
         user,
-        action or _action(),
+        stored,
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(stored),
     )
 
 
@@ -101,19 +106,24 @@ async def check_create_new_repeat_and_conflict(repo: EngineRepository) -> None:
     assert again.request_fingerprint == FINGERPRINT
     assert same.legs[0].leg_id == action.legs[0].leg_id
     with pytest.raises(RequestIdConflict) as caught:
-        await repo.create_action(USER, _action(), RequestType.OPEN, "fp-other", NOW)
+        other = _action()
+        await repo.create_action(
+            USER, other, RequestType.OPEN, "fp-other", NOW, specs_for_action(other)
+        )
     assert caught.value.code == "request_id_conflict"
 
 
 async def check_same_request_id_for_two_users(repo: EngineRepository) -> None:
     await _create(repo, user=USER)
     other_leg = pending_leg(leg_id=OTHER_LEG_ID)
+    other_action = Action(request_id=REQUEST_ID, legs=(other_leg,))
     record, action, created = await repo.create_action(
         OTHER_USER,
-        Action(request_id=REQUEST_ID, legs=(other_leg,)),
+        other_action,
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(other_action),
     )
     assert created is True
     assert record.user_id == OTHER_USER
@@ -131,6 +141,10 @@ async def check_create_atomicity(repo: EngineRepository) -> None:
         await repo.get_leg(USER, LEG_ID)
     with pytest.raises(NotFound):
         await repo.get_leg(USER, OTHER_LEG_ID)
+    with pytest.raises(NotFound):
+        await repo.get_order_spec(USER, LEG_ID)
+    with pytest.raises(NotFound):
+        await repo.get_order_specs(USER, REQUEST_ID)
 
 
 async def check_get_action_user_scoping(repo: EngineRepository) -> None:
@@ -418,12 +432,17 @@ async def check_create_refuses_non_fresh_legs(repo: EngineRepository) -> None:
 async def check_create_refuses_reused_leg_id(repo: EngineRepository) -> None:
     await _create(repo)
     with pytest.raises(LegIdConflict) as caught:
+        reused = Action(
+            request_id=OTHER_REQUEST_ID,
+            legs=(pending_leg(request_id=OTHER_REQUEST_ID),),
+        )
         await repo.create_action(
             USER,
-            Action(request_id=OTHER_REQUEST_ID, legs=(pending_leg(request_id=OTHER_REQUEST_ID),)),
+            reused,
             RequestType.OPEN,
             FINGERPRINT,
             NOW,
+            specs_for_action(reused),
         )
     assert caught.value.code == "leg_id_conflict"
     with pytest.raises(NotFound):
@@ -442,12 +461,14 @@ async def check_recovery_returns_owner_for_two_users(repo: EngineRepository) -> 
         NOW
     )
     other_leg = pending_leg(leg_id=OTHER_LEG_ID)
+    other_action = Action(request_id=REQUEST_ID, legs=(other_leg,))
     await repo.create_action(
         OTHER_USER,
-        Action(request_id=REQUEST_ID, legs=(other_leg,)),
+        other_action,
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(other_action),
     )
     await repo.apply_event(
         OTHER_LEG_ID,
@@ -471,12 +492,14 @@ async def check_repeat_create_with_non_fresh_leg_is_refused(repo: EngineReposito
     before_record, before_action = await repo.get_action(USER, REQUEST_ID)
     stale = pending_leg().model_copy(update={"version": 1})
     with pytest.raises(InvalidNewAction) as caught:
+        stale_action = _action(stale)
         await repo.create_action(
             USER,
-            _action(stale),
+            stale_action,
             RequestType.OPEN,
             FINGERPRINT,
             NOW,
+            specs_for_action(stale_action),
         )
     assert caught.value.code == "invalid_new_action"
     record, action = await repo.get_action(USER, REQUEST_ID)
@@ -511,6 +534,133 @@ async def check_attempt_started_claim_id_conflict_and_noop(repo: EngineRepositor
     assert len(await repo.list_events(USER, LEG_ID)) == 1
 
 
+async def check_create_stores_and_reads_specs(repo: EngineRepository) -> None:
+    action = _action(pending_leg(), with_leg_id(pending_leg(), OTHER_LEG_ID))
+    specs = {
+        LEG_ID: default_spec(),
+        OTHER_LEG_ID: default_spec(limit_price=Decimal("13.5")),
+    }
+    await repo.create_action(USER, action, RequestType.OPEN, FINGERPRINT, NOW, specs)
+    assert await repo.get_order_spec(USER, LEG_ID) == specs[LEG_ID]
+    assert await repo.get_order_spec(USER, OTHER_LEG_ID) == specs[OTHER_LEG_ID]
+    assert await repo.get_order_specs(USER, REQUEST_ID) == specs
+
+
+async def check_create_refuses_missing_or_extra_specs(repo: EngineRepository) -> None:
+    action = _action()
+    with pytest.raises(InvalidNewAction) as missing:
+        await repo.create_action(USER, action, RequestType.OPEN, FINGERPRINT, NOW, {})
+    assert missing.value.code == "invalid_new_action"
+    extra = {LEG_ID: default_spec(), OTHER_LEG_ID: default_spec()}
+    with pytest.raises(InvalidNewAction) as extra_caught:
+        await repo.create_action(USER, action, RequestType.OPEN, FINGERPRINT, NOW, extra)
+    assert extra_caught.value.code == "invalid_new_action"
+    other_action_spec = {OTHER_LEG_ID: default_spec()}
+    with pytest.raises(InvalidNewAction) as wrong:
+        await repo.create_action(
+            USER, action, RequestType.OPEN, FINGERPRINT, NOW, other_action_spec
+        )
+    assert wrong.value.code == "invalid_new_action"
+    with pytest.raises(NotFound):
+        await repo.get_action(USER, REQUEST_ID)
+    with pytest.raises(NotFound):
+        await repo.get_leg(USER, LEG_ID)
+    with pytest.raises(NotFound):
+        await repo.get_order_spec(USER, LEG_ID)
+
+
+async def check_create_atomicity_after_specs(repo: EngineRepository) -> None:
+    action = _action(pending_leg(), with_leg_id(pending_leg(), OTHER_LEG_ID))
+    repo.arm_create_failure_after_specs()  # type: ignore[attr-defined]
+    with pytest.raises(InjectedTestFailure, match="injected create failure"):
+        await _create(repo, action)
+    with pytest.raises(NotFound):
+        await repo.get_action(USER, REQUEST_ID)
+    with pytest.raises(NotFound):
+        await repo.get_leg(USER, LEG_ID)
+    with pytest.raises(NotFound):
+        await repo.get_leg(USER, OTHER_LEG_ID)
+    with pytest.raises(NotFound):
+        await repo.get_order_spec(USER, LEG_ID)
+    with pytest.raises(NotFound):
+        await repo.get_order_specs(USER, REQUEST_ID)
+
+
+async def check_order_spec_user_scoping(repo: EngineRepository) -> None:
+    await _create(repo, user=USER)
+    with pytest.raises(NotFound) as spec_caught:
+        await repo.get_order_spec(OTHER_USER, LEG_ID)
+    assert spec_caught.value.code == "not_found"
+    with pytest.raises(NotFound) as specs_caught:
+        await repo.get_order_specs(OTHER_USER, REQUEST_ID)
+    assert specs_caught.value.code == "not_found"
+    with pytest.raises(NotFound):
+        await repo.get_order_spec(USER, UNKNOWN_LEG_ID)
+    with pytest.raises(NotFound):
+        await repo.get_order_specs(USER, OTHER_REQUEST_ID)
+    assert await repo.get_order_spec(USER, LEG_ID) == default_spec()
+
+
+async def check_repeat_create_ignores_new_specs(repo: EngineRepository) -> None:
+    original = default_spec()
+    await repo.create_action(
+        USER, _action(), RequestType.OPEN, FINGERPRINT, NOW, {LEG_ID: original}
+    )
+    repeat_leg_id = uuid4()
+    repeat_action = Action(
+        request_id=REQUEST_ID,
+        legs=(pending_leg(leg_id=repeat_leg_id),),
+    )
+    changed = default_spec(limit_price=Decimal("99"))
+    record, action, created = await repo.create_action(
+        USER,
+        repeat_action,
+        RequestType.OPEN,
+        FINGERPRINT,
+        NOW,
+        {repeat_leg_id: changed},
+    )
+    assert created is False
+    assert record.request_fingerprint == FINGERPRINT
+    assert action.legs[0].leg_id == LEG_ID
+    assert await repo.get_order_spec(USER, LEG_ID) == original
+    assert await repo.get_order_specs(USER, REQUEST_ID) == {LEG_ID: original}
+    with pytest.raises(NotFound):
+        await repo.get_leg(USER, repeat_leg_id)
+    with pytest.raises(NotFound):
+        await repo.get_order_spec(USER, repeat_leg_id)
+
+
+async def check_malformed_repeat_is_refused(repo: EngineRepository) -> None:
+    await _create(repo)
+    before_record, before_action = await repo.get_action(USER, REQUEST_ID)
+    original = await repo.get_order_spec(USER, LEG_ID)
+    repeat_leg_id = uuid4()
+    repeat_action = Action(
+        request_id=REQUEST_ID,
+        legs=(pending_leg(leg_id=repeat_leg_id),),
+    )
+    with pytest.raises(InvalidNewAction) as missing:
+        await repo.create_action(
+            USER, repeat_action, RequestType.OPEN, FINGERPRINT, NOW, {}
+        )
+    assert missing.value.code == "invalid_new_action"
+    with pytest.raises(InvalidNewAction) as extra:
+        await repo.create_action(
+            USER,
+            repeat_action,
+            RequestType.OPEN,
+            FINGERPRINT,
+            NOW,
+            {repeat_leg_id: default_spec(), LEG_ID: default_spec()},
+        )
+    assert extra.value.code == "invalid_new_action"
+    record, action = await repo.get_action(USER, REQUEST_ID)
+    assert record == before_record
+    assert action == before_action
+    assert await repo.get_order_spec(USER, LEG_ID) == original
+
+
 CONTRACT_CHECKS = (
     check_create_new_repeat_and_conflict,
     check_same_request_id_for_two_users,
@@ -533,6 +683,12 @@ CONTRACT_CHECKS = (
     check_recovery_returns_owner_for_two_users,
     check_repeat_create_with_non_fresh_leg_is_refused,
     check_attempt_started_claim_id_conflict_and_noop,
+    check_create_stores_and_reads_specs,
+    check_create_refuses_missing_or_extra_specs,
+    check_create_atomicity_after_specs,
+    check_order_spec_user_scoping,
+    check_repeat_create_ignores_new_specs,
+    check_malformed_repeat_is_refused,
 )
 
 

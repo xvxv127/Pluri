@@ -13,6 +13,7 @@ from tests.engine.helpers import (
     OTHER_LEG_ID,
     REQUEST_ID,
     pending_leg,
+    specs_for_action,
     with_leg_id,
 )
 from tests.engine.postgres_db import (
@@ -111,6 +112,7 @@ async def test_postgres_restart_sees_committed_sending_leg(
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(Action(request_id=REQUEST_ID, legs=(pending_leg(),))),
     )
     started = await repo.apply_event(
         LEG_ID,
@@ -138,6 +140,7 @@ async def test_postgres_concurrent_different_events_same_sequence(
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(Action(request_id=REQUEST_ID, legs=(pending_leg(),))),
     )
     first = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1")
     second = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=99, claim_id="claim1")
@@ -170,6 +173,7 @@ async def test_postgres_concurrent_identical_events(
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(Action(request_id=REQUEST_ID, legs=(pending_leg(),))),
     )
     event = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1")
     first, second = await asyncio.gather(
@@ -188,8 +192,12 @@ async def test_postgres_concurrent_create_same_request(
     second_repo = _repo(migrated_database_url)
     action = Action(request_id=REQUEST_ID, legs=(pending_leg(),))
     first, second = await asyncio.gather(
-        first_repo.create_action(USER, action, RequestType.OPEN, FINGERPRINT, NOW),
-        second_repo.create_action(USER, action, RequestType.OPEN, FINGERPRINT, NOW),
+        first_repo.create_action(
+            USER, action, RequestType.OPEN, FINGERPRINT, NOW, specs_for_action(action)
+        ),
+        second_repo.create_action(
+            USER, action, RequestType.OPEN, FINGERPRINT, NOW, specs_for_action(action)
+        ),
     )
     created_flags = [first[2], second[2]]
     assert created_flags.count(True) == 1
@@ -209,6 +217,7 @@ async def test_postgres_apply_failure_leaves_both_tables_untouched(
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(Action(request_id=REQUEST_ID, legs=(pending_leg(),))),
     )
     repo.arm_apply_failure_between_writes()
     with pytest.raises(InjectedTestFailure, match="injected apply failure"):
@@ -241,6 +250,7 @@ async def test_postgres_recovery_after_write_ahead_crash(
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(Action(request_id=REQUEST_ID, legs=(pending_leg(),))),
     )
     started = await repo.apply_event(
         LEG_ID,
@@ -267,6 +277,7 @@ async def test_postgres_legs_return_in_position_order(
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(Action(request_id=REQUEST_ID, legs=(pending_leg(), second))),
     )
     _, stored = await repo.get_action(USER, REQUEST_ID)
     assert [leg.leg_id for leg in stored.legs] == [LEG_ID, OTHER_LEG_ID]
@@ -282,6 +293,7 @@ async def test_postgres_lock_timeout_raises_storage_busy(
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(Action(request_id=REQUEST_ID, legs=(pending_leg(),))),
     )
     psycopg = psycopg_module()
     holder = await psycopg.AsyncConnection.connect(
@@ -320,6 +332,7 @@ async def test_postgres_integrity_error_hides_user_and_payload(
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(Action(request_id=REQUEST_ID, legs=(pending_leg(),))),
     )
     psycopg = psycopg_module()
     other = psycopg.connect(migrated_database_url)
@@ -356,6 +369,9 @@ async def test_postgres_decimal_quantity_round_trips_as_decimal(
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(
+            Action(request_id=REQUEST_ID, legs=(pending_leg(quantity=Decimal("0.4")),))
+        ),
     )
     stored = await repo.get_leg(USER, LEG_ID)
     assert stored.quantity == Decimal("0.4")
@@ -382,6 +398,7 @@ async def _call_public_method(repo: PostgresEngineRepository, method: str) -> No
             RequestType.OPEN,
             FINGERPRINT,
             NOW,
+            specs_for_action(Action(request_id=REQUEST_ID, legs=(pending_leg(),))),
         )
         return
     if method == "get_action":
@@ -399,6 +416,12 @@ async def _call_public_method(repo: PostgresEngineRepository, method: str) -> No
             AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
             NOW,
         )
+        return
+    if method == "get_order_spec":
+        await repo.get_order_spec(USER, LEG_ID)
+        return
+    if method == "get_order_specs":
+        await repo.get_order_specs(USER, REQUEST_ID)
         return
     await repo.list_open_attempts_for_recovery()
 
@@ -419,6 +442,8 @@ async def _call_public_method(repo: PostgresEngineRepository, method: str) -> No
         "get_leg",
         "list_events",
         "apply_event",
+        "get_order_spec",
+        "get_order_specs",
         "list_open_attempts_for_recovery",
     ],
 )
@@ -497,6 +522,7 @@ async def test_postgres_retry_after_unknown_commit_is_safe(
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs_for_action(Action(request_id=REQUEST_ID, legs=(pending_leg(),))),
     )
     flaky = PostgresEngineRepository(_FailAfterCommit(migrated_database_url))
     event = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1")
@@ -560,6 +586,7 @@ async def test_postgres_check_violation_raises_storage_integrity_error(
             RequestType.OPEN,
             FINGERPRINT,
             NOW,
+            specs_for_action(Action(request_id=REQUEST_ID, legs=(pending_leg(),))),
         )
     message = str(caught.value)
     assert message == "storage integrity check failed"

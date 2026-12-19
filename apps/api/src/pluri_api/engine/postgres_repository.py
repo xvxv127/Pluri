@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import Any
 from uuid import UUID
@@ -38,6 +38,12 @@ from pluri_api.engine.serialization import (
     leg_to_payload,
     payloads_equal,
 )
+from pluri_api.engine.specs import (
+    OrderSpec,
+    require_specs,
+    spec_from_payload,
+    spec_to_payload,
+)
 
 ConnectFactory = Callable[[], AbstractAsyncContextManager[AsyncConnection]]
 
@@ -59,6 +65,7 @@ class PostgresEngineRepository:
         self._lock_timeout_s = lock_timeout_s
         self._statement_timeout_s = statement_timeout_s
         self._fail_create_on_leg_index: int | None = None
+        self._fail_create_after_specs = False
         self._fail_apply_between_writes = False
 
     def arm_create_failure_on_leg(self, index: int) -> None:
@@ -69,6 +76,10 @@ class PostgresEngineRepository:
         """TEST ONLY. Fail after the leg UPDATE and before the event INSERT."""
         self._fail_apply_between_writes = True
 
+    def arm_create_failure_after_specs(self) -> None:
+        """TEST ONLY. Fail after specs are inserted, then roll back."""
+        self._fail_create_after_specs = True
+
     async def create_action(
         self,
         user_id: str,
@@ -76,10 +87,17 @@ class PostgresEngineRepository:
         kind: RequestType,
         request_fingerprint: str,
         now_ms: int,
+        specs: Mapping[UUID, OrderSpec],
     ) -> tuple[ActionRecord, Action, bool]:
         for leg in action.legs:
             if not is_fresh_leg(leg):
                 raise InvalidNewAction("create_action requires a fresh PENDING leg")
+        try:
+            require_specs({leg.leg_id for leg in action.legs}, specs)
+        except ValueError:
+            raise InvalidNewAction(
+                "create_action requires exactly one spec per leg"
+            ) from None
 
         async def _create(conn: AsyncConnection) -> tuple[ActionRecord, Action, bool]:
             inserted = await conn.execute(
@@ -137,6 +155,16 @@ class PostgresEngineRepository:
                 if self._fail_create_on_leg_index == index:
                     self._fail_create_on_leg_index = None
                     raise InjectedTestFailure("injected create failure")
+                await conn.execute(
+                    """
+                    INSERT INTO engine_leg_orders (leg_id, spec, created_ms)
+                    VALUES (%s, %s, %s)
+                    """,
+                    (leg.leg_id, Jsonb(spec_to_payload(specs[leg.leg_id])), now_ms),
+                )
+            if self._fail_create_after_specs:
+                self._fail_create_after_specs = False
+                raise InjectedTestFailure("injected create failure")
             record = _action_record(row)
             return record, await self._load_action(conn, user_id, action.request_id), True
 
@@ -273,6 +301,57 @@ class PostgresEngineRepository:
 
         return await self._run(_apply)
 
+    async def get_order_spec(self, user_id: str, leg_id: UUID) -> OrderSpec:
+        async def _get(conn: AsyncConnection) -> OrderSpec:
+            result = await conn.execute(
+                """
+                SELECT o.spec
+                FROM engine_leg_orders AS o
+                JOIN engine_legs AS l ON l.leg_id = o.leg_id
+                WHERE l.user_id = %s AND o.leg_id = %s
+                """,
+                (user_id, leg_id),
+            )
+            row = await result.fetchone()
+            if row is None:
+                raise NotFound("leg was not found")
+            return _spec_from_stored(row["spec"])
+
+        return await self._run(_get)
+
+    async def get_order_specs(
+        self, user_id: str, request_id: UUID
+    ) -> dict[UUID, OrderSpec]:
+        async def _get(conn: AsyncConnection) -> dict[UUID, OrderSpec]:
+            owned = await conn.execute(
+                """
+                SELECT 1
+                FROM engine_actions
+                WHERE user_id = %s AND request_id = %s
+                """,
+                (user_id, request_id),
+            )
+            if await owned.fetchone() is None:
+                raise NotFound("action was not found")
+            result = await conn.execute(
+                """
+                SELECT o.leg_id, o.spec
+                FROM engine_leg_orders AS o
+                JOIN engine_legs AS l ON l.leg_id = o.leg_id
+                WHERE l.user_id = %s AND l.request_id = %s
+                """,
+                (user_id, request_id),
+            )
+            found: dict[UUID, OrderSpec] = {}
+            for row in await result.fetchall():
+                found[row["leg_id"]] = _spec_from_stored(row["spec"])
+            action = await self._load_action(conn, user_id, request_id)
+            if set(found) != {leg.leg_id for leg in action.legs}:
+                raise StorageIntegrityError(_INTEGRITY_MESSAGE)
+            return found
+
+        return await self._run(_get)
+
     async def list_open_attempts_for_recovery(self) -> list[OpenAttempt]:
         async def _list(conn: AsyncConnection) -> list[OpenAttempt]:
             result = await conn.execute(
@@ -393,6 +472,17 @@ def _event_record(row: dict[str, Any]) -> EventRecord:
         resulting_status=row["resulting_status"],
         resulting_version=row["resulting_version"],
     )
+
+
+def _spec_from_stored(payload: object) -> OrderSpec:
+    try:
+        if not isinstance(payload, dict):
+            raise StorageIntegrityError(_INTEGRITY_MESSAGE)
+        return spec_from_payload(payload)
+    except StorageIntegrityError:
+        raise
+    except Exception:
+        raise StorageIntegrityError(_INTEGRITY_MESSAGE) from None
 
 
 def _leg_from_stored(payload: object) -> Leg:

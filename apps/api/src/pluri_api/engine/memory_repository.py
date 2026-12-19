@@ -1,5 +1,6 @@
 import asyncio
 import copy
+from collections.abc import Mapping
 from uuid import UUID
 
 from pluri_api.domain.enums import RequestType
@@ -21,6 +22,7 @@ from pluri_api.engine.serialization import (
     event_to_payload,
     payloads_equal,
 )
+from pluri_api.engine.specs import OrderSpec, require_specs
 
 _OPEN_ATTEMPTS = frozenset({AttemptState.SENDING, AttemptState.UNCLEAR})
 
@@ -39,9 +41,11 @@ class InMemoryEngineRepository:
         self._leg_owners: dict[UUID, str] = {}
         self._initial_legs: dict[UUID, Leg] = {}
         self._events: dict[UUID, list[EventRecord]] = {}
+        self._specs: dict[UUID, OrderSpec] = {}
         self._leg_locks: dict[UUID, asyncio.Lock] = {}
         self._create_lock = asyncio.Lock()
         self._fail_create_on_leg_index: int | None = None
+        self._fail_create_after_specs = False
         self._fail_apply_between_writes = False
 
     def arm_create_failure_on_leg(self, index: int) -> None:
@@ -52,6 +56,10 @@ class InMemoryEngineRepository:
         """Test only. Fail after the new leg is computed and before either write."""
         self._fail_apply_between_writes = True
 
+    def arm_create_failure_after_specs(self) -> None:
+        """Test only. Fail after specs are written, then store nothing."""
+        self._fail_create_after_specs = True
+
     def snapshot(self) -> dict[str, object]:
         """Test only. Deep copy of committed state."""
         return {
@@ -61,6 +69,7 @@ class InMemoryEngineRepository:
             "leg_owners": copy.deepcopy(self._leg_owners),
             "initial_legs": copy.deepcopy(self._initial_legs),
             "events": copy.deepcopy(self._events),
+            "specs": copy.deepcopy(self._specs),
         }
 
     def restore(self, snapshot: dict[str, object]) -> None:
@@ -71,8 +80,10 @@ class InMemoryEngineRepository:
         self._leg_owners = copy.deepcopy(snapshot["leg_owners"])  # type: ignore[assignment]
         self._initial_legs = copy.deepcopy(snapshot["initial_legs"])  # type: ignore[assignment]
         self._events = copy.deepcopy(snapshot["events"])  # type: ignore[assignment]
+        self._specs = copy.deepcopy(snapshot["specs"])  # type: ignore[assignment]
         self._leg_locks = {}
         self._fail_create_on_leg_index = None
+        self._fail_create_after_specs = False
         self._fail_apply_between_writes = False
 
     def initial_leg(self, leg_id: UUID) -> Leg:
@@ -89,11 +100,18 @@ class InMemoryEngineRepository:
         kind: RequestType,
         request_fingerprint: str,
         now_ms: int,
+        specs: Mapping[UUID, OrderSpec],
     ) -> tuple[ActionRecord, Action, bool]:
         async with self._create_lock:
             for leg in action.legs:
                 if not is_fresh_leg(leg):
                     raise InvalidNewAction("create_action requires a fresh PENDING leg")
+            try:
+                require_specs({leg.leg_id for leg in action.legs}, specs)
+            except ValueError:
+                raise InvalidNewAction(
+                    "create_action requires exactly one spec per leg"
+                ) from None
             key = (user_id, action.request_id)
             existing = self._actions.get(key)
             if existing is not None:
@@ -112,12 +130,17 @@ class InMemoryEngineRepository:
             )
             pending_legs: dict[UUID, Leg] = {}
             pending_events: dict[UUID, list[EventRecord]] = {}
+            pending_specs: dict[UUID, OrderSpec] = {}
             for index, leg in enumerate(action.legs):
                 if self._fail_create_on_leg_index == index:
                     self._fail_create_on_leg_index = None
                     raise InjectedTestFailure("injected create failure")
                 pending_legs[leg.leg_id] = _copy_leg(leg)
                 pending_events[leg.leg_id] = []
+                pending_specs[leg.leg_id] = _copy_spec(specs[leg.leg_id])
+            if self._fail_create_after_specs:
+                self._fail_create_after_specs = False
+                raise InjectedTestFailure("injected create failure")
             self._actions[key] = record
             self._action_legs[key] = tuple(leg.leg_id for leg in action.legs)
             for leg_id, stored in pending_legs.items():
@@ -125,6 +148,7 @@ class InMemoryEngineRepository:
                 self._leg_owners[leg_id] = user_id
                 self._initial_legs[leg_id] = _copy_leg(stored)
                 self._events[leg_id] = pending_events[leg_id]
+                self._specs[leg_id] = pending_specs[leg_id]
             return _copy_record(record), self._action_from_store(key), True
 
     async def get_action(self, user_id: str, request_id: UUID) -> tuple[ActionRecord, Action]:
@@ -177,6 +201,23 @@ class InMemoryEngineRepository:
             self._events[leg_id] = [*self._events[leg_id], record]
             return _copy_leg(updated)
 
+    async def get_order_spec(self, user_id: str, leg_id: UUID) -> OrderSpec:
+        self._owned_leg(user_id, leg_id)
+        spec = self._specs.get(leg_id)
+        if spec is None:
+            raise NotFound("leg was not found")
+        return _copy_spec(spec)
+
+    async def get_order_specs(
+        self, user_id: str, request_id: UUID
+    ) -> dict[UUID, OrderSpec]:
+        key = (user_id, request_id)
+        if key not in self._actions:
+            raise NotFound("action was not found")
+        return {
+            leg_id: _copy_spec(self._specs[leg_id]) for leg_id in self._action_legs[key]
+        }
+
     async def list_open_attempts_for_recovery(self) -> list[OpenAttempt]:
         found: list[OpenAttempt] = []
         for leg_id, leg in self._legs.items():
@@ -210,6 +251,10 @@ class InMemoryEngineRepository:
 
 def _copy_leg(leg: Leg) -> Leg:
     return Leg.model_validate(leg.model_dump())
+
+
+def _copy_spec(spec: OrderSpec) -> OrderSpec:
+    return OrderSpec.model_validate(spec.model_dump())
 
 
 def _copy_record(record: ActionRecord) -> ActionRecord:

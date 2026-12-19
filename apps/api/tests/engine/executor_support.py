@@ -25,6 +25,7 @@ from pluri_api.engine.enums import LegStatus
 from pluri_api.engine.executor import Executor, ExecutorConfig
 from pluri_api.engine.models import Action, EngineEvent, Leg
 from pluri_api.engine.repository import EngineRepository, StorageBusy
+from pluri_api.engine.specs import OrderSpec
 from pluri_api.exchanges.session import AdapterSession
 
 USER = "user-1"
@@ -305,12 +306,19 @@ async def store_action(
     legs: tuple[Leg, ...],
     user_id: str = USER,
 ) -> None:
+    specs = {
+        leg.leg_id: OrderSpec.from_intent(
+            plan_intent(quantity=leg.quantity, exchange_code=leg.exchange_code)
+        )
+        for leg in legs
+    }
     await repo.create_action(
         user_id,
         Action(request_id=request_id, legs=legs),
         RequestType.OPEN,
         FINGERPRINT,
         NOW,
+        specs,
     )
 
 
