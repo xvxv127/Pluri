@@ -15,9 +15,11 @@ Official docs: https://hyperliquid.gitbook.io/hyperliquid-docs
 | Agent lifecycle | Agent wallets can be deregistered, can expire, and are pruned if the registering account has no funds. Never reuse an agent address. We need an agent_expired state and a renewal flow. | CONFIRMED |
 | Agent cannot withdraw | Required for our no-withdrawal promise. | VERIFY |
 | Client order ID | Optional 128-bit hex string on orders. Live testnet 2026-12-19: userFillsByTime rows carry `cloid` equal to `0x` plus the 32 hex client id when the order was placed with one. Older website fills have no cloid. | OBSERVED LIVE ON TESTNET 2026-12-19. VERIFY on mainnet |
+| Open orders carry the client id | frontendOpenOrders rows carried our cloid. | OBSERVED LIVE ON TESTNET 2026-12-19. VERIFY on mainnet |
 | Order lookup by client order ID | Info endpoint orderStatus accepts an order ID or a client order ID; an unknown order returns unknownOid. Observed live on testnet 2026-12-18: the client id may be sent in the oid field, and the reply returns that client id on the order. | OBSERVED LIVE ON TESTNET 2026-12-18 |
+| Cancel by client order ID | cancelByCloid cancelled our resting order and the lookup afterwards showed CANCELLED. | OBSERVED LIVE ON TESTNET 2026-12-19. VERIFY on mainnet |
 | Order features | ALO, IOC and GTC limit orders; trigger orders for TP/SL (market or limit); reduce-only; optional builder fee argument. | CONFIRMED |
-| Market orders | Expression of a market order (likely an IOC limit with slippage price). | VERIFY |
+| Market orders | An IOC limit with a slippage cap filled on testnet, and the position was flattened by a reduce-only market order. | OBSERVED LIVE ON TESTNET 2026-12-19. VERIFY on mainnet |
 | Builder fee terms | Fee mechanics and terms for revenue sharing. | VERIFY |
 | Testnet | REST https://api.hyperliquid-testnet.xyz, WebSocket wss://api.hyperliquid-testnet.xyz/ws | THIRD-PARTY (community docs), VERIFY |
 | Mainnet endpoints | REST https://api.hyperliquid.xyz, WebSocket wss://api.hyperliquid.xyz/ws | CONFIRMED |

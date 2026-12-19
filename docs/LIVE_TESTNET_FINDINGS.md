@@ -1,0 +1,53 @@
+# Hyperliquid live testnet findings, 2026-12-19
+
+These notes summarise the four live testnet stages of the Hyperliquid adapter check on 2026-12-19. The stages were run by the project owner from the live check script. They contain no keys, no addresses, no order ids, and no raw replies. Everything observed here is testnet only. Mainnet stays VERIFY.
+
+The check talks only to Hyperliquid testnet. Stage 1 is read-only. Stages 2 to 4 place or attempt orders. Stages 3 and 4 were each run twice: once before PR #51, and once after PR #51.
+
+## Stage 1, read-only
+
+What it did: clock probe, credential check, BTC listing, balances, position and open-order counts, recent fills, raw fill cloid counts, and unified account mode. It placed no order. It was run twice.
+
+What was confirmed: clock probe offsets were -440 ms and 11 ms. The exchange Date header has whole-second resolution, so the offset varies within about one second. `validate_credentials` was ok, and the agent was valid with 88 days left. BTC was listed. Equity was about 1000 USD. Account mode was unified. Recent fills were 2, and none had a cloid key; those were older fills made in the web app. The first run showed 1 position and 1 open order left over from earlier manual testing: an old resting BTC buy limit and a small ETH long. The open order was cancelled in the web app. The second run showed 0 open orders and 1 position, the ETH long, which does not block the later stages.
+
+What stays VERIFY for mainnet: every stage 1 read, including the clock Date header on mainnet.
+
+## Stage 2, resting limit then cancel
+
+What it did: one far-from-market BTC GTC buy of about 12 USD, lookup by client id, open orders, a repeat place with the same id, then cancel by client id, lookup, and open orders.
+
+What was confirmed: all checks passed. `place_order` status was OPEN. Lookup by client id found the order. `get_open_orders` contained it, and its `client_order_id` equalled the id that was sent. A repeat place with the same id returned the same order, and the open-order count stayed 1. `cancel_order` returned CANCELLED. Lookup after cancel was terminal. `get_open_orders` was empty.
+
+What stays VERIFY for mainnet: resting placement, lookup by client id, same-id replay, and cancel by client id.
+
+## Stage 3, market buy then flatten
+
+What it did: one BTC market buy of about 12 USD with a 100 bps slippage cap, fill reads, then a reduce-only market sell. It was run twice.
+
+What was confirmed, both runs: the refusal check was clear, the market buy was FILLED, a new fill existed, the raw fill row had a cloid key, that cloid equalled our id, and the final position was 0. Older website fills still had no cloid.
+
+First run, before the adapter read fill cloids: the adapter's fill client id was None.
+
+Second run, after PR #51: the adapter's fill client id equalled our id.
+
+What stays VERIFY for mainnet: market placement, fill cloid, adapter surfacing of that client id, and flatten by reduce-only market order.
+
+## Stage 4, expected rejections
+
+What it did: one oversized buy of about 200 times equity, expected to be rejected for margin, and one small order signed with a throwaway wallet that is not an approved agent. It was run twice.
+
+What was confirmed, both runs: 4a was rejected for margin. 4b was rejected as not an approved agent.
+
+First run, before mapping: both were `ExchangeRejected`. The venue texts were `Insufficient margin to place order. asset=3` and `User or API Wallet 0x<40 hex address> does not exist.`
+
+Second run, after PR #51: 4a was `InsufficientMargin` with the fixed message `hyperliquid margin is not enough`. 4b was `AuthFailed` with the fixed message `hyperliquid signing wallet is not an approved agent`. No address appeared anywhere.
+
+What stays VERIFY for mainnet: both rejection texts, and the adapter mapping of those texts.
+
+## Not confirmed by this run
+
+- Mainnet behaviour of any stage.
+- That an agent key cannot withdraw.
+- Partial immediate-fill reply shape.
+- Reuse of a client id after cancel.
+- Leverage and margin mode were not exercised.
