@@ -1,7 +1,13 @@
 from decimal import Decimal
 from uuid import UUID
 
-from pluri_api.domain.enums import OrderSide, OrderStatus, OrderType, TimeInForce
+from pluri_api.domain.enums import (
+    MarginMode,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    TimeInForce,
+)
 from pluri_api.domain.ids import derive_client_order_id
 from pluri_api.domain.models import Instrument
 from pluri_api.engine.enums import ActorKind, AttemptState, LegStatus, ManualResolution
@@ -24,7 +30,12 @@ from pluri_api.engine.models import (
     PreflightFailed,
     ResendRequested,
 )
-from pluri_api.engine.specs import OrderSpec
+from pluri_api.engine.specs import (
+    CancelAllSpec,
+    CancelSpec,
+    OrderSpec,
+    SetLeverageSpec,
+)
 
 REQUEST_ID = UUID("11111111-1111-1111-1111-111111111111")
 LEG_ID = UUID("22222222-2222-2222-2222-222222222222")
@@ -87,6 +98,51 @@ def default_spec(
             "time_in_force": TimeInForce.GTC,
             "reduce_only": False,
         }
+    )
+
+
+def close_spec(
+    *,
+    exchange_code: str = "hyperliquid",
+    quantity: Decimal = QUANTITY,
+) -> OrderSpec:
+    return OrderSpec.model_validate(
+        {
+            "instrument": default_instrument(exchange_code),
+            "order_side": OrderSide.SELL,
+            "order_type": OrderType.MARKET,
+            "quantity": quantity,
+            "limit_price": None,
+            "time_in_force": TimeInForce.IOC,
+            "reduce_only": True,
+            "max_slippage_bps": 50,
+        }
+    )
+
+
+def cancel_spec(*, exchange_code: str = "hyperliquid") -> CancelSpec:
+    return CancelSpec(
+        instrument=default_instrument(exchange_code),
+        target_order_ref="target1",
+    )
+
+
+def cancel_all_spec(
+    *,
+    exchange_code: str = "hyperliquid",
+    instrument: bool = True,
+) -> CancelAllSpec:
+    return CancelAllSpec(
+        exchange_code=exchange_code,
+        instrument=default_instrument(exchange_code) if instrument else None,
+    )
+
+
+def leverage_spec(*, exchange_code: str = "hyperliquid") -> SetLeverageSpec:
+    return SetLeverageSpec(
+        instrument=default_instrument(exchange_code),
+        leverage=5,
+        margin_mode=MarginMode.CROSS,
     )
 
 

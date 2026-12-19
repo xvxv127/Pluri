@@ -52,7 +52,13 @@ def test_enums_are_their_names() -> None:
     assert list(PositionMode) == [PositionMode.ONE_WAY, PositionMode.HEDGE]
     assert AccountStatus.AUTH_FAILED == "AUTH_FAILED"
     assert AccountStatus.AGENT_EXPIRED == "AGENT_EXPIRED"
-    assert list(RequestType) == [RequestType.OPEN, RequestType.CLOSE]
+    assert list(RequestType) == [
+        RequestType.OPEN,
+        RequestType.CLOSE,
+        RequestType.CANCEL,
+        RequestType.CANCEL_ALL,
+        RequestType.SET_LEVERAGE,
+    ]
     assert list(LegPolicy) == [LegPolicy.LEAVE_FILLED, LegPolicy.UNWIND_ON_FAILURE]
     assert list(OrderStatus) == [
         OrderStatus.OPEN,

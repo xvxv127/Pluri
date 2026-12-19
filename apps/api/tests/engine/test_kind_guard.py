@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from uuid import UUID
 
+import pytest
 from tests.engine.executor_support import (
     NOW,
     USER,
@@ -322,6 +323,32 @@ async def test_tracking_skips_close_and_still_tracks_open(engine_store) -> None:
     assert len(provider.opened) == 1
     close_events = await repo.list_events(USER, CLOSE_LEG)
     assert [row.event_type for row in close_events] == ["AttemptStarted", "AdapterPlaced"]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [RequestType.CANCEL, RequestType.CANCEL_ALL, RequestType.SET_LEVERAGE],
+)
+async def test_execute_action_refuses_a_new_operation_kind(engine_store, kind) -> None:
+    repo = engine_store.repo
+    await store_action(
+        repo,
+        CLOSE_REQUEST,
+        (pending_exec_leg(request_id=CLOSE_REQUEST, leg_id=CLOSE_LEG),),
+        kind=kind,
+    )
+    adapter = ScriptedAdapter()
+    provider = FakeProvider(default=adapter)
+    report = await make_executor(repo, provider).execute_action(
+        USER, CLOSE_REQUEST, {CLOSE_LEG: plan_intent()}
+    )
+    assert report.legs[0].result is ResultCode.KIND_NOT_SUPPORTED
+    stored = await repo.get_leg(USER, CLOSE_LEG)
+    assert stored.status is LegStatus.PENDING
+    assert stored.attempts == ()
+    assert _started_count(await repo.list_events(USER, CLOSE_LEG)) == 0
+    assert provider.opened == []
+    assert adapter.calls == []
 
 
 async def test_open_execute_still_sends(engine_store) -> None:

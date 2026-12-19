@@ -44,6 +44,9 @@ class AccountStatus(StrEnum):
 class RequestType(StrEnum):
     OPEN = "OPEN"
     CLOSE = "CLOSE"
+    CANCEL = "CANCEL"
+    CANCEL_ALL = "CANCEL_ALL"
+    SET_LEVERAGE = "SET_LEVERAGE"
 
 
 class LegPolicy(StrEnum):

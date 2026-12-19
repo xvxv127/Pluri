@@ -17,8 +17,11 @@ from tests.engine.helpers import (
     OTHER_LEG_ID,
     REQUEST_ID,
     attempt,
+    cancel_all_spec,
+    cancel_spec,
     default_spec,
     leg_in,
+    leverage_spec,
     pending_leg,
     specs_for_action,
     with_leg_id,
@@ -905,6 +908,71 @@ async def check_repeat_create_with_mismatching_spec_is_refused(
         await repo.get_leg(USER, repeat_leg_id)
 
 
+async def check_create_stores_and_reads_typed_specs(repo: EngineRepository) -> None:
+    cases = (
+        (RequestType.OPEN, default_spec()),
+        (RequestType.CANCEL, cancel_spec()),
+        (RequestType.CANCEL_ALL, cancel_all_spec(instrument=False)),
+        (RequestType.SET_LEVERAGE, leverage_spec()),
+    )
+    for kind, spec in cases:
+        request_id = uuid4()
+        leg_id = uuid4()
+        action = Action(
+            request_id=request_id,
+            legs=(pending_leg(request_id=request_id, leg_id=leg_id),),
+        )
+        await repo.create_action(USER, action, kind, FINGERPRINT, NOW, {leg_id: spec})
+        assert await repo.get_leg_spec(USER, leg_id) == spec
+        assert await repo.get_leg_specs(USER, request_id) == {leg_id: spec}
+        if kind is RequestType.OPEN:
+            assert await repo.get_order_spec(USER, leg_id) == spec
+        else:
+            with pytest.raises(NotFound):
+                await repo.get_order_spec(USER, leg_id)
+            with pytest.raises(NotFound):
+                await repo.get_order_specs(USER, request_id)
+
+
+async def check_leg_spec_user_scoping(repo: EngineRepository) -> None:
+    await repo.create_action(
+        USER,
+        _action(),
+        RequestType.CANCEL,
+        FINGERPRINT,
+        NOW,
+        {LEG_ID: cancel_spec()},
+    )
+    with pytest.raises(NotFound) as spec_caught:
+        await repo.get_leg_spec(OTHER_USER, LEG_ID)
+    assert spec_caught.value.code == "not_found"
+    with pytest.raises(NotFound) as specs_caught:
+        await repo.get_leg_specs(OTHER_USER, REQUEST_ID)
+    assert specs_caught.value.code == "not_found"
+    with pytest.raises(NotFound):
+        await repo.get_leg_spec(USER, UNKNOWN_LEG_ID)
+    with pytest.raises(NotFound):
+        await repo.get_leg_specs(USER, OTHER_REQUEST_ID)
+    assert await repo.get_leg_spec(USER, LEG_ID) == cancel_spec()
+
+
+async def check_get_order_spec_refuses_a_non_order_spec(repo: EngineRepository) -> None:
+    await repo.create_action(
+        USER,
+        _action(),
+        RequestType.SET_LEVERAGE,
+        FINGERPRINT,
+        NOW,
+        {LEG_ID: leverage_spec()},
+    )
+    with pytest.raises(NotFound) as caught:
+        await repo.get_order_spec(USER, LEG_ID)
+    assert caught.value.code == "not_found"
+    with pytest.raises(NotFound):
+        await repo.get_order_specs(USER, REQUEST_ID)
+    assert await repo.get_leg_spec(USER, LEG_ID) == leverage_spec()
+
+
 CONTRACT_CHECKS = (
     check_create_new_repeat_and_conflict,
     check_same_request_id_for_two_users,
@@ -940,6 +1008,9 @@ CONTRACT_CHECKS = (
     check_create_refuses_spec_exchange_mismatch,
     check_create_refuses_one_mismatching_spec_among_legs,
     check_repeat_create_with_mismatching_spec_is_refused,
+    check_create_stores_and_reads_typed_specs,
+    check_leg_spec_user_scoping,
+    check_get_order_spec_refuses_a_non_order_spec,
 )
 
 
