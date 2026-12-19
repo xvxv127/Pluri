@@ -9,7 +9,8 @@ trip, which is 3 s. That still keeps the exchange past the signed expiry at
 the local deadline + 10 s, at least deadline + 7 s. An exchange clock ahead
 of ours is harmless for that rule.
 
-The Date header as the clock source is VERIFY until a live probe has run.
+The Date header as the clock source was CONFIRMED on testnet on 2026-12-18.
+Mainnet is still unverified.
 """
 
 from __future__ import annotations
