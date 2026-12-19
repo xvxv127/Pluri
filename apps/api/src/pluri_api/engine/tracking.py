@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class TrackingConfig:
     max_legs_per_run: int = 20
-    min_interval_s: float = 10
+    min_interval_s: float = 60
     lookup_timeout_s: float = 20
     commit_retries: int = 6
     backoff_s: tuple[float, ...] = (0.2, 0.5, 1, 2, 4, 8)
@@ -149,7 +149,6 @@ class FillTracker:
 
         rate_limited = False
         for item in selected:
-            self._last_polled_ms[item.leg.leg_id] = now
             if rate_limited:
                 result = self._done(item.leg, TrackingResult.DEFERRED_RATE_LIMIT)
             else:
@@ -255,7 +254,7 @@ class FillTracker:
         current = await self._reread(item.user_id, started)
         if isinstance(current, TrackingItem):
             return current
-        return await self._apply_found(current, found)
+        return await self._apply_found(item.user_id, current, found)
 
     async def _lookup(
         self,
@@ -265,6 +264,7 @@ class FillTracker:
         instrument: Instrument,
         client_order_id: str,
     ) -> ExchangeOrder | None | TrackingItem:
+        self._last_polled_ms[leg.leg_id] = self._clock.now_ms()
         try:
             return await asyncio.wait_for(
                 adapter.get_order_by_client_id(session, instrument, client_order_id),
@@ -285,7 +285,9 @@ class FillTracker:
             return self._done(current, TrackingResult.CONFLICT)
         return current
 
-    async def _apply_found(self, leg: Leg, order: ExchangeOrder) -> TrackingItem:
+    async def _apply_found(
+        self, user_id: str, leg: Leg, order: ExchangeOrder
+    ) -> TrackingItem:
         last = leg.attempts[-1]
         classified = classify_found_order(leg, order, last.client_order_id)
         events = _events_for(leg, classified)
@@ -296,7 +298,7 @@ class FillTracker:
 
         stored = leg
         for event in events:
-            written = await self._commit(stored, event)
+            written = await self._commit(user_id, stored, event)
             if written.result is not None:
                 return self._done(leg, written.result, written.error_class)
             if written.leg is None:
@@ -308,7 +310,9 @@ class FillTracker:
             return self._done(leg, TrackingResult.CANCEL_RECORDED)
         return self._done(leg, TrackingResult.FILL_RECORDED)
 
-    async def _commit(self, leg: Leg, event: EngineEvent) -> _WriteOutcome:
+    async def _commit(
+        self, user_id: str, leg: Leg, event: EngineEvent
+    ) -> _WriteOutcome:
         async def persist() -> _WriteOutcome:
             retries = self._config.commit_retries
             attempt = 0
@@ -325,8 +329,21 @@ class FillTracker:
                         )
                     await self._sleeper.sleep(self._backoff(attempt))
                     attempt += 1
-                except (EventConflict, IllegalTransition) as exc:
+                except EventConflict as exc:
                     logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
+                    return _WriteOutcome(
+                        None, TrackingResult.CONFLICT, type(exc).__name__
+                    )
+                except IllegalTransition as exc:
+                    logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
+                    current = await self._repo.get_leg(user_id, leg.leg_id)
+                    if (
+                        current.last_sequence == leg.last_sequence
+                        and current.status == leg.status
+                    ):
+                        return _WriteOutcome(
+                            None, TrackingResult.FOUND_UNMAPPED, type(exc).__name__
+                        )
                     return _WriteOutcome(
                         None, TrackingResult.CONFLICT, type(exc).__name__
                     )

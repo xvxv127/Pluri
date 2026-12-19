@@ -161,7 +161,9 @@ Re-send is explicit. `ResendService.resend` is the only path that may start anot
 
 Logs carry the leg id and result code, plus error class names.
 
-Fill tracking polls resting orders. `FillTracker.run_once` lists legs whose status is OPEN or PARTIALLY_FILLED and whose last attempt is PLACED, through `list_open_legs_for_tracking`. It never sends, cancels, or places. The lookup port can only look up by client order id. A leg is not polled again sooner than `min_interval_s` (10). Eligible legs are ordered by last poll time, longest ago first, then leg id. At most `max_legs_per_run` (20) are looked up. A FOUND_UNMAPPED result starts `unmapped_cooldown_s` (300).
+Fill tracking polls resting orders. `FillTracker.run_once` lists legs whose status is OPEN or PARTIALLY_FILLED and whose last attempt is PLACED, through `list_open_legs_for_tracking`. It never sends, cancels, or places. The lookup port can only look up by client order id. A leg is not polled again sooner than `min_interval_s` (60). Only a leg whose lookup was actually attempted is marked as polled. Legs deferred by a rate limit or by `max_legs_per_run` stay unmarked, so they go first on the next run. Eligible legs are ordered by last poll time, longest ago first, then leg id. At most `max_legs_per_run` (20) are looked up. A FOUND_UNMAPPED result starts `unmapped_cooldown_s` (300). If the machine refuses a found order with IllegalTransition and the leg is unchanged, the result is FOUND_UNMAPPED, not CONFLICT.
+
+One lookup is about 22 weight (VERIFY). The venue budget per IP is about 1200 weight per minute (VERIFY), so about 54 lookups per minute per IP in total, shared with every other call. Polling every resting leg individually does not scale. The planned fix is one open-orders read per account. That is not built; it is on the before-real-money list.
 
 | Lookup | Rule | Result |
 |---|---|---|
@@ -175,7 +177,7 @@ Fill tracking polls resting orders. `FillTracker.run_once` lists legs whose stat
 | Fill decrease or over-fill | FillUpdate; the machine moves the leg to NEEDS_REVIEW | NEEDS_REVIEW_RECORDED |
 | REJECTED, UNKNOWN, or any reply the classifier cannot map | no write | FOUND_UNMAPPED |
 
-A None lookup after `stale_after_s` (86400) is added to the report's stale list only. The leg is not closed. Before a write the tracker re-reads the leg; a changed sequence or status is CONFLICT. Writes are shielded and retried on StorageBusy. Exhausted retries are WRITE_FAILED. Hyperliquid lookup weight is 22 (userAbstraction 20 + orderStatus 2). VERIFY. Logs carry the leg id, result code, and error class names.
+A None lookup after `stale_after_s` (86400) is added to the report's stale list only. The leg is not closed. Before a write the tracker re-reads the leg; a changed sequence or status is CONFLICT. Writes are shielded and retried on StorageBusy. Exhausted retries are WRITE_FAILED. EventConflict stays CONFLICT. Logs carry the leg id, result code, and error class names.
 
 The executor does not yet close, cancel, or set leverage.
 

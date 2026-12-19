@@ -96,7 +96,12 @@ async def test_two_step_fill_ends_filled(engine_store) -> None:
             _found(stored, OrderStatus.FILLED, Decimal("1")),
         ]
     )
-    tracker = make_tracker(repo, LookupProvider(adapter), clock=clock)
+    tracker = make_tracker(
+        repo,
+        LookupProvider(adapter),
+        clock=clock,
+        config=TrackingConfig(min_interval_s=10),
+    )
     first = await tracker.run_once()
     assert first.legs[0].result is TrackingResult.FILL_RECORDED
     clock._now += 10_000
@@ -218,6 +223,54 @@ async def test_lookup_timeout_writes_nothing(engine_store) -> None:
     assert await repo.get_leg(USER, LEG) == stored
 
 
+async def test_rate_limit_leaves_deferred_legs_unmarked(engine_store) -> None:
+    repo = engine_store.repo
+    first = await seed_open(repo)
+    second = await seed_open(
+        repo,
+        request_id=UUID("dddddddd-dddd-dddd-dddd-dddddddddddd"),
+        leg_id=LEG2,
+    )
+    third_id = UUID("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee")
+    third = await seed_open(
+        repo,
+        request_id=UUID("ffffffff-ffff-ffff-ffff-ffffffffffff"),
+        leg_id=third_id,
+    )
+    clock = FakeClock(NOW)
+    adapter = ScriptedLookup(error=RateLimited("slow"))
+    tracker = make_tracker(
+        repo,
+        LookupProvider(adapter),
+        clock=clock,
+        config=TrackingConfig(min_interval_s=10),
+    )
+    run1 = await tracker.run_once()
+    by_id = {item.leg_id: item.result for item in run1.legs}
+    assert by_id[LEG] is TrackingResult.LOOKUP_FAILED
+    assert by_id[LEG2] is TrackingResult.DEFERRED_RATE_LIMIT
+    assert by_id[third_id] is TrackingResult.DEFERRED_RATE_LIMIT
+    assert LEG in tracker._last_polled_ms
+    assert LEG2 not in tracker._last_polled_ms
+    assert third_id not in tracker._last_polled_ms
+    adapter.error = None
+    adapter.result = None
+    run2 = await tracker.run_once()
+    polled = [
+        item.leg_id
+        for item in run2.legs
+        if item.result is TrackingResult.NOT_FOUND_NO_ACTION
+    ]
+    assert polled[:2] == [LEG2, third_id]
+    skipped = {
+        item.leg_id: item.result
+        for item in run2.legs
+        if item.result is TrackingResult.SKIPPED_INTERVAL
+    }
+    assert skipped[LEG] is TrackingResult.SKIPPED_INTERVAL
+    del first, second, third
+
+
 async def test_rate_limited_stops_the_run(engine_store) -> None:
     repo = engine_store.repo
     first = await seed_open(repo)
@@ -251,7 +304,12 @@ async def test_min_interval_skips_a_recent_leg(engine_store) -> None:
     stored = await seed_open(repo)
     clock = FakeClock(NOW)
     adapter = ScriptedLookup(result=_found(stored, OrderStatus.OPEN, Decimal("0")))
-    tracker = make_tracker(repo, LookupProvider(adapter), clock=clock)
+    tracker = make_tracker(
+        repo,
+        LookupProvider(adapter),
+        clock=clock,
+        config=TrackingConfig(min_interval_s=10),
+    )
     first = await tracker.run_once()
     assert first.legs[0].result is TrackingResult.UNCHANGED
     clock._now += 5_000
@@ -274,7 +332,7 @@ async def test_longest_ago_is_polled_first(engine_store) -> None:
         repo,
         LookupProvider(adapter),
         clock=clock,
-        config=TrackingConfig(max_legs_per_run=1),
+        config=TrackingConfig(max_legs_per_run=1, min_interval_s=10),
     )
     run1 = await tracker.run_once()
     polled = [
@@ -315,12 +373,51 @@ async def test_max_legs_per_run_is_respected(engine_store) -> None:
     assert len(adapter.lookups) == 2
 
 
+async def test_machine_refusal_is_unmapped_not_conflict(engine_store) -> None:
+    repo = engine_store.repo
+    stored = await seed_open(repo)
+    clock = FakeClock(NOW)
+    adapter = ScriptedLookup(
+        result=_found(
+            stored,
+            OrderStatus.PARTIALLY_FILLED,
+            Decimal("0.4"),
+            oid="oid-other",
+        )
+    )
+    tracker = make_tracker(
+        repo,
+        LookupProvider(adapter),
+        clock=clock,
+        config=TrackingConfig(min_interval_s=10, unmapped_cooldown_s=300),
+    )
+    first = await tracker.run_once()
+    assert first.legs[0].result is TrackingResult.FOUND_UNMAPPED
+    assert await repo.get_leg(USER, LEG) == stored
+    events = await repo.list_events(USER, LEG)
+    assert [row.sequence for row in events] == [1, 2]
+    clock._now += 10_000
+    second = await tracker.run_once()
+    assert second.legs[0].result is TrackingResult.COOLDOWN
+    assert len(adapter.lookups) == 1
+    clock._now += 300_000
+    third = await tracker.run_once()
+    assert third.legs[0].result is TrackingResult.FOUND_UNMAPPED
+    assert len(adapter.lookups) == 2
+    assert await repo.get_leg(USER, LEG) == stored
+
+
 async def test_unmapped_cooldown_skips_the_next_run(engine_store) -> None:
     repo = engine_store.repo
     stored = await seed_open(repo)
     clock = FakeClock(NOW)
     adapter = ScriptedLookup(result=_found(stored, OrderStatus.UNKNOWN, Decimal("0")))
-    tracker = make_tracker(repo, LookupProvider(adapter), clock=clock)
+    tracker = make_tracker(
+        repo,
+        LookupProvider(adapter),
+        clock=clock,
+        config=TrackingConfig(min_interval_s=10),
+    )
     first = await tracker.run_once()
     assert first.legs[0].result is TrackingResult.FOUND_UNMAPPED
     clock._now += 10_000
@@ -397,6 +494,48 @@ async def test_permanent_storage_busy_is_write_failed(engine_store) -> None:
     ).run_once()
     assert report.legs[0].result is TrackingResult.WRITE_FAILED
     assert await wrapped.get_leg(USER, LEG) == stored
+
+
+async def test_cancel_write_failure_keeps_the_partial_fill(engine_store) -> None:
+    class FailCancel(FaultRepo):
+        def __init__(self, inner):
+            super().__init__(inner)
+            self.fail_cancel = True
+
+        async def apply_event(self, leg_id, event, now_ms):
+            if self.fail_cancel and type(event).__name__ == "CancelConfirmed":
+                raise StorageBusy("storage is busy")
+            return await FaultRepo.apply_event(self, leg_id, event, now_ms)
+
+    wrapped = FailCancel(engine_store.repo)
+    stored = await seed_open(wrapped)
+    clock = FakeClock(NOW)
+    adapter = ScriptedLookup(result=_found(stored, OrderStatus.CANCELLED, Decimal("0.4")))
+    tracker = make_tracker(
+        wrapped,
+        LookupProvider(adapter),
+        clock=clock,
+        config=TrackingConfig(
+            min_interval_s=10, commit_retries=1, backoff_s=(0,)
+        ),
+    )
+    first = await tracker.run_once()
+    assert first.legs[0].result is TrackingResult.WRITE_FAILED
+    leg = await wrapped.get_leg(USER, LEG)
+    assert leg.status is LegStatus.PARTIALLY_FILLED
+    assert leg.filled_quantity == Decimal("0.4")
+    events = await wrapped.list_events(USER, LEG)
+    sequences = [row.sequence for row in events]
+    assert sequences == list(range(1, len(sequences) + 1))
+    await _folded(wrapped, leg)
+    wrapped.fail_cancel = False
+    clock._now += 10_000
+    second = await tracker.run_once()
+    assert second.legs[0].result is TrackingResult.CANCEL_RECORDED
+    done = await wrapped.get_leg(USER, LEG)
+    assert done.status is LegStatus.CANCELLED
+    assert done.filled_quantity == Decimal("0.4")
+    await _folded(wrapped, done)
 
 
 async def test_cancel_does_not_lose_a_started_write(engine_store) -> None:
