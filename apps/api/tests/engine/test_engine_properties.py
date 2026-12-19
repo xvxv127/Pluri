@@ -47,7 +47,10 @@ def _event(kind: str, sequence: int, attempt_no: int, filled: Decimal, now_ms: i
         return PreflightFailed(sequence=sequence, reason="bad")
     if kind == "start":
         return AttemptStarted(
-            sequence=sequence, attempt_no=max(attempt_no, 1), not_before_lookup_ms=10
+            sequence=sequence,
+            attempt_no=max(attempt_no, 1),
+            not_before_lookup_ms=10,
+            claim_id="claim1",
         )
     if kind == "placed":
         status = OrderStatus.OPEN if filled == 0 else OrderStatus.PARTIALLY_FILLED

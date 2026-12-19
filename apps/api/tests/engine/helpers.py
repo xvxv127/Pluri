@@ -30,6 +30,7 @@ ORDER_ID = "oid-1"
 CONCLUSIVE = 2_000
 NOW_EARLY = 1_000
 NOW_LATE = 2_000
+CLAIM_ID = "claim1"
 
 
 def pending_leg(
@@ -78,7 +79,10 @@ def leg_in(status: LegStatus, *, filled: str | None = None) -> Leg:
     if status is LegStatus.SKIPPED_INVALID:
         return apply(base, PreflightFailed(sequence=1, reason="too small"))
     started = apply(
-        base, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=100)
+        base,
+        AttemptStarted(
+            sequence=1, attempt_no=1, not_before_lookup_ms=100, claim_id=CLAIM_ID
+        ),
     )
     if status is LegStatus.SENDING:
         return started
@@ -172,6 +176,7 @@ def sample_event(leg: Leg, event_type: type) -> object:
             sequence=sequence,
             attempt_no=len(leg.attempts) + 1,
             not_before_lookup_ms=100,
+            claim_id=CLAIM_ID,
         )
     if event_type is AdapterPlaced:
         return AdapterPlaced(

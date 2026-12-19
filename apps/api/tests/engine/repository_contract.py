@@ -148,7 +148,7 @@ async def check_apply_event_normal_path(repo: EngineRepository) -> None:
     initial = action.legs[0]
     started = await repo.apply_event(
         LEG_ID,
-        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
         NOW,
     )
     assert started.status is LegStatus.SENDING
@@ -180,7 +180,7 @@ async def check_apply_atomicity_between_writes(repo: EngineRepository) -> None:
     with pytest.raises(InjectedTestFailure, match="injected apply failure"):
         await repo.apply_event(
             LEG_ID,
-            AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+            AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
             NOW,
         )
     leg = await repo.get_leg(USER, LEG_ID)
@@ -191,7 +191,7 @@ async def check_apply_atomicity_between_writes(repo: EngineRepository) -> None:
 
 async def check_duplicate_sequence_identical_and_conflict(repo: EngineRepository) -> None:
     await _create(repo)
-    event = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50)
+    event = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1")
     first = await repo.apply_event(LEG_ID, event, NOW)
     again = await repo.apply_event(LEG_ID, event, NOW + 1)
     assert again == first
@@ -199,7 +199,7 @@ async def check_duplicate_sequence_identical_and_conflict(repo: EngineRepository
     with pytest.raises(EventConflict) as caught:
         await repo.apply_event(
             LEG_ID,
-            AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=99),
+            AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=99, claim_id="claim1"),
             NOW,
         )
     assert caught.value.code == "event_conflict"
@@ -209,7 +209,11 @@ async def check_duplicate_sequence_identical_and_conflict(repo: EngineRepository
 async def check_early_lookup_stores_no_row(repo: EngineRepository) -> None:
     await _create(repo)
     await repo.apply_event(
-        LEG_ID, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=100), NOW
+        LEG_ID,
+        AttemptStarted(
+            sequence=1, attempt_no=1, not_before_lookup_ms=100, claim_id="claim1"
+        ),
+        NOW,
     )
     await repo.apply_event(
         LEG_ID,
@@ -228,7 +232,11 @@ async def check_early_lookup_stores_no_row(repo: EngineRepository) -> None:
 async def check_needs_review_is_stored(repo: EngineRepository) -> None:
     await _create(repo)
     await repo.apply_event(
-        LEG_ID, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50), NOW
+        LEG_ID,
+        AttemptStarted(
+            sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"
+        ),
+        NOW
     )
     review = await repo.apply_event(
         LEG_ID,
@@ -249,7 +257,11 @@ async def check_needs_review_is_stored(repo: EngineRepository) -> None:
 async def check_gap_and_out_of_order_refused(repo: EngineRepository) -> None:
     await _create(repo)
     await repo.apply_event(
-        LEG_ID, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50), NOW
+        LEG_ID,
+        AttemptStarted(
+            sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"
+        ),
+        NOW
     )
     with pytest.raises(IllegalTransition, match="gap"):
         await repo.apply_event(
@@ -277,12 +289,12 @@ async def check_replay_invariant_scripted(repo: EngineRepository) -> None:
     _, action, _ = await _create(repo)
     initial = action.legs[0]
     script = [
-        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
         AdapterUnclear(sequence=2, attempt_no=1, conclusive_after_ms=CONCLUSIVE),
         LookupNotFound(sequence=3, attempt_no=1, now_ms=NOW_EARLY),
         LookupNotFound(sequence=3, attempt_no=1, now_ms=NOW_LATE),
         ResendRequested(sequence=4, attempt_no=1, now_ms=NOW_LATE),
-        AttemptStarted(sequence=5, attempt_no=2, not_before_lookup_ms=50),
+        AttemptStarted(sequence=5, attempt_no=2, not_before_lookup_ms=50, claim_id="claim1"),
         AdapterPlaced(
             sequence=6,
             attempt_no=2,
@@ -310,8 +322,8 @@ async def check_replay_invariant_scripted(repo: EngineRepository) -> None:
 
 async def check_concurrent_different_events_same_sequence(repo: EngineRepository) -> None:
     await _create(repo)
-    first = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50)
-    second = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=99)
+    first = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1")
+    second = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=99, claim_id="claim1")
     results = await asyncio.gather(
         repo.apply_event(LEG_ID, first, NOW),
         repo.apply_event(LEG_ID, second, NOW),
@@ -330,7 +342,7 @@ async def check_concurrent_different_events_same_sequence(repo: EngineRepository
 
 async def check_concurrent_identical_events(repo: EngineRepository) -> None:
     await _create(repo)
-    event = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50)
+    event = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1")
     first, second = await asyncio.gather(
         repo.apply_event(LEG_ID, event, NOW),
         repo.apply_event(LEG_ID, event, NOW),
@@ -343,7 +355,11 @@ async def check_concurrent_identical_events(repo: EngineRepository) -> None:
 async def check_open_attempts_for_recovery(repo: EngineRepository) -> None:
     await _create(repo)
     await repo.apply_event(
-        LEG_ID, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50), NOW
+        LEG_ID,
+        AttemptStarted(
+            sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"
+        ),
+        NOW
     )
     open_attempts = await repo.list_open_attempts_for_recovery()
     assert len(open_attempts) == 1
@@ -355,7 +371,11 @@ async def check_open_attempts_for_recovery(repo: EngineRepository) -> None:
 async def check_read_user_scoping(repo: EngineRepository) -> None:
     await _create(repo, user=USER)
     started = await repo.apply_event(
-        LEG_ID, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50), NOW
+        LEG_ID,
+        AttemptStarted(
+            sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"
+        ),
+        NOW
     )
     assert started.status is LegStatus.SENDING
     assert (await repo.get_leg(USER, LEG_ID)).status is LegStatus.SENDING
@@ -415,7 +435,11 @@ async def check_create_refuses_reused_leg_id(repo: EngineRepository) -> None:
 async def check_recovery_returns_owner_for_two_users(repo: EngineRepository) -> None:
     await _create(repo, user=USER)
     await repo.apply_event(
-        LEG_ID, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50), NOW
+        LEG_ID,
+        AttemptStarted(
+            sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"
+        ),
+        NOW
     )
     other_leg = pending_leg(leg_id=OTHER_LEG_ID)
     await repo.create_action(
@@ -426,7 +450,11 @@ async def check_recovery_returns_owner_for_two_users(repo: EngineRepository) -> 
         NOW,
     )
     await repo.apply_event(
-        OTHER_LEG_ID, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50), NOW
+        OTHER_LEG_ID,
+        AttemptStarted(
+            sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"
+        ),
+        NOW,
     )
     found = {
         item.leg.leg_id: item for item in await repo.list_open_attempts_for_recovery()
@@ -460,6 +488,29 @@ async def check_repeat_create_with_non_fresh_leg_is_refused(repo: EngineReposito
     assert await repo.list_events(USER, LEG_ID) == []
 
 
+async def check_attempt_started_claim_id_conflict_and_noop(repo: EngineRepository) -> None:
+    await _create(repo)
+    first = AttemptStarted(
+        sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim-a"
+    )
+    started = await repo.apply_event(LEG_ID, first, NOW)
+    again = await repo.apply_event(LEG_ID, first, NOW + 1)
+    assert again == started
+    assert len(await repo.list_events(USER, LEG_ID)) == 1
+    with pytest.raises(EventConflict) as caught:
+        await repo.apply_event(
+            LEG_ID,
+            AttemptStarted(
+                sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim-b"
+            ),
+            NOW,
+        )
+    assert caught.value.code == "event_conflict"
+    stored = await repo.get_leg(USER, LEG_ID)
+    assert stored == started
+    assert len(await repo.list_events(USER, LEG_ID)) == 1
+
+
 CONTRACT_CHECKS = (
     check_create_new_repeat_and_conflict,
     check_same_request_id_for_two_users,
@@ -481,6 +532,7 @@ CONTRACT_CHECKS = (
     check_create_refuses_reused_leg_id,
     check_recovery_returns_owner_for_two_users,
     check_repeat_create_with_non_fresh_leg_is_refused,
+    check_attempt_started_claim_id_conflict_and_noop,
 )
 
 
@@ -504,7 +556,10 @@ def _event(kind: str, sequence: int, attempt_no: int, filled: Decimal, now_ms: i
         return PreflightFailed(sequence=sequence, reason="bad")
     if kind == "start":
         return AttemptStarted(
-            sequence=sequence, attempt_no=max(attempt_no, 1), not_before_lookup_ms=10
+            sequence=sequence,
+            attempt_no=max(attempt_no, 1),
+            not_before_lookup_ms=10,
+            claim_id="claim1",
         )
     if kind == "placed":
         status = OrderStatus.OPEN if filled == 0 else OrderStatus.PARTIALLY_FILLED

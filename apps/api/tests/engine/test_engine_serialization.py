@@ -28,7 +28,7 @@ from pluri_api.engine.serialization import (
 
 _EVENTS = (
     PreflightFailed(sequence=1, reason="too small"),
-    AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+    AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
     AdapterPlaced(
         sequence=2,
         attempt_no=1,
@@ -77,7 +77,7 @@ def test_unknown_event_type_raises() -> None:
 def test_leg_with_attempts_round_trips() -> None:
     started = apply(
         pending_leg(),
-        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
     )
     placed = apply(
         started,
@@ -95,6 +95,18 @@ def test_leg_with_attempts_round_trips() -> None:
     assert restored == placed
     assert restored.attempts[0].state is AttemptState.PLACED
     assert restored.status is LegStatus.OPEN
+
+
+def test_attempt_started_payload_without_claim_id_is_rejected() -> None:
+    with pytest.raises(ValueError):
+        event_from_payload(
+            {
+                "type": "AttemptStarted",
+                "sequence": 1,
+                "attempt_no": 1,
+                "not_before_lookup_ms": 50,
+            }
+        )
 
 
 def test_payload_rejects_a_float() -> None:
