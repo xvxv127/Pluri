@@ -19,6 +19,8 @@ from pluri_api.engine.models import (
     LookupNotFound,
     LookupRejected,
     ManualResolved,
+    OperationDone,
+    OperationNotApplied,
     PreflightFailed,
     ResendRequested,
 )
@@ -28,6 +30,7 @@ _ABSORBING = {
     LegStatus.CANCELLED,
     LegStatus.SKIPPED_INVALID,
     LegStatus.NEEDS_REVIEW,
+    LegStatus.DONE,
 }
 _EVENT_KINDS = (
     "preflight",
@@ -43,6 +46,8 @@ _EVENT_KINDS = (
     "cancel",
     "resend",
     "manual",
+    "operation_done",
+    "operation_not_applied",
 )
 
 
@@ -111,6 +116,10 @@ def _event(kind: str, sequence: int, attempt_no: int, filled: Decimal, now_ms: i
         )
     if kind == "cancel":
         return CancelConfirmed(sequence=sequence, attempt_no=max(attempt_no, 1))
+    if kind == "operation_done":
+        return OperationDone(sequence=sequence, attempt_no=max(attempt_no, 1))
+    if kind == "operation_not_applied":
+        return OperationNotApplied(sequence=sequence, attempt_no=max(attempt_no, 1))
     if kind == "manual":
         return ManualResolved(
             sequence=sequence,
@@ -180,7 +189,14 @@ def test_random_event_sequences_keep_invariants(
         except Exception as exc:  # noqa: BLE001
             raise AssertionError(f"only IllegalTransition may be raised, got {exc!r}") from exc
         if previous_status is LegStatus.UNCLEAR and nxt.status is not LegStatus.UNCLEAR:
-            assert kind in {"found", "not_found", "lookup_rejected", "manual"}
+            assert kind in {
+                "found",
+                "not_found",
+                "lookup_rejected",
+                "manual",
+                "operation_done",
+                "operation_not_applied",
+            }
         if previous_status is LegStatus.NEEDS_REVIEW and nxt.status is LegStatus.NEEDS_REVIEW:
             pass
         elif previous_status is LegStatus.NEEDS_REVIEW:
@@ -189,6 +205,7 @@ def test_random_event_sequences_keep_invariants(
             LegStatus.FILLED,
             LegStatus.CANCELLED,
             LegStatus.SKIPPED_INVALID,
+            LegStatus.DONE,
         }:
             if nxt.status is not previous_status:
                 assert nxt.status is LegStatus.NEEDS_REVIEW

@@ -36,11 +36,15 @@ def engine_schema_files() -> list[Path]:
         [
             *migrations_dir().glob("*_engine_schema.sql"),
             *migrations_dir().glob("*_engine_leg_orders.sql"),
+            *migrations_dir().glob("*_engine_done_status.sql"),
         ]
     )
-    assert len(files) == 2, "exactly two engine schema migrations are required"
+    assert len(files) == 3, "exactly three engine schema migrations are required"
     assert files[0].name.endswith("_engine_schema.sql"), (
         "the engine_schema migration must come first"
+    )
+    assert files[1].name.endswith("_engine_leg_orders.sql"), (
+        "the engine_leg_orders migration must come second"
     )
     return files
 
@@ -74,7 +78,7 @@ def skip_without_test_database() -> None:
 
 
 def create_migrated_database() -> tuple[str, str]:
-    """Create a fresh database, apply both engine migrations, return name and URL."""
+    """Create a fresh database, apply the engine migrations, return name and URL."""
     skip_without_test_database()
     assert TEST_DATABASE_URL is not None
     psycopg = psycopg_module()

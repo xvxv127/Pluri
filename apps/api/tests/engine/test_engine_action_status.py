@@ -49,6 +49,28 @@ def test_all_filled_is_completed() -> None:
     assert derive_action_status(action) is ActionStatus.COMPLETED
 
 
+def test_all_done_is_completed() -> None:
+    action = _pair(LegStatus.DONE, LegStatus.DONE)
+    assert derive_action_status(action) is ActionStatus.COMPLETED
+
+
+def test_done_plus_filled_is_completed() -> None:
+    action = _pair(LegStatus.DONE, LegStatus.FILLED)
+    assert derive_action_status(action) is ActionStatus.COMPLETED
+
+
+def test_done_plus_failed_is_completed_with_failures() -> None:
+    action = _pair(LegStatus.DONE, LegStatus.REJECTED)
+    assert derive_action_status(action) is ActionStatus.COMPLETED_WITH_FAILURES
+    assert all(leg.filled_quantity == 0 for leg in action.legs)
+
+
+def test_done_is_not_treated_as_a_partial_fill() -> None:
+    action = action_with(leg_in(LegStatus.DONE))
+    assert action.legs[0].filled_quantity == 0
+    assert derive_action_status(action) is ActionStatus.COMPLETED
+
+
 def test_filled_plus_other_terminal_is_completed_with_failures() -> None:
     action = _pair(LegStatus.FILLED, LegStatus.CANCELLED)
     assert derive_action_status(action) is ActionStatus.COMPLETED_WITH_FAILURES
@@ -74,11 +96,13 @@ def test_all_terminal_without_fill_is_failed(status: LegStatus) -> None:
 _TERMINAL = (
     LegStatus.SKIPPED_INVALID,
     LegStatus.FILLED,
+    LegStatus.DONE,
     LegStatus.REJECTED,
     LegStatus.NOT_PLACED,
     LegStatus.CANCELLED,
     LegStatus.FAILED_NOT_SENT,
 )
+_SUCCESS = {LegStatus.FILLED, LegStatus.DONE}
 
 
 @pytest.mark.parametrize("left", _TERMINAL)
@@ -88,9 +112,11 @@ def test_every_terminal_status_pair_derives_action_status(
 ) -> None:
     action = _pair(left, right)
     result = derive_action_status(action)
-    if left is LegStatus.FILLED and right is LegStatus.FILLED:
+    if left in _SUCCESS and right in _SUCCESS:
         assert result is ActionStatus.COMPLETED
-    elif any(leg.filled_quantity > 0 for leg in action.legs):
+    elif any(
+        leg.status in _SUCCESS or leg.filled_quantity > 0 for leg in action.legs
+    ):
         assert result is ActionStatus.COMPLETED_WITH_FAILURES
     else:
         assert result is ActionStatus.FAILED

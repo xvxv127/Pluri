@@ -19,14 +19,17 @@ from tests.engine.postgres_db import url_for_database as _url_for_database
 
 def test_migration_locator_finds_both_engine_schema_files() -> None:
     files = _engine_schema_files()
-    assert len(files) == 2, "exactly two engine schema migrations are required"
+    assert len(files) == 3, "exactly three engine schema migrations are required"
     assert files[0].name.endswith("_engine_schema.sql")
     assert files[1].name.endswith("_engine_leg_orders.sql")
+    assert files[2].name.endswith("_engine_done_status.sql")
     text = files[0].read_text(encoding="utf-8")
     assert text.strip() != ""
     assert text.startswith(_migration_header())
     second = files[1].read_text(encoding="utf-8")
     assert second.strip() != ""
+    third = files[2].read_text(encoding="utf-8")
+    assert third.strip() != ""
 
 
 def _ids() -> tuple[str, str, str]:
@@ -511,7 +514,7 @@ def test_migration_applied_twice_fails(db) -> None:
 
 def test_both_migrations_applied_in_order(db) -> None:
     files = _engine_schema_files()
-    assert files[0].name < files[1].name
+    assert files[0].name < files[1].name < files[2].name
     row = db.execute(
         """
         SELECT count(*)
@@ -865,6 +868,75 @@ def test_negative_leg_position_is_rejected(db) -> None:
         _insert_leg(db, user_id, request_id, str(uuid4()), position=-1)
         db.commit()
     db.rollback()
+
+
+def test_done_status_is_allowed_after_operation_done(db) -> None:
+    user_id, request_id, leg_id = _seed(db)
+    _advance_leg(db, user_id, request_id, leg_id, status="SENDING", version=1, sequence=1)
+    _insert_event(db, leg_id, status="SENDING", version=1)
+    db.commit()
+    _advance_leg(
+        db,
+        user_id,
+        request_id,
+        leg_id,
+        status="DONE",
+        version=2,
+        sequence=2,
+        attempt_state="PLACED",
+    )
+    db.execute(
+        """
+        INSERT INTO engine_events (
+            leg_id, sequence, event_type, payload, recorded_ms,
+            resulting_status, resulting_version
+        ) VALUES (%s, 2, 'OperationDone', '{}'::jsonb, 1000, 'DONE', 2)
+        """,
+        (leg_id,),
+    )
+    db.commit()
+    row = db.execute(
+        "SELECT status, version, last_sequence FROM engine_legs WHERE leg_id = %s",
+        (leg_id,),
+    ).fetchone()
+    assert row == ("DONE", 2, 2)
+
+
+def test_done_status_with_a_mismatched_event_is_refused(db) -> None:
+    psycopg = _psycopg()
+    user_id, request_id, leg_id = _seed(db)
+    _advance_leg(db, user_id, request_id, leg_id, status="SENDING", version=1, sequence=1)
+    _insert_event(db, leg_id, status="SENDING", version=1)
+    db.commit()
+    _advance_leg(
+        db,
+        user_id,
+        request_id,
+        leg_id,
+        status="DONE",
+        version=2,
+        sequence=2,
+        attempt_state="PLACED",
+    )
+    _insert_event(db, leg_id, sequence=2, status="SENDING", version=2)
+    with pytest.raises(psycopg.Error, match="must match the engine_events"):
+        db.commit()
+    db.rollback()
+
+
+def test_done_status_migration_can_be_applied_twice(db) -> None:
+    third = _engine_schema_files()[2]
+    db.execute(third.read_text(encoding="utf-8"))
+    db.commit()
+    row = db.execute(
+        """
+        SELECT pg_get_constraintdef(oid)
+        FROM pg_constraint
+        WHERE conname = 'engine_legs_status_allowed'
+        """
+    ).fetchone()
+    assert row is not None
+    assert "DONE" in row[0]
 
 
 def test_leg_position_cannot_be_updated(db) -> None:

@@ -16,6 +16,7 @@ from tests.engine.executor_support import (
     FakeSleeper,
     FaultRepo,
     pending_exec_leg,
+    store_action,
 )
 from tests.engine.recovery_support import (
     LEG,
@@ -31,7 +32,7 @@ from tests.engine.recovery_support import (
     seed_unclear,
 )
 
-from pluri_api.domain.enums import OrderStatus
+from pluri_api.domain.enums import OrderStatus, RequestType
 from pluri_api.engine.enums import (
     ActionStatus,
     ActorKind,
@@ -45,7 +46,13 @@ from pluri_api.engine.manual import (
     ManualResolutionConfig,
     ManualResolutionService,
 )
-from pluri_api.engine.models import AdapterPlaced, FillUpdate, LookupFound
+from pluri_api.engine.models import (
+    AdapterPlaced,
+    AdapterUnclear,
+    AttemptStarted,
+    FillUpdate,
+    LookupFound,
+)
 from pluri_api.engine.recovery import RecoveryResult
 from pluri_api.engine.repository import NotFound, StorageIntegrityError
 from pluri_api.engine.serialization import event_from_payload
@@ -401,3 +408,93 @@ async def test_logs_omit_note_and_actor(engine_store, caplog) -> None:
     assert str(LEG) in text
     assert ManualResolutionCode.RESOLVED.value in text
     assert ActorKind.OPERATOR.value in text
+
+
+async def _seed_kind_unclear(repo, kind: RequestType) -> None:
+    await store_action(
+        repo,
+        REQUEST,
+        (pending_exec_leg(request_id=REQUEST, leg_id=LEG),),
+        kind=kind,
+    )
+    await repo.apply_event(
+        LEG,
+        AttemptStarted(
+            sequence=1,
+            attempt_no=1,
+            not_before_lookup_ms=NOW + 1_000,
+            claim_id="claim1",
+        ),
+        NOW,
+    )
+    await repo.apply_event(
+        LEG,
+        AdapterUnclear(sequence=2, attempt_no=1, conclusive_after_ms=NOW + 2_000),
+        NOW,
+    )
+
+
+@pytest.mark.parametrize("kind", [RequestType.OPEN, RequestType.CLOSE])
+async def test_order_kinds_refuse_operation_done(engine_store, kind) -> None:
+    repo = engine_store.repo
+    await _seed_kind_unclear(repo, kind)
+    stored = await repo.get_leg(USER, LEG)
+    events = await repo.list_events(USER, LEG)
+    result = await _resolve(
+        _service(repo), resolution=ManualResolution.OPERATION_DONE, filled="0"
+    )
+    assert result.code is ManualResolutionCode.INVALID
+    assert await repo.get_leg(USER, LEG) == stored
+    assert await repo.list_events(USER, LEG) == events
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [RequestType.CANCEL, RequestType.CANCEL_ALL, RequestType.SET_LEVERAGE],
+)
+@pytest.mark.parametrize(
+    "resolution",
+    [ManualResolution.FILLED, ManualResolution.CANCELLED],
+)
+async def test_operation_kinds_refuse_filled_and_cancelled(
+    engine_store, kind, resolution
+) -> None:
+    repo = engine_store.repo
+    await _seed_kind_unclear(repo, kind)
+    stored = await repo.get_leg(USER, LEG)
+    events = await repo.list_events(USER, LEG)
+    result = await _resolve(_service(repo), resolution=resolution, filled="0")
+    assert result.code is ManualResolutionCode.INVALID
+    assert await repo.get_leg(USER, LEG) == stored
+    assert await repo.list_events(USER, LEG) == events
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [RequestType.CANCEL, RequestType.CANCEL_ALL, RequestType.SET_LEVERAGE],
+)
+async def test_operation_kinds_accept_operation_done(engine_store, kind) -> None:
+    repo = engine_store.repo
+    await _seed_kind_unclear(repo, kind)
+    result = await _resolve(
+        _service(repo), resolution=ManualResolution.OPERATION_DONE, filled="0"
+    )
+    assert result.code is ManualResolutionCode.RESOLVED
+    assert result.leg.status is LegStatus.DONE
+    assert result.leg.filled_quantity == Decimal("0")
+    assert result.leg.attempts[-1].state is AttemptState.PLACED
+    await _folded(repo, result.leg)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [RequestType.CANCEL, RequestType.CANCEL_ALL, RequestType.SET_LEVERAGE],
+)
+async def test_operation_kinds_accept_not_placed(engine_store, kind) -> None:
+    repo = engine_store.repo
+    await _seed_kind_unclear(repo, kind)
+    result = await _resolve(
+        _service(repo), resolution=ManualResolution.NOT_PLACED, filled="0"
+    )
+    assert result.code is ManualResolutionCode.RESOLVED
+    assert result.leg.status is LegStatus.NOT_PLACED

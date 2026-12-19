@@ -21,6 +21,7 @@ def test_engine_leg_status_values() -> None:
         LegStatus.CANCELLED,
         LegStatus.FAILED_NOT_SENT,
         LegStatus.NEEDS_REVIEW,
+        LegStatus.DONE,
     ]
 
 
@@ -51,6 +52,7 @@ def test_engine_manual_resolution_values() -> None:
         ManualResolution.FILLED,
         ManualResolution.CANCELLED,
         ManualResolution.NOT_PLACED,
+        ManualResolution.OPERATION_DONE,
     ]
 
 

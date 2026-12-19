@@ -1,7 +1,13 @@
 from decimal import Decimal
 from uuid import UUID
 
-from pluri_api.domain.enums import OrderSide, OrderStatus, OrderType, TimeInForce
+from pluri_api.domain.enums import (
+    MarginMode,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    TimeInForce,
+)
 from pluri_api.domain.ids import derive_client_order_id
 from pluri_api.domain.models import Instrument
 from pluri_api.engine.enums import ActorKind, AttemptState, LegStatus, ManualResolution
@@ -21,10 +27,17 @@ from pluri_api.engine.models import (
     LookupNotFound,
     LookupRejected,
     ManualResolved,
+    OperationDone,
+    OperationNotApplied,
     PreflightFailed,
     ResendRequested,
 )
-from pluri_api.engine.specs import OrderSpec
+from pluri_api.engine.specs import (
+    CancelAllSpec,
+    CancelSpec,
+    OrderSpec,
+    SetLeverageSpec,
+)
 
 REQUEST_ID = UUID("11111111-1111-1111-1111-111111111111")
 LEG_ID = UUID("22222222-2222-2222-2222-222222222222")
@@ -90,6 +103,51 @@ def default_spec(
     )
 
 
+def close_spec(
+    *,
+    exchange_code: str = "hyperliquid",
+    quantity: Decimal = QUANTITY,
+) -> OrderSpec:
+    return OrderSpec.model_validate(
+        {
+            "instrument": default_instrument(exchange_code),
+            "order_side": OrderSide.SELL,
+            "order_type": OrderType.MARKET,
+            "quantity": quantity,
+            "limit_price": None,
+            "time_in_force": TimeInForce.IOC,
+            "reduce_only": True,
+            "max_slippage_bps": 50,
+        }
+    )
+
+
+def cancel_spec(*, exchange_code: str = "hyperliquid") -> CancelSpec:
+    return CancelSpec(
+        instrument=default_instrument(exchange_code),
+        target_order_ref="target1",
+    )
+
+
+def cancel_all_spec(
+    *,
+    exchange_code: str = "hyperliquid",
+    instrument: bool = True,
+) -> CancelAllSpec:
+    return CancelAllSpec(
+        exchange_code=exchange_code,
+        instrument=default_instrument(exchange_code) if instrument else None,
+    )
+
+
+def leverage_spec(*, exchange_code: str = "hyperliquid") -> SetLeverageSpec:
+    return SetLeverageSpec(
+        instrument=default_instrument(exchange_code),
+        leverage=5,
+        margin_mode=MarginMode.CROSS,
+    )
+
+
 def specs_for_action(
     action: Action, spec: OrderSpec | None = None
 ) -> dict[UUID, OrderSpec]:
@@ -147,6 +205,8 @@ def leg_in(status: LegStatus, *, filled: str | None = None) -> Leg:
         return apply(
             started, AdapterUnclear(sequence=2, attempt_no=1, conclusive_after_ms=CONCLUSIVE)
         )
+    if status is LegStatus.DONE:
+        return apply(started, OperationDone(sequence=2, attempt_no=1))
     if status is LegStatus.NOT_PLACED:
         unclear = leg_in(LegStatus.UNCLEAR)
         return apply(
@@ -276,6 +336,14 @@ def sample_event(leg: Leg, event_type: type) -> object:
                 filled_quantity=QUANTITY,
                 exchange_order_id=ORDER_ID,
             )
+        if leg.status is LegStatus.DONE:
+            return FillUpdate(
+                sequence=sequence,
+                attempt_no=attempt_no,
+                order_status=OrderStatus.OPEN,
+                filled_quantity=Decimal("0"),
+                exchange_order_id=ORDER_ID,
+            )
         return FillUpdate(
             sequence=sequence,
             attempt_no=attempt_no,
@@ -287,6 +355,10 @@ def sample_event(leg: Leg, event_type: type) -> object:
         return CancelConfirmed(sequence=sequence, attempt_no=attempt_no)
     if event_type is ResendRequested:
         return ResendRequested(sequence=sequence, attempt_no=attempt_no, now_ms=NOW_LATE)
+    if event_type is OperationDone:
+        return OperationDone(sequence=sequence, attempt_no=attempt_no)
+    if event_type is OperationNotApplied:
+        return OperationNotApplied(sequence=sequence, attempt_no=attempt_no)
     if event_type is ManualResolved:
         return ManualResolved(
             sequence=sequence,

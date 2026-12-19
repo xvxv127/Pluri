@@ -16,6 +16,7 @@ class LegStatus(StrEnum):
     CANCELLED = "CANCELLED"
     FAILED_NOT_SENT = "FAILED_NOT_SENT"
     NEEDS_REVIEW = "NEEDS_REVIEW"
+    DONE = "DONE"
 
 
 class AttemptState(StrEnum):
@@ -35,6 +36,7 @@ class ManualResolution(StrEnum):
     FILLED = "FILLED"
     CANCELLED = "CANCELLED"
     NOT_PLACED = "NOT_PLACED"
+    OPERATION_DONE = "OPERATION_DONE"
 
 
 class ActorKind(StrEnum):

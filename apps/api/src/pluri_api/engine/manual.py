@@ -13,6 +13,7 @@ from decimal import Decimal
 from enum import StrEnum
 from uuid import UUID
 
+from pluri_api.domain.enums import RequestType
 from pluri_api.engine.enums import ActorKind, LegStatus, ManualResolution
 from pluri_api.engine.executor import Clock, Sleeper
 from pluri_api.engine.machine import IllegalTransition
@@ -29,6 +30,16 @@ from pluri_api.engine.serialization import event_from_payload
 logger = logging.getLogger(__name__)
 
 _ELIGIBLE = frozenset({LegStatus.NEEDS_REVIEW, LegStatus.UNCLEAR})
+_ORDER_KINDS = frozenset({RequestType.OPEN, RequestType.CLOSE})
+_OPERATION_KINDS = frozenset(
+    {RequestType.CANCEL, RequestType.CANCEL_ALL, RequestType.SET_LEVERAGE}
+)
+_ORDER_RESOLUTIONS = frozenset(
+    {ManualResolution.FILLED, ManualResolution.CANCELLED, ManualResolution.NOT_PLACED}
+)
+_OPERATION_RESOLUTIONS = frozenset(
+    {ManualResolution.OPERATION_DONE, ManualResolution.NOT_PLACED}
+)
 
 
 @dataclass(frozen=True)
@@ -92,6 +103,9 @@ class ManualResolutionService:
             return self._done(leg, ManualResolutionCode.RESOLVED, actor_kind)
         if leg.status not in _ELIGIBLE:
             return self._done(leg, ManualResolutionCode.NOT_ELIGIBLE, actor_kind)
+        record, _action = await self._repo.get_action(user_id, leg.request_id)
+        if not _resolution_allowed(record.kind, resolution):
+            return self._done(leg, ManualResolutionCode.INVALID, actor_kind)
         event = ManualResolved(
             sequence=leg.last_sequence + 1,
             resolution=resolution,
@@ -185,3 +199,11 @@ class ManualResolutionService:
     ) -> ManualResolutionResult:
         logger.info("leg %s result %s actor_kind %s", leg.leg_id, code.value, actor_kind.value)
         return ManualResolutionResult(leg, code)
+
+
+def _resolution_allowed(kind: RequestType, resolution: ManualResolution) -> bool:
+    if kind in _ORDER_KINDS:
+        return resolution in _ORDER_RESOLUTIONS
+    if kind in _OPERATION_KINDS:
+        return resolution in _OPERATION_RESOLUTIONS
+    return False

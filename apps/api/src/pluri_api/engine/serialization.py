@@ -14,6 +14,8 @@ from pluri_api.engine.models import (
     LookupNotFound,
     LookupRejected,
     ManualResolved,
+    OperationDone,
+    OperationNotApplied,
     PreflightFailed,
     ResendRequested,
 )
@@ -32,6 +34,8 @@ _EVENT_TYPES: dict[str, type] = {
     "FillUpdate": FillUpdate,
     "CancelConfirmed": CancelConfirmed,
     "ResendRequested": ResendRequested,
+    "OperationDone": OperationDone,
+    "OperationNotApplied": OperationNotApplied,
     "ManualResolved": ManualResolved,
 }
 

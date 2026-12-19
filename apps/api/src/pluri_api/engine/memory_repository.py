@@ -22,7 +22,7 @@ from pluri_api.engine.serialization import (
     event_to_payload,
     payloads_equal,
 )
-from pluri_api.engine.specs import OrderSpec, require_matching_specs
+from pluri_api.engine.specs import LegSpec, OrderSpec, require_kind_specs
 
 _OPEN_ATTEMPTS = frozenset({AttemptState.SENDING, AttemptState.UNCLEAR})
 _TRACKED_STATUSES = frozenset({LegStatus.OPEN, LegStatus.PARTIALLY_FILLED})
@@ -42,7 +42,7 @@ class InMemoryEngineRepository:
         self._leg_owners: dict[UUID, str] = {}
         self._initial_legs: dict[UUID, Leg] = {}
         self._events: dict[UUID, list[EventRecord]] = {}
-        self._specs: dict[UUID, OrderSpec] = {}
+        self._specs: dict[UUID, LegSpec] = {}
         self._leg_locks: dict[UUID, asyncio.Lock] = {}
         self._create_lock = asyncio.Lock()
         self._fail_create_on_leg_index: int | None = None
@@ -101,14 +101,14 @@ class InMemoryEngineRepository:
         kind: RequestType,
         request_fingerprint: str,
         now_ms: int,
-        specs: Mapping[UUID, OrderSpec],
+        specs: Mapping[UUID, LegSpec],
     ) -> tuple[ActionRecord, Action, bool]:
         async with self._create_lock:
             for leg in action.legs:
                 if not is_fresh_leg(leg):
                     raise InvalidNewAction("create_action requires a fresh PENDING leg")
             try:
-                require_matching_specs(action.legs, specs)
+                require_kind_specs(kind, action.legs, specs)
             except ValueError:
                 raise InvalidNewAction(
                     "create_action requires a matching spec for every leg"
@@ -131,7 +131,7 @@ class InMemoryEngineRepository:
             )
             pending_legs: dict[UUID, Leg] = {}
             pending_events: dict[UUID, list[EventRecord]] = {}
-            pending_specs: dict[UUID, OrderSpec] = {}
+            pending_specs: dict[UUID, LegSpec] = {}
             for index, leg in enumerate(action.legs):
                 if self._fail_create_on_leg_index == index:
                     self._fail_create_on_leg_index = None
@@ -203,15 +203,32 @@ class InMemoryEngineRepository:
             return _copy_leg(updated)
 
     async def get_order_spec(self, user_id: str, leg_id: UUID) -> OrderSpec:
+        spec = await self.get_leg_spec(user_id, leg_id)
+        if not isinstance(spec, OrderSpec):
+            raise NotFound("leg was not found")
+        return spec
+
+    async def get_order_specs(
+        self, user_id: str, request_id: UUID
+    ) -> dict[UUID, OrderSpec]:
+        found = await self.get_leg_specs(user_id, request_id)
+        orders: dict[UUID, OrderSpec] = {}
+        for leg_id, spec in found.items():
+            if not isinstance(spec, OrderSpec):
+                raise NotFound("leg was not found")
+            orders[leg_id] = spec
+        return orders
+
+    async def get_leg_spec(self, user_id: str, leg_id: UUID) -> LegSpec:
         self._owned_leg(user_id, leg_id)
         spec = self._specs.get(leg_id)
         if spec is None:
             raise NotFound("leg was not found")
         return _copy_spec(spec)
 
-    async def get_order_specs(
+    async def get_leg_specs(
         self, user_id: str, request_id: UUID
-    ) -> dict[UUID, OrderSpec]:
+    ) -> dict[UUID, LegSpec]:
         key = (user_id, request_id)
         if key not in self._actions:
             raise NotFound("action was not found")
@@ -272,8 +289,8 @@ def _copy_leg(leg: Leg) -> Leg:
     return Leg.model_validate(leg.model_dump())
 
 
-def _copy_spec(spec: OrderSpec) -> OrderSpec:
-    return OrderSpec.model_validate(spec.model_dump())
+def _copy_spec(spec: LegSpec) -> LegSpec:
+    return type(spec).model_validate(spec.model_dump())
 
 
 def _copy_record(record: ActionRecord) -> ActionRecord:

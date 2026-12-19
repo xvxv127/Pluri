@@ -114,3 +114,11 @@ def test_order_spec_has_every_order_intent_field_except_client_order_id() -> Non
     spec_fields = set(OrderSpec.model_fields)
     assert intent_fields <= spec_fields
     assert "client_order_id" not in spec_fields
+
+
+def test_old_open_spec_without_spec_type_still_loads() -> None:
+    payload = spec_to_payload(default_spec())
+    payload.pop("spec_type")
+    restored = spec_from_payload(payload)
+    assert restored == default_spec()
+    assert restored.spec_type == "ORDER"

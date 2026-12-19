@@ -32,6 +32,8 @@ from pluri_api.engine.models import (
     LookupNotFound,
     LookupRejected,
     ManualResolved,
+    OperationDone,
+    OperationNotApplied,
     PreflightFailed,
     ResendRequested,
 )
@@ -49,6 +51,8 @@ EVENT_TYPES = (
     FillUpdate,
     CancelConfirmed,
     ResendRequested,
+    OperationDone,
+    OperationNotApplied,
     ManualResolved,
 )
 
@@ -60,6 +64,7 @@ _ABSORB = {
     LegStatus.CANCELLED,
     LegStatus.SKIPPED_INVALID,
     LegStatus.NEEDS_REVIEW,
+    LegStatus.DONE,
 }
 _CONTRADICTION_EVENTS = {AdapterPlaced, LookupFound, FillUpdate}
 _CONTRADICTION_STATUSES = {
@@ -90,6 +95,12 @@ def _expected(status: LegStatus, event_type: type) -> LegStatus | str:
         if event_type is CancelConfirmed:
             return status
         return "illegal"
+    if status is LegStatus.DONE:
+        if event_type is FillUpdate:
+            return status
+        if event_type in {AdapterPlaced, LookupFound, CancelConfirmed}:
+            return status
+        return "illegal"
     if status is LegStatus.CANCELLED:
         if event_type is FillUpdate:
             return LegStatus.NEEDS_REVIEW
@@ -107,6 +118,9 @@ def _expected(status: LegStatus, event_type: type) -> LegStatus | str:
         (LegStatus.SENDING, AdapterRejected): LegStatus.REJECTED,
         (LegStatus.SENDING, AdapterNotSent): LegStatus.FAILED_NOT_SENT,
         (LegStatus.SENDING, AdapterUnclear): LegStatus.UNCLEAR,
+        (LegStatus.SENDING, OperationDone): LegStatus.DONE,
+        (LegStatus.UNCLEAR, OperationDone): LegStatus.DONE,
+        (LegStatus.UNCLEAR, OperationNotApplied): LegStatus.NOT_PLACED,
         (LegStatus.UNCLEAR, LookupFound): LegStatus.OPEN,
         (LegStatus.UNCLEAR, LookupNotFound): LegStatus.NOT_PLACED,
         (LegStatus.UNCLEAR, LookupRejected): LegStatus.REJECTED,
@@ -263,7 +277,14 @@ def test_lookup_rejected_mirrors_lookup_not_found_on_absorbing_statuses() -> Non
 def test_unclear_is_moved_only_by_lookup() -> None:
     unclear = leg_in(LegStatus.UNCLEAR)
     for event_type in EVENT_TYPES:
-        if event_type in {LookupFound, LookupNotFound, LookupRejected, ManualResolved}:
+        if event_type in {
+            LookupFound,
+            LookupNotFound,
+            LookupRejected,
+            ManualResolved,
+            OperationDone,
+            OperationNotApplied,
+        }:
             continue
         with pytest.raises(IllegalTransition):
             apply(unclear, sample_event(unclear, event_type))  # type: ignore[arg-type]
@@ -798,6 +819,80 @@ def test_manual_resolution_fold_matches_live_state() -> None:
     )
     del started
     assert rebuilt == live
+
+
+def test_operation_done_from_sending_and_unclear() -> None:
+    sending = leg_in(LegStatus.SENDING)
+    done = apply(sending, OperationDone(sequence=next_seq(sending), attempt_no=1))
+    assert done.status is LegStatus.DONE
+    assert done.filled_quantity == Decimal("0")
+    assert done.attempts[-1].state is AttemptState.PLACED
+    assert done.attempts[-1].exchange_order_id is None
+    assert done.attempts[-1].conclusive_after_ms is None
+    unclear = leg_in(LegStatus.UNCLEAR)
+    from_unclear = apply(
+        unclear, OperationDone(sequence=next_seq(unclear), attempt_no=1)
+    )
+    assert from_unclear.status is LegStatus.DONE
+    assert from_unclear.attempts[-1].state is AttemptState.PLACED
+    assert from_unclear.attempts[-1].conclusive_after_ms is None
+
+
+def test_operation_not_applied_from_unclear_is_resendable() -> None:
+    unclear = leg_in(LegStatus.UNCLEAR)
+    missing = apply(
+        unclear, OperationNotApplied(sequence=next_seq(unclear), attempt_no=1)
+    )
+    assert missing.status is LegStatus.NOT_PLACED
+    assert missing.attempts[-1].state is AttemptState.NOT_PLACED
+    assert can_resend(missing)
+
+
+def test_operation_done_is_illegal_on_the_wrong_attempt() -> None:
+    sending = leg_in(LegStatus.SENDING)
+    with pytest.raises(IllegalTransition):
+        apply(sending, OperationDone(sequence=next_seq(sending), attempt_no=2))
+    opened = leg_in(LegStatus.OPEN)
+    with pytest.raises(IllegalTransition):
+        apply(opened, OperationDone(sequence=next_seq(opened), attempt_no=1))
+    sending_leg = leg_in(LegStatus.SENDING)
+    with pytest.raises(IllegalTransition):
+        apply(
+            sending_leg,
+            OperationNotApplied(sequence=next_seq(sending_leg), attempt_no=1),
+        )
+
+
+def test_contradicting_fill_on_done_goes_to_needs_review() -> None:
+    done = leg_in(LegStatus.DONE)
+    result = apply(
+        done,
+        FillUpdate(
+            sequence=next_seq(done),
+            attempt_no=1,
+            order_status=OrderStatus.PARTIALLY_FILLED,
+            filled_quantity=Decimal("0.4"),
+            exchange_order_id=ORDER_ID,
+        ),
+    )
+    assert result.status is LegStatus.NEEDS_REVIEW
+
+
+def test_manual_operation_done_from_review_and_unclear() -> None:
+    unclear = leg_in(LegStatus.UNCLEAR)
+    result = apply(unclear, _manual(unclear, ManualResolution.OPERATION_DONE, "0"))
+    assert result.status is LegStatus.DONE
+    assert result.filled_quantity == Decimal("0")
+    assert result.attempts[-1].state is AttemptState.PLACED
+    review = leg_in(LegStatus.NEEDS_REVIEW)
+    reviewed = apply(review, _manual(review, ManualResolution.OPERATION_DONE, "0"))
+    assert reviewed.status is LegStatus.DONE
+
+
+def test_manual_operation_done_rejects_a_nonzero_fill() -> None:
+    unclear = leg_in(LegStatus.UNCLEAR)
+    with pytest.raises(IllegalTransition):
+        apply(unclear, _manual(unclear, ManualResolution.OPERATION_DONE, "0.4"))
 
 
 def test_resend_after_manual_not_placed() -> None:

@@ -14,6 +14,7 @@ from tests.engine.postgres_db import psycopg_module
 
 from pluri_api.domain.enums import (
     ExchangeEnvironment,
+    MarginMode,
     OrderSide,
     OrderStatus,
     OrderType,
@@ -25,7 +26,13 @@ from pluri_api.engine.enums import LegStatus
 from pluri_api.engine.executor import Executor, ExecutorConfig
 from pluri_api.engine.models import Action, EngineEvent, Leg
 from pluri_api.engine.repository import EngineRepository, StorageBusy
-from pluri_api.engine.specs import OrderSpec
+from pluri_api.engine.specs import (
+    CancelAllSpec,
+    CancelSpec,
+    LegSpec,
+    OrderSpec,
+    SetLeverageSpec,
+)
 from pluri_api.exchanges.session import AdapterSession
 
 USER = "user-1"
@@ -307,12 +314,7 @@ async def store_action(
     user_id: str = USER,
     kind: RequestType = RequestType.OPEN,
 ) -> None:
-    specs = {
-        leg.leg_id: OrderSpec.from_intent(
-            plan_intent(quantity=leg.quantity, exchange_code=leg.exchange_code)
-        )
-        for leg in legs
-    }
+    specs = {leg.leg_id: _spec_for_kind(kind, leg) for leg in legs}
     await repo.create_action(
         user_id,
         Action(request_id=request_id, legs=legs),
@@ -320,6 +322,38 @@ async def store_action(
         FINGERPRINT,
         NOW,
         specs,
+    )
+
+
+def _spec_for_kind(kind: RequestType, leg: Leg) -> LegSpec:
+    if kind is RequestType.CLOSE:
+        return OrderSpec.model_validate(
+            {
+                "instrument": fake_instrument(leg.exchange_code),
+                "order_side": OrderSide.SELL,
+                "order_type": OrderType.MARKET,
+                "quantity": leg.quantity,
+                "limit_price": None,
+                "time_in_force": TimeInForce.IOC,
+                "reduce_only": True,
+                "max_slippage_bps": 50,
+            }
+        )
+    if kind is RequestType.CANCEL:
+        return CancelSpec(
+            instrument=fake_instrument(leg.exchange_code),
+            target_order_ref="target1",
+        )
+    if kind is RequestType.CANCEL_ALL:
+        return CancelAllSpec(exchange_code=leg.exchange_code, instrument=None)
+    if kind is RequestType.SET_LEVERAGE:
+        return SetLeverageSpec(
+            instrument=fake_instrument(leg.exchange_code),
+            leverage=5,
+            margin_mode=MarginMode.CROSS,
+        )
+    return OrderSpec.from_intent(
+        plan_intent(quantity=leg.quantity, exchange_code=leg.exchange_code)
     )
 
 

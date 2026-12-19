@@ -6,7 +6,7 @@ from pluri_api.domain.enums import RequestType
 from pluri_api.domain.errors import TradingError
 from pluri_api.engine.models import Action, EngineEvent, Leg
 from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt, TrackedLeg
-from pluri_api.engine.specs import OrderSpec
+from pluri_api.engine.specs import LegSpec, OrderSpec
 
 
 class RequestIdConflict(TradingError):
@@ -73,15 +73,16 @@ class EngineRepository(Protocol):
         kind: RequestType,
         request_fingerprint: str,
         now_ms: int,
-        specs: Mapping[UUID, OrderSpec],
+        specs: Mapping[UUID, LegSpec],
     ) -> tuple[ActionRecord, Action, bool]:
         """Store the action, every leg and every spec, or store nothing.
 
         Every leg must be fresh: PENDING, no attempts, filled_quantity 0,
-        version 0, last_sequence 0. specs must contain exactly one OrderSpec
-        per leg of this call's action, and each spec must agree with its leg
-        on quantity and exchange_code. Otherwise InvalidNewAction, and nothing
-        is stored. A reused leg_id raises LegIdConflict.
+        version 0, last_sequence 0. specs must contain exactly one spec
+        per leg of this call's action, the spec type must match the action
+        kind, and each spec must agree with its leg on quantity and
+        exchange_code. Otherwise InvalidNewAction, and nothing is stored.
+        A reused leg_id raises LegIdConflict.
         The same user, request_id and fingerprint returns the existing action
         with created=False and ignores the new spec contents. A different
         fingerprint raises RequestIdConflict.
@@ -112,14 +113,31 @@ class EngineRepository(Protocol):
         """
 
     async def get_order_spec(self, user_id: str, leg_id: UUID) -> OrderSpec:
-        """Return the stored spec for this user's leg.
+        """Return the stored order spec for this user's leg.
 
-        Another user's leg, or a missing leg, is NotFound.
+        Another user's leg, or a missing leg, is NotFound. A stored spec that
+        is not an OrderSpec is also NotFound, so a cancel or leverage spec is
+        never returned as an order spec.
         """
 
     async def get_order_specs(
         self, user_id: str, request_id: UUID
     ) -> dict[UUID, OrderSpec]:
+        """Return every stored order spec for this user's action, keyed by leg_id.
+
+        Another user's request_id, or a missing action, is NotFound. If any
+        stored spec is not an OrderSpec, the call raises NotFound.
+        """
+
+    async def get_leg_spec(self, user_id: str, leg_id: UUID) -> LegSpec:
+        """Return the stored spec of any kind for this user's leg.
+
+        Another user's leg, or a missing leg, is NotFound.
+        """
+
+    async def get_leg_specs(
+        self, user_id: str, request_id: UUID
+    ) -> dict[UUID, LegSpec]:
         """Return every stored spec for this user's action, keyed by leg_id.
 
         Another user's request_id, or a missing action, is NotFound.

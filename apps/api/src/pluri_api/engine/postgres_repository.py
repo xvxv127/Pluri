@@ -39,9 +39,10 @@ from pluri_api.engine.serialization import (
     payloads_equal,
 )
 from pluri_api.engine.specs import (
+    LegSpec,
     OrderSpec,
-    require_matching_specs,
-    spec_from_payload,
+    leg_spec_from_payload,
+    require_kind_specs,
     spec_to_payload,
 )
 
@@ -87,13 +88,13 @@ class PostgresEngineRepository:
         kind: RequestType,
         request_fingerprint: str,
         now_ms: int,
-        specs: Mapping[UUID, OrderSpec],
+        specs: Mapping[UUID, LegSpec],
     ) -> tuple[ActionRecord, Action, bool]:
         for leg in action.legs:
             if not is_fresh_leg(leg):
                 raise InvalidNewAction("create_action requires a fresh PENDING leg")
         try:
-            require_matching_specs(action.legs, specs)
+            require_kind_specs(kind, action.legs, specs)
         except ValueError:
             raise InvalidNewAction(
                 "create_action requires a matching spec for every leg"
@@ -315,14 +316,43 @@ class PostgresEngineRepository:
             row = await result.fetchone()
             if row is None:
                 raise NotFound("leg was not found")
-            return _spec_from_stored(row["spec"])
+            return _order_spec_from_stored(row["spec"])
 
         return await self._run(_get)
 
     async def get_order_specs(
         self, user_id: str, request_id: UUID
     ) -> dict[UUID, OrderSpec]:
-        async def _get(conn: AsyncConnection) -> dict[UUID, OrderSpec]:
+        found = await self.get_leg_specs(user_id, request_id)
+        orders: dict[UUID, OrderSpec] = {}
+        for leg_id, spec in found.items():
+            if not isinstance(spec, OrderSpec):
+                raise NotFound("leg was not found")
+            orders[leg_id] = spec
+        return orders
+
+    async def get_leg_spec(self, user_id: str, leg_id: UUID) -> LegSpec:
+        async def _get(conn: AsyncConnection) -> LegSpec:
+            result = await conn.execute(
+                """
+                SELECT o.spec
+                FROM engine_leg_orders AS o
+                JOIN engine_legs AS l ON l.leg_id = o.leg_id
+                WHERE l.user_id = %s AND o.leg_id = %s
+                """,
+                (user_id, leg_id),
+            )
+            row = await result.fetchone()
+            if row is None:
+                raise NotFound("leg was not found")
+            return _leg_spec_from_stored(row["spec"])
+
+        return await self._run(_get)
+
+    async def get_leg_specs(
+        self, user_id: str, request_id: UUID
+    ) -> dict[UUID, LegSpec]:
+        async def _get(conn: AsyncConnection) -> dict[UUID, LegSpec]:
             owned = await conn.execute(
                 """
                 SELECT 1
@@ -342,9 +372,9 @@ class PostgresEngineRepository:
                 """,
                 (user_id, request_id),
             )
-            found: dict[UUID, OrderSpec] = {}
+            found: dict[UUID, LegSpec] = {}
             for row in await result.fetchall():
-                found[row["leg_id"]] = _spec_from_stored(row["spec"])
+                found[row["leg_id"]] = _leg_spec_from_stored(row["spec"])
             action = await self._load_action(conn, user_id, request_id)
             if set(found) != {leg.leg_id for leg in action.legs}:
                 raise StorageIntegrityError(_INTEGRITY_MESSAGE)
@@ -498,15 +528,22 @@ def _event_record(row: dict[str, Any]) -> EventRecord:
     )
 
 
-def _spec_from_stored(payload: object) -> OrderSpec:
+def _leg_spec_from_stored(payload: object) -> LegSpec:
     try:
         if not isinstance(payload, dict):
             raise StorageIntegrityError(_INTEGRITY_MESSAGE)
-        return spec_from_payload(payload)
+        return leg_spec_from_payload(payload)
     except StorageIntegrityError:
         raise
     except Exception:
         raise StorageIntegrityError(_INTEGRITY_MESSAGE) from None
+
+
+def _order_spec_from_stored(payload: object) -> OrderSpec:
+    spec = _leg_spec_from_stored(payload)
+    if not isinstance(spec, OrderSpec):
+        raise NotFound("leg was not found")
+    return spec
 
 
 def _leg_from_stored(payload: object) -> Leg:

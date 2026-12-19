@@ -112,6 +112,12 @@ class Leg(DomainModel):
             raise ValueError("filled_quantity cannot exceed quantity")
         if self.status is LegStatus.FILLED and self.filled_quantity != self.quantity:
             raise ValueError("FILLED requires filled_quantity equal to quantity")
+        if self.status is LegStatus.DONE and self.filled_quantity != 0:
+            raise ValueError("DONE requires filled_quantity of zero")
+        if self.status is LegStatus.DONE and (
+            not self.attempts or self.attempts[-1].state is not AttemptState.PLACED
+        ):
+            raise ValueError("DONE requires the last attempt to be PLACED")
         if self.status is LegStatus.OPEN and self.filled_quantity != 0:
             raise ValueError("OPEN requires filled_quantity of zero")
         if self.status is LegStatus.PARTIALLY_FILLED and not (
@@ -260,6 +266,23 @@ class ResendRequested(_AttemptEvent):
     now_ms: NonNegInt
 
 
+class OperationDone(_AttemptEvent):
+    """Confirm a cancel, cancel-all or leverage operation. No fill is recorded.
+
+    The machine does not know the action kind. Services that emit this event
+    must use it only for CANCEL, CANCEL_ALL and SET_LEVERAGE. Order-specific
+    services stay behind the OPEN-only guard.
+    """
+
+
+class OperationNotApplied(_AttemptEvent):
+    """The unclear operation was not applied. The leg may be sent again.
+
+    The machine does not know the action kind. Services that emit this event
+    must use it only for CANCEL, CANCEL_ALL and SET_LEVERAGE.
+    """
+
+
 class ManualResolved(DomainModel):
     """Human override for a NEEDS_REVIEW or UNCLEAR leg.
 
@@ -289,5 +312,7 @@ EngineEvent = (
     | FillUpdate
     | CancelConfirmed
     | ResendRequested
+    | OperationDone
+    | OperationNotApplied
     | ManualResolved
 )
