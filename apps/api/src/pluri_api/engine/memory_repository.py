@@ -1,13 +1,20 @@
 import asyncio
 import copy
+from decimal import Decimal
 from uuid import UUID
 
 from pluri_api.domain.enums import RequestType
-from pluri_api.engine.enums import AttemptState
+from pluri_api.engine.enums import AttemptState, LegStatus
 from pluri_api.engine.machine import apply
-from pluri_api.engine.models import Action, EngineEvent, Leg, LookupNotFound
-from pluri_api.engine.records import ActionRecord, EventRecord
-from pluri_api.engine.repository import EventConflict, NotFound, RequestIdConflict
+from pluri_api.engine.models import Action, EngineEvent, Leg
+from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt
+from pluri_api.engine.repository import (
+    EventConflict,
+    InvalidNewAction,
+    LegIdConflict,
+    NotFound,
+    RequestIdConflict,
+)
 from pluri_api.engine.serialization import (
     event_from_payload,
     event_to_payload,
@@ -28,6 +35,7 @@ class InMemoryEngineRepository:
         self._actions: dict[tuple[str, UUID], ActionRecord] = {}
         self._action_legs: dict[tuple[str, UUID], tuple[UUID, ...]] = {}
         self._legs: dict[UUID, Leg] = {}
+        self._leg_owners: dict[UUID, str] = {}
         self._initial_legs: dict[UUID, Leg] = {}
         self._events: dict[UUID, list[EventRecord]] = {}
         self._leg_locks: dict[UUID, asyncio.Lock] = {}
@@ -49,6 +57,7 @@ class InMemoryEngineRepository:
             "actions": copy.deepcopy(self._actions),
             "action_legs": copy.deepcopy(self._action_legs),
             "legs": copy.deepcopy(self._legs),
+            "leg_owners": copy.deepcopy(self._leg_owners),
             "initial_legs": copy.deepcopy(self._initial_legs),
             "events": copy.deepcopy(self._events),
         }
@@ -58,6 +67,7 @@ class InMemoryEngineRepository:
         self._actions = copy.deepcopy(snapshot["actions"])  # type: ignore[assignment]
         self._action_legs = copy.deepcopy(snapshot["action_legs"])  # type: ignore[assignment]
         self._legs = copy.deepcopy(snapshot["legs"])  # type: ignore[assignment]
+        self._leg_owners = copy.deepcopy(snapshot["leg_owners"])  # type: ignore[assignment]
         self._initial_legs = copy.deepcopy(snapshot["initial_legs"])  # type: ignore[assignment]
         self._events = copy.deepcopy(snapshot["events"])  # type: ignore[assignment]
         self._leg_locks = {}
@@ -86,6 +96,12 @@ class InMemoryEngineRepository:
                 if existing.request_fingerprint != request_fingerprint:
                     raise RequestIdConflict("request_id was reused with a different fingerprint")
                 return _copy_record(existing), self._action_from_store(key), False
+            for leg in action.legs:
+                if not _is_fresh(leg):
+                    raise InvalidNewAction("create_action requires a fresh PENDING leg")
+            for leg in action.legs:
+                if leg.leg_id in self._legs:
+                    raise LegIdConflict("leg_id is already stored")
             record = ActionRecord(
                 user_id=user_id,
                 request_id=action.request_id,
@@ -99,14 +115,13 @@ class InMemoryEngineRepository:
                 if self._fail_create_on_leg_index == index:
                     self._fail_create_on_leg_index = None
                     raise RuntimeError("injected create failure")
-                if leg.leg_id in self._legs or leg.leg_id in pending_legs:
-                    raise RequestIdConflict("leg_id is already stored")
                 pending_legs[leg.leg_id] = _copy_leg(leg)
                 pending_events[leg.leg_id] = []
             self._actions[key] = record
             self._action_legs[key] = tuple(leg.leg_id for leg in action.legs)
             for leg_id, stored in pending_legs.items():
                 self._legs[leg_id] = stored
+                self._leg_owners[leg_id] = user_id
                 self._initial_legs[leg_id] = _copy_leg(stored)
                 self._events[leg_id] = pending_events[leg_id]
             return _copy_record(record), self._action_from_store(key), True
@@ -118,18 +133,17 @@ class InMemoryEngineRepository:
             raise NotFound("action was not found")
         return _copy_record(record), self._action_from_store(key)
 
-    async def get_leg(self, leg_id: UUID) -> Leg:
-        leg = self._legs.get(leg_id)
-        if leg is None:
-            raise NotFound("leg was not found")
-        return _copy_leg(leg)
+    async def get_leg(self, user_id: str, leg_id: UUID) -> Leg:
+        return _copy_leg(self._owned_leg(user_id, leg_id))
 
-    async def list_events(self, leg_id: UUID) -> list[EventRecord]:
-        if leg_id not in self._legs:
-            raise NotFound("leg was not found")
+    async def list_events(self, user_id: str, leg_id: UUID) -> list[EventRecord]:
+        self._owned_leg(user_id, leg_id)
         return [_copy_event(item) for item in self._events[leg_id]]
 
     async def apply_event(self, leg_id: UUID, event: EngineEvent, now_ms: int) -> Leg:
+        """System-level, engine internal. Never call with an id that came from a
+        client without first reading the leg through get_leg(user_id, leg_id).
+        """
         lock = self._leg_locks.setdefault(leg_id, asyncio.Lock())
         async with lock:
             current = self._legs.get(leg_id)
@@ -145,8 +159,6 @@ class InMemoryEngineRepository:
                 raise EventConflict("sequence was reused with a different payload")
             updated = apply(current, event)
             if _unchanged(current, updated):
-                if isinstance(event, LookupNotFound):
-                    return _copy_leg(current)
                 return _copy_leg(current)
             record = EventRecord(
                 leg_id=leg_id,
@@ -164,12 +176,24 @@ class InMemoryEngineRepository:
             self._events[leg_id] = [*self._events[leg_id], record]
             return _copy_leg(updated)
 
-    async def list_open_attempts_for_recovery(self) -> list[Leg]:
-        found: list[Leg] = []
-        for leg in self._legs.values():
+    async def list_open_attempts_for_recovery(self) -> list[OpenAttempt]:
+        found: list[OpenAttempt] = []
+        for leg_id, leg in self._legs.items():
             if leg.attempts and leg.attempts[-1].state in _OPEN_ATTEMPTS:
-                found.append(_copy_leg(leg))
+                found.append(
+                    OpenAttempt(
+                        user_id=self._leg_owners[leg_id],
+                        request_id=leg.request_id,
+                        leg=_copy_leg(leg),
+                    )
+                )
         return found
+
+    def _owned_leg(self, user_id: str, leg_id: UUID) -> Leg:
+        leg = self._legs.get(leg_id)
+        if leg is None or self._leg_owners.get(leg_id) != user_id:
+            raise NotFound("leg was not found")
+        return leg
 
     def _action_from_store(self, key: tuple[str, UUID]) -> Action:
         record = self._actions[key]
@@ -181,6 +205,16 @@ class InMemoryEngineRepository:
             if item.sequence == sequence:
                 return item
         return None
+
+
+def _is_fresh(leg: Leg) -> bool:
+    return (
+        leg.status is LegStatus.PENDING
+        and leg.attempts == ()
+        and leg.filled_quantity == Decimal("0")
+        and leg.version == 0
+        and leg.last_sequence == 0
+    )
 
 
 def _copy_leg(leg: Leg) -> Leg:

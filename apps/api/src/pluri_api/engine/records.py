@@ -6,7 +6,7 @@ from pydantic import field_validator
 from pluri_api.domain.enums import RequestType
 from pluri_api.domain.models import DomainModel, Text
 from pluri_api.engine.enums import LegStatus
-from pluri_api.engine.models import NonNegInt, SequenceNo
+from pluri_api.engine.models import Leg, NonNegInt, SequenceNo
 
 
 def _reject_floats(value: object) -> None:
@@ -65,3 +65,20 @@ class EventRecord(DomainModel):
     def payload_has_no_floats(cls, value: dict[str, Any]) -> dict[str, Any]:
         _reject_floats(value)
         return value
+
+
+class OpenAttempt(DomainModel):
+    """One stuck attempt, with the owner recovery must use."""
+
+    user_id: Text
+    request_id: UUID
+    leg: Leg
+
+    @field_validator("request_id", mode="before")
+    @classmethod
+    def request_id_is_uuid(cls, value: object) -> object:
+        if isinstance(value, UUID):
+            return value
+        if isinstance(value, str):
+            return UUID(value)
+        raise ValueError("request_id must be a UUID")

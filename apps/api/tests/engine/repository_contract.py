@@ -14,6 +14,8 @@ from tests.engine.helpers import (
     ORDER_ID,
     OTHER_LEG_ID,
     REQUEST_ID,
+    attempt,
+    leg_in,
     pending_leg,
     with_leg_id,
 )
@@ -35,13 +37,22 @@ from pluri_api.engine.models import (
     PreflightFailed,
     ResendRequested,
 )
-from pluri_api.engine.repository import EngineRepository, EventConflict, NotFound, RequestIdConflict
+from pluri_api.engine.repository import (
+    EngineRepository,
+    EventConflict,
+    InvalidNewAction,
+    LegIdConflict,
+    NotFound,
+    RequestIdConflict,
+)
 from pluri_api.engine.serialization import event_from_payload
 
 USER = "user-1"
 OTHER_USER = "user-2"
 FINGERPRINT = "fp-1"
 NOW = 1_000
+OTHER_REQUEST_ID = REQUEST_ID.__class__("44444444-4444-4444-4444-444444444444")
+UNKNOWN_LEG_ID = REQUEST_ID.__class__("55555555-5555-5555-5555-555555555555")
 
 
 def _action(*legs) -> Action:
@@ -99,9 +110,9 @@ async def check_create_atomicity(repo: EngineRepository) -> None:
     with pytest.raises(NotFound):
         await repo.get_action(USER, REQUEST_ID)
     with pytest.raises(NotFound):
-        await repo.get_leg(LEG_ID)
+        await repo.get_leg(USER, LEG_ID)
     with pytest.raises(NotFound):
-        await repo.get_leg(OTHER_LEG_ID)
+        await repo.get_leg(USER, OTHER_LEG_ID)
 
 
 async def check_get_action_user_scoping(repo: EngineRepository) -> None:
@@ -123,11 +134,11 @@ async def check_apply_event_normal_path(repo: EngineRepository) -> None:
         NOW,
     )
     assert started.status is LegStatus.SENDING
-    events = await repo.list_events(LEG_ID)
+    events = await repo.list_events(USER, LEG_ID)
     assert len(events) == 1
     assert events[0].sequence == 1
     assert events[0].resulting_status is LegStatus.SENDING
-    stored = await repo.get_leg(LEG_ID)
+    stored = await repo.get_leg(USER, LEG_ID)
     assert stored == started
     assert _replay(initial, events) == stored
 
@@ -140,9 +151,9 @@ async def check_illegal_transition_stores_nothing(repo: EngineRepository) -> Non
             AdapterRejected(sequence=1, attempt_no=1, reason="no"),
             NOW,
         )
-    leg = await repo.get_leg(LEG_ID)
+    leg = await repo.get_leg(USER, LEG_ID)
     assert leg.status is LegStatus.PENDING
-    assert await repo.list_events(LEG_ID) == []
+    assert await repo.list_events(USER, LEG_ID) == []
 
 
 async def check_apply_atomicity_between_writes(repo: EngineRepository) -> None:
@@ -154,10 +165,10 @@ async def check_apply_atomicity_between_writes(repo: EngineRepository) -> None:
             AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
             NOW,
         )
-    leg = await repo.get_leg(LEG_ID)
+    leg = await repo.get_leg(USER, LEG_ID)
     assert leg.status is LegStatus.PENDING
     assert leg.version == 0
-    assert await repo.list_events(LEG_ID) == []
+    assert await repo.list_events(USER, LEG_ID) == []
 
 
 async def check_duplicate_sequence_identical_and_conflict(repo: EngineRepository) -> None:
@@ -166,7 +177,7 @@ async def check_duplicate_sequence_identical_and_conflict(repo: EngineRepository
     first = await repo.apply_event(LEG_ID, event, NOW)
     again = await repo.apply_event(LEG_ID, event, NOW + 1)
     assert again == first
-    assert len(await repo.list_events(LEG_ID)) == 1
+    assert len(await repo.list_events(USER, LEG_ID)) == 1
     with pytest.raises(EventConflict) as caught:
         await repo.apply_event(
             LEG_ID,
@@ -174,7 +185,7 @@ async def check_duplicate_sequence_identical_and_conflict(repo: EngineRepository
             NOW,
         )
     assert caught.value.code == "event_conflict"
-    assert (await repo.get_leg(LEG_ID)).attempts[0].not_before_lookup_ms == 50
+    assert (await repo.get_leg(USER, LEG_ID)).attempts[0].not_before_lookup_ms == 50
 
 
 async def check_early_lookup_stores_no_row(repo: EngineRepository) -> None:
@@ -187,12 +198,12 @@ async def check_early_lookup_stores_no_row(repo: EngineRepository) -> None:
         AdapterUnclear(sequence=2, attempt_no=1, conclusive_after_ms=CONCLUSIVE),
         NOW,
     )
-    before = await repo.get_leg(LEG_ID)
+    before = await repo.get_leg(USER, LEG_ID)
     result = await repo.apply_event(
         LEG_ID, LookupNotFound(sequence=3, attempt_no=1, now_ms=NOW_EARLY), NOW
     )
     assert result == before
-    events = await repo.list_events(LEG_ID)
+    events = await repo.list_events(USER, LEG_ID)
     assert [item.sequence for item in events] == [1, 2]
 
 
@@ -213,7 +224,7 @@ async def check_needs_review_is_stored(repo: EngineRepository) -> None:
         NOW,
     )
     assert review.status is LegStatus.NEEDS_REVIEW
-    events = await repo.list_events(LEG_ID)
+    events = await repo.list_events(USER, LEG_ID)
     assert events[-1].resulting_status is LegStatus.NEEDS_REVIEW
 
 
@@ -241,7 +252,7 @@ async def check_gap_and_out_of_order_refused(repo: EngineRepository) -> None:
         await repo.apply_event(
             LEG_ID, AdapterRejected(sequence=1, attempt_no=1, reason="no"), NOW
         )
-    assert [item.sequence for item in await repo.list_events(LEG_ID)] == [1, 2]
+    assert [item.sequence for item in await repo.list_events(USER, LEG_ID)] == [1, 2]
 
 
 async def check_replay_invariant_scripted(repo: EngineRepository) -> None:
@@ -271,12 +282,12 @@ async def check_replay_invariant_scripted(repo: EngineRepository) -> None:
     ]
     for event in script:
         await repo.apply_event(LEG_ID, event, NOW)
-        stored = await repo.get_leg(LEG_ID)
-        events = await repo.list_events(LEG_ID)
+        stored = await repo.get_leg(USER, LEG_ID)
+        events = await repo.list_events(USER, LEG_ID)
         assert _replay(initial, events) == stored
         sequences = [item.sequence for item in events]
         assert sequences == list(range(1, len(sequences) + 1))
-    assert (await repo.get_leg(LEG_ID)).status is LegStatus.FILLED
+    assert (await repo.get_leg(USER, LEG_ID)).status is LegStatus.FILLED
 
 
 async def check_concurrent_different_events_same_sequence(repo: EngineRepository) -> None:
@@ -293,9 +304,9 @@ async def check_concurrent_different_events_same_sequence(repo: EngineRepository
     assert len(wins) == 1
     assert len(losses) == 1
     assert isinstance(losses[0], (EventConflict, IllegalTransition))
-    events = await repo.list_events(LEG_ID)
+    events = await repo.list_events(USER, LEG_ID)
     assert len(events) == 1
-    stored = await repo.get_leg(LEG_ID)
+    stored = await repo.get_leg(USER, LEG_ID)
     assert stored.attempts[0].not_before_lookup_ms in {50, 99}
 
 
@@ -308,7 +319,7 @@ async def check_concurrent_identical_events(repo: EngineRepository) -> None:
     )
     assert first == second
     assert first.status is LegStatus.SENDING
-    assert len(await repo.list_events(LEG_ID)) == 1
+    assert len(await repo.list_events(USER, LEG_ID)) == 1
 
 
 async def check_open_attempts_for_recovery(repo: EngineRepository) -> None:
@@ -316,9 +327,97 @@ async def check_open_attempts_for_recovery(repo: EngineRepository) -> None:
     await repo.apply_event(
         LEG_ID, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50), NOW
     )
-    open_legs = await repo.list_open_attempts_for_recovery()
-    assert len(open_legs) == 1
-    assert open_legs[0].attempts[-1].state is AttemptState.SENDING
+    open_attempts = await repo.list_open_attempts_for_recovery()
+    assert len(open_attempts) == 1
+    assert open_attempts[0].user_id == USER
+    assert open_attempts[0].request_id == REQUEST_ID
+    assert open_attempts[0].leg.attempts[-1].state is AttemptState.SENDING
+
+
+async def check_read_user_scoping(repo: EngineRepository) -> None:
+    await _create(repo, user=USER)
+    started = await repo.apply_event(
+        LEG_ID, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50), NOW
+    )
+    assert started.status is LegStatus.SENDING
+    assert (await repo.get_leg(USER, LEG_ID)).status is LegStatus.SENDING
+    with pytest.raises(NotFound) as other_leg:
+        await repo.get_leg(OTHER_USER, LEG_ID)
+    with pytest.raises(NotFound) as other_events:
+        await repo.list_events(OTHER_USER, LEG_ID)
+    with pytest.raises(NotFound) as missing_leg:
+        await repo.get_leg(USER, UNKNOWN_LEG_ID)
+    with pytest.raises(NotFound) as missing_events:
+        await repo.list_events(USER, UNKNOWN_LEG_ID)
+    assert other_leg.value.code == "not_found"
+    assert other_events.value.code == "not_found"
+    assert missing_leg.value.code == "not_found"
+    assert missing_events.value.code == "not_found"
+    assert str(other_leg.value) == str(missing_leg.value)
+    assert str(other_events.value) == str(missing_events.value)
+
+
+async def check_create_refuses_non_fresh_legs(repo: EngineRepository) -> None:
+    variants = (
+        leg_in(LegStatus.FILLED),
+        pending_leg().model_copy(
+            update={"attempts": (attempt(1, AttemptState.REJECTED, reason="no"),)}
+        ),
+        pending_leg().model_copy(update={"version": 1}),
+        pending_leg().model_copy(update={"last_sequence": 1}),
+        pending_leg().model_copy(update={"filled_quantity": Decimal("0.4")}),
+    )
+    for leg in variants:
+        with pytest.raises(InvalidNewAction) as caught:
+            await _create(repo, _action(leg))
+        assert caught.value.code == "invalid_new_action"
+        with pytest.raises(NotFound):
+            await repo.get_action(USER, REQUEST_ID)
+        with pytest.raises(NotFound):
+            await repo.get_leg(USER, LEG_ID)
+
+
+async def check_create_refuses_reused_leg_id(repo: EngineRepository) -> None:
+    await _create(repo)
+    with pytest.raises(LegIdConflict) as caught:
+        await repo.create_action(
+            USER,
+            Action(request_id=OTHER_REQUEST_ID, legs=(pending_leg(request_id=OTHER_REQUEST_ID),)),
+            RequestType.OPEN,
+            FINGERPRINT,
+            NOW,
+        )
+    assert caught.value.code == "leg_id_conflict"
+    with pytest.raises(NotFound):
+        await repo.get_action(USER, OTHER_REQUEST_ID)
+    stored = await repo.get_leg(USER, LEG_ID)
+    assert stored.request_id == REQUEST_ID
+
+
+async def check_recovery_returns_owner_for_two_users(repo: EngineRepository) -> None:
+    await _create(repo, user=USER)
+    await repo.apply_event(
+        LEG_ID, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50), NOW
+    )
+    other_leg = pending_leg(leg_id=OTHER_LEG_ID)
+    await repo.create_action(
+        OTHER_USER,
+        Action(request_id=REQUEST_ID, legs=(other_leg,)),
+        RequestType.OPEN,
+        FINGERPRINT,
+        NOW,
+    )
+    await repo.apply_event(
+        OTHER_LEG_ID, AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50), NOW
+    )
+    found = {
+        item.leg.leg_id: item for item in await repo.list_open_attempts_for_recovery()
+    }
+    assert set(found) == {LEG_ID, OTHER_LEG_ID}
+    assert found[LEG_ID].user_id == USER
+    assert found[OTHER_LEG_ID].user_id == OTHER_USER
+    assert found[LEG_ID].request_id == REQUEST_ID
+    assert found[OTHER_LEG_ID].request_id == REQUEST_ID
 
 
 CONTRACT_CHECKS = (
@@ -337,6 +436,10 @@ CONTRACT_CHECKS = (
     check_concurrent_different_events_same_sequence,
     check_concurrent_identical_events,
     check_open_attempts_for_recovery,
+    check_read_user_scoping,
+    check_create_refuses_non_fresh_legs,
+    check_create_refuses_reused_leg_id,
+    check_recovery_returns_owner_for_two_users,
 )
 
 
@@ -422,7 +525,7 @@ def check_random_sequences_match_fold(repo_factory) -> None:
         ),
         times=st.lists(st.integers(min_value=0, max_value=80), min_size=12, max_size=12),
     )
-    @settings(max_examples=25, deadline=None)
+    @settings(max_examples=100, deadline=None)
     def _inner(kinds: list[str], fills: list[Decimal], times: list[int]) -> None:
         asyncio.run(_run_random(repo_factory, kinds, fills, times))
 
@@ -446,8 +549,8 @@ async def _run_random(repo_factory, kinds, fills, times) -> None:
             leg = await repo.apply_event(LEG_ID, event, NOW)
         except (IllegalTransition, EventConflict):
             continue
-        stored = await repo.get_leg(LEG_ID)
-        events = await repo.list_events(LEG_ID)
+        stored = await repo.get_leg(USER, LEG_ID)
+        events = await repo.list_events(USER, LEG_ID)
         assert stored == leg
         assert _replay(initial, events) == stored
         sequences = [item.sequence for item in events]

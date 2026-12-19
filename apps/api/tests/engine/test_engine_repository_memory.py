@@ -49,14 +49,15 @@ async def test_snapshot_restore_keeps_committed_sending_leg(
     snapshot = repo.snapshot()
     restarted = InMemoryEngineRepository()
     restarted.restore(snapshot)
-    restored = await restarted.get_leg(LEG_ID)
+    restored = await restarted.get_leg(USER, LEG_ID)
     assert restored == started
     assert restored.attempts[-1].state is AttemptState.SENDING
-    events = await restarted.list_events(LEG_ID)
+    events = await restarted.list_events(USER, LEG_ID)
     assert len(events) == 1
     assert event_from_payload(events[0].payload).sequence == 1
-    open_legs = await restarted.list_open_attempts_for_recovery()
-    assert len(open_legs) == 1
-    assert open_legs[0].leg_id == LEG_ID
+    open_attempts = await restarted.list_open_attempts_for_recovery()
+    assert len(open_attempts) == 1
+    assert open_attempts[0].user_id == USER
+    assert open_attempts[0].leg.leg_id == LEG_ID
     with pytest.raises(NotFound):
         await restarted.get_action("other", REQUEST_ID)
