@@ -119,7 +119,9 @@ def _event(kind: str, sequence: int, attempt_no: int, filled: Decimal, now_ms: i
     if kind == "operation_done":
         return OperationDone(sequence=sequence, attempt_no=max(attempt_no, 1))
     if kind == "operation_not_applied":
-        return OperationNotApplied(sequence=sequence, attempt_no=max(attempt_no, 1))
+        return OperationNotApplied(
+            sequence=sequence, attempt_no=max(attempt_no, 1), now_ms=now_ms
+        )
     if kind == "manual":
         return ManualResolved(
             sequence=sequence,

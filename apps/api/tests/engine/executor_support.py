@@ -366,6 +366,8 @@ def make_executor(
     sleeper: FakeSleeper | None = None,
     config: ExecutorConfig | None = None,
     presend_checker: object | None = None,
+    cancel_checker: object | None = None,
+    cancel_all_checker: object | None = None,
 ) -> Executor:
     return Executor(
         repo,
@@ -374,4 +376,6 @@ def make_executor(
         sleeper or FakeSleeper(),
         config,
         presend_checker,  # type: ignore[arg-type]
+        cancel_checker,  # type: ignore[arg-type]
+        cancel_all_checker,  # type: ignore[arg-type]
     )

@@ -358,7 +358,9 @@ def sample_event(leg: Leg, event_type: type) -> object:
     if event_type is OperationDone:
         return OperationDone(sequence=sequence, attempt_no=attempt_no)
     if event_type is OperationNotApplied:
-        return OperationNotApplied(sequence=sequence, attempt_no=attempt_no)
+        return OperationNotApplied(
+            sequence=sequence, attempt_no=attempt_no, now_ms=NOW_LATE
+        )
     if event_type is ManualResolved:
         return ManualResolved(
             sequence=sequence,

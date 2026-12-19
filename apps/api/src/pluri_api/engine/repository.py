@@ -109,7 +109,8 @@ class EngineRepository(Protocol):
 
         System-level, engine internal. Never call with an id that came from a
         client without first reading the leg through get_leg(user_id, leg_id).
-        Returns only after the commit. An early LookupNotFound stores no event.
+        Returns only after the commit. An early LookupNotFound or
+        OperationNotApplied stores no event.
         """
 
     async def get_order_spec(self, user_id: str, leg_id: UUID) -> OrderSpec:

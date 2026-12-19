@@ -139,8 +139,9 @@ def apply(leg: Leg, event: EngineEvent) -> Leg:
     """Return a new leg after one event, or raise IllegalTransition.
 
     A duplicate of the last applied sequence is an exact no-op. A LookupNotFound
-    before max(conclusive_after_ms, not_before_lookup_ms) is also an exact no-op
-    and does not consume the sequence, so the same lookup may be retried.
+    or OperationNotApplied before max(conclusive_after_ms, not_before_lookup_ms)
+    is also an exact no-op and does not consume the sequence, so the same read
+    may be retried.
     A late fill on FILLED or CANCELLED, or any order report on SKIPPED_INVALID
     or for an unknown attempt, goes to NEEDS_REVIEW.
     """
@@ -166,7 +167,7 @@ def apply(leg: Leg, event: EngineEvent) -> Leg:
             raise IllegalTransition("resend is refused in this status")
         return _absorb(leg, event)
     if (
-        isinstance(event, LookupNotFound)
+        isinstance(event, (LookupNotFound, OperationNotApplied))
         and leg.status is LegStatus.UNCLEAR
         and _lookup_is_early(leg, event)
     ):
@@ -236,7 +237,7 @@ def _lookup_ready_at(leg: Leg) -> int:
     return max(conclusive, last.not_before_lookup_ms)
 
 
-def _lookup_is_early(leg: Leg, event: LookupNotFound) -> bool:
+def _lookup_is_early(leg: Leg, event: LookupNotFound | OperationNotApplied) -> bool:
     _require_unclear(leg, event.attempt_no)
     return event.now_ms < _lookup_ready_at(leg)
 

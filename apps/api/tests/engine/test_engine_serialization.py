@@ -61,7 +61,7 @@ _EVENTS = (
     ),
     CancelConfirmed(sequence=3, attempt_no=1),
     OperationDone(sequence=2, attempt_no=1),
-    OperationNotApplied(sequence=3, attempt_no=1),
+    OperationNotApplied(sequence=3, attempt_no=1, now_ms=2000),
     ResendRequested(sequence=3, attempt_no=1, now_ms=2000),
     ManualResolved(
         sequence=4,
