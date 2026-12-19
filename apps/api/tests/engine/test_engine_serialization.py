@@ -4,7 +4,7 @@ import pytest
 from tests.engine.helpers import ORDER_ID, leg_in, pending_leg
 
 from pluri_api.domain.enums import OrderStatus
-from pluri_api.engine.enums import AttemptState, LegStatus
+from pluri_api.engine.enums import ActorKind, AttemptState, LegStatus, ManualResolution
 from pluri_api.engine.machine import apply
 from pluri_api.engine.models import (
     AdapterNotSent,
@@ -17,6 +17,7 @@ from pluri_api.engine.models import (
     LookupFound,
     LookupNotFound,
     LookupRejected,
+    ManualResolved,
     PreflightFailed,
     ResendRequested,
 )
@@ -58,6 +59,15 @@ _EVENTS = (
     ),
     CancelConfirmed(sequence=3, attempt_no=1),
     ResendRequested(sequence=3, attempt_no=1, now_ms=2000),
+    ManualResolved(
+        sequence=4,
+        resolution=ManualResolution.CANCELLED,
+        filled_quantity=Decimal("0.4"),
+        exchange_order_id=ORDER_ID,
+        note="checked",
+        actor="op1",
+        actor_kind=ActorKind.OPERATOR,
+    ),
 )
 
 
@@ -69,6 +79,9 @@ def test_every_event_type_round_trips(event) -> None:
     assert restored == event
     if hasattr(event, "filled_quantity"):
         assert isinstance(payload["filled_quantity"], str)
+    if hasattr(event, "resolution"):
+        assert payload["resolution"] == event.resolution.value
+        assert payload["actor_kind"] == event.actor_kind.value
 
 
 def test_unknown_event_type_raises() -> None:

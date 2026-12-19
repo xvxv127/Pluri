@@ -1,9 +1,9 @@
 import pytest
 from tests.engine.helpers import OTHER_LEG_ID, action_with, leg_in, pending_leg, with_leg_id
 
-from pluri_api.engine.enums import ActionStatus, LegStatus
+from pluri_api.engine.enums import ActionStatus, ActorKind, LegStatus, ManualResolution
 from pluri_api.engine.machine import apply, derive_action_status
-from pluri_api.engine.models import LookupRejected
+from pluri_api.engine.models import LookupRejected, ManualResolved
 
 
 def _pair(left: LegStatus, right: LegStatus):
@@ -116,3 +116,20 @@ def test_lookup_rejected_leg_is_failed_without_fill() -> None:
     )
     assert rejected.status is LegStatus.REJECTED
     assert derive_action_status(action_with(rejected)) is ActionStatus.FAILED
+
+
+def test_manual_resolved_filled_leg_is_completed() -> None:
+    review = leg_in(LegStatus.NEEDS_REVIEW)
+    resolved = apply(
+        review,
+        ManualResolved(
+            sequence=review.last_sequence + 1,
+            resolution=ManualResolution.FILLED,
+            filled_quantity=review.quantity,
+            note="checked",
+            actor="op1",
+            actor_kind=ActorKind.OPERATOR,
+        ),
+    )
+    assert resolved.status is LegStatus.FILLED
+    assert derive_action_status(action_with(resolved)) is ActionStatus.COMPLETED

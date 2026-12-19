@@ -97,10 +97,23 @@ State table:
 | OPEN or PARTIALLY_FILLED | FillUpdate | OPEN, PARTIALLY_FILLED or FILLED, fills never decrease |
 | OPEN or PARTIALLY_FILLED | CancelConfirmed | CANCELLED, filled quantity kept |
 | REJECTED, NOT_PLACED or FAILED_NOT_SENT | ResendRequested then AttemptStarted | PENDING then SENDING, next attempt number |
+| NEEDS_REVIEW or UNCLEAR | ManualResolved FILLED | FILLED, last attempt PLACED |
+| NEEDS_REVIEW or UNCLEAR | ManualResolved CANCELLED | CANCELLED, last attempt PLACED |
+| NEEDS_REVIEW or UNCLEAR | ManualResolved NOT_PLACED | NOT_PLACED, if the last attempt is not PLACED |
 
-UNCLEAR is resolved only by lookup events: LookupFound, LookupNotFound, and LookupRejected. LookupRejected is a refusal, not an order report. A lookup that finds nothing before `max(conclusive_after_ms, not_before_lookup_ms)` is not proof. Nothing else, including a resend or an adapter result, may move an UNCLEAR leg.
+UNCLEAR is resolved by lookup events or by ManualResolved. Lookup events are LookupFound, LookupNotFound, and LookupRejected. LookupRejected is a refusal, not an order report. A lookup that finds nothing before `max(conclusive_after_ms, not_before_lookup_ms)` is not proof. A resend or an adapter result may not move an UNCLEAR leg.
 
-Contradictions go to NEEDS_REVIEW instead of being ignored: an order report for an attempt already marked NOT_PLACED, REJECTED or NOT_SENT; a fill above the leg quantity; an order report that lowers the filled quantity; a FillUpdate, AdapterPlaced or LookupFound on FILLED or CANCELLED whose filled quantity is greater than the recorded fill; any order report on SKIPPED_INVALID; any order report naming an attempt that does not exist. NEEDS_REVIEW is absorbing until a later human resolve. Equal or lower reports on FILLED or CANCELLED stay absorbed, except a lower filled quantity, which is a contradiction.
+Contradictions go to NEEDS_REVIEW instead of being ignored: an order report for an attempt already marked NOT_PLACED, REJECTED or NOT_SENT; a fill above the leg quantity; an order report that lowers the filled quantity; a FillUpdate, AdapterPlaced or LookupFound on FILLED or CANCELLED whose filled quantity is greater than the recorded fill; any order report on SKIPPED_INVALID; any order report naming an attempt that does not exist. NEEDS_REVIEW absorbs every event except ManualResolved. Equal or lower reports on FILLED or CANCELLED stay absorbed, except a lower filled quantity, which is a contradiction.
+
+Manual resolution is the human override for a stuck leg. Only a leg in NEEDS_REVIEW or UNCLEAR may be resolved. The API stage (E5) must enforce authorization: in the beta only operators may call it, and the caller must pass the verified actor id. `ManualResolutionService` does not check who may call it. The operator reports FILLED, CANCELLED or NOT_PLACED, a filled quantity, an optional exchange order id, a note, the actor and the actor kind.
+
+| Resolution | Rule | Result |
+|---|---|---|
+| FILLED | filled quantity equals the leg quantity | leg FILLED, last attempt PLACED |
+| CANCELLED | filled quantity is at most the leg quantity | leg CANCELLED, last attempt PLACED |
+| NOT_PLACED | filled quantity is 0, and the last attempt is not PLACED | leg NOT_PLACED and re-sendable |
+
+The operator's filled quantity replaces the recorded fill, even when it is lower. The human report is the truth. The previous value stays in the event log. ManualResolved is a normal machine event: it is stored with the actor, actor kind, note, resolution and quantities. It is not subject to the contradiction rules. An identical repeat is a no-op. A different decision on the same sequence is EventConflict. Logs carry the leg id, result code and actor kind only.
 
 ActionStatus is derived, never stored as truth: any NEEDS_REVIEW -> NEEDS_ATTENTION; all PENDING -> PENDING; any working leg, or PENDING mixed with a started leg -> IN_PROGRESS; all FILLED -> COMPLETED; all terminal with at least one leg whose filled_quantity is greater than zero, and not every leg FILLED -> COMPLETED_WITH_FAILURES; all terminal with no fill -> FAILED.
 
@@ -132,7 +145,7 @@ A missing order is not proof on the first None. Before NOT_PLACED the job looks 
 
 Each run first reports legs still in unmapped cooldown as COOLDOWN, with no lookup and no write. The rest are sorted by the time they were last tried, then `not_before_lookup_ms`, then leg id, so the leg tried longest ago goes first and a stuck leg cannot starve the budget. At most `max_legs_per_run` of those are examined. The rest are DEFERRED_LIMIT. A FOUND_UNMAPPED result starts a cooldown of `unmapped_cooldown_ms` (300000). Any other result clears that cooldown. If one lookup raises RateLimited, that leg is LOOKUP_FAILED and the remaining legs in that run are DEFERRED_RATE_LIMIT. Hyperliquid lookup weight is 22 (userAbstraction 20 + orderStatus 2). VERIFY.
 
-Recovery does not track fills for OPEN legs, re-send, cancel, or resolve FOUND_UNMAPPED. Open items: Hyperliquid UNKNOWN partial-fill orders stay FOUND_UNMAPPED until the live reply shape is verified. E4b must decide whether FOUND_UNMAPPED legs should move to NEEDS_REVIEW so the UI shows attention.
+Recovery does not track fills for OPEN legs, re-send, cancel, or resolve FOUND_UNMAPPED. A FOUND_UNMAPPED leg stays UNCLEAR and may be closed by manual resolution. Open items: Hyperliquid UNKNOWN partial-fill orders stay FOUND_UNMAPPED until the live reply shape is verified.
 
 The executor does not yet track fills for resting orders, re-send, close, cancel, or set leverage.
 

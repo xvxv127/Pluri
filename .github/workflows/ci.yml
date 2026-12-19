@@ -58,4 +58,4 @@ jobs:
       - name: Test
         env:
           PLURI_TEST_DATABASE_URL: postgresql://pluri:pluri@localhost:5432/pluri_test
-        run: pytest
+        run: pytest -rs --durations=15

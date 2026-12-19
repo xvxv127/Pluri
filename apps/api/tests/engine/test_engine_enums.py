@@ -1,4 +1,10 @@
-from pluri_api.engine.enums import ActionStatus, AttemptState, LegStatus
+from pluri_api.engine.enums import (
+    ActionStatus,
+    ActorKind,
+    AttemptState,
+    LegStatus,
+    ManualResolution,
+)
 
 
 def test_engine_leg_status_values() -> None:
@@ -37,4 +43,19 @@ def test_engine_action_status_values() -> None:
         ActionStatus.COMPLETED_WITH_FAILURES,
         ActionStatus.FAILED,
         ActionStatus.NEEDS_ATTENTION,
+    ]
+
+
+def test_engine_manual_resolution_values() -> None:
+    assert list(ManualResolution) == [
+        ManualResolution.FILLED,
+        ManualResolution.CANCELLED,
+        ManualResolution.NOT_PLACED,
+    ]
+
+
+def test_engine_actor_kind_values() -> None:
+    assert list(ActorKind) == [
+        ActorKind.OPERATOR,
+        ActorKind.USER,
     ]
