@@ -77,21 +77,63 @@ def _session(*, account_ref: str = "acct-1", secret: str | None = _KEY) -> Adapt
     )
 
 
-def _trading() -> tuple[HyperliquidAdapter, SimVenue, _MsClock]:
-    clock = _MsClock()
-    venue = SimVenue(clock, agent_address=_AGENT)
-    venue.set_mid("BTC", Decimal("46027.5"))
+class _StaleLeverageVenue:
+    """SIMULATED stand-in. Wraps SimVenue.
+
+    updateLeverage is forwarded and answered ok, then the coin leverage is put
+    back to the value it had before the send. The confirming read therefore
+    sees the old leverage. This is not venue behaviour.
+    """
+
+    SIMULATED = True
+
+    def __init__(self, venue: SimVenue) -> None:
+        self._venue = venue
+
+    @property
+    def action_calls(self) -> int:
+        return self._venue.action_calls
+
+    async def post_info(self, request_type: str, **params: object) -> object:
+        return await self._venue.post_info(request_type, **params)
+
+    async def post_action(
+        self,
+        action: object,
+        nonce: int,
+        signature: object,
+        expires_after: int | None = None,
+    ) -> dict[str, object]:
+        before = self._venue.coin_leverage("BTC")
+        reply = await self._venue.post_action(action, nonce, signature, expires_after)
+        kind = before["type"]
+        value = before["value"]
+        assert isinstance(kind, str)
+        assert isinstance(value, int)
+        self._venue.set_coin_leverage("BTC", kind, value)
+        return reply
+
+
+def _trading(
+    venue: SimVenue | None = None,
+    info: object | None = None,
+    exchange: object | None = None,
+) -> tuple[HyperliquidAdapter, SimVenue, _MsClock]:
+    clock = _MsClock() if venue is None else venue.clock
+    assert isinstance(clock, _MsClock)
+    client = venue or SimVenue(clock, agent_address=_AGENT)
+    client.set_mid("BTC", Decimal("46027.5"))
     adapter = HyperliquidAdapter(
         HyperliquidNetwork.TESTNET,
         _MASTER,
-        venue,
+        client if info is None else info,
         _utc,
-        exchange_client=venue,
+        exchange_client=client if exchange is None else exchange,
         nonce_manager=NonceManager(clock),
         skew_guard=_Guard(),
         ms_clock=clock,
     )
-    return adapter, venue, clock
+    return adapter, client, clock
 
 
 def _intent(**overrides: object) -> OrderIntent:
@@ -275,3 +317,50 @@ async def test_set_leverage_top_level_reject_is_exchange_rejected() -> None:
         await adapter.set_leverage(_session(), _btc(), 10, MarginMode.CROSS)
     _hidden(str(caught.value) + repr(caught.value))
     assert venue.coin_leverage("BTC") == {"type": "cross", "value": 20}
+
+
+async def test_set_leverage_confirm_read_mismatch_is_unknown_with_one_send() -> None:
+    clock = _MsClock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    stand_in = _StaleLeverageVenue(venue)
+    adapter, _venue, _clock = _trading(venue, info=stand_in, exchange=stand_in)
+    with pytest.raises(UnknownOutcome) as caught:
+        await adapter.set_leverage(_session(), _btc(), 10, MarginMode.CROSS)
+    assert caught.value.conclusive_after_ms == clock.now + _EXPIRES + _CONCLUSIVE
+    assert venue.action_calls == 1
+    assert venue.coin_leverage("BTC") == {"type": "cross", "value": 20}
+    _hidden(str(caught.value) + repr(caught.value))
+
+
+async def test_set_leverage_confirm_read_failure_is_unknown_with_one_send() -> None:
+    adapter, venue, clock = _trading()
+    venue.info_fail("activeAssetData", after=0)
+    with pytest.raises(UnknownOutcome) as caught:
+        await adapter.set_leverage(_session(), _btc(), 10, MarginMode.CROSS)
+    assert caught.value.conclusive_after_ms == clock.now + _EXPIRES + _CONCLUSIVE
+    assert venue.action_calls == 1
+    _hidden(str(caught.value) + repr(caught.value))
+
+
+async def test_place_order_leverage_read_failure_does_not_reserve_the_id() -> None:
+    adapter, venue, _clock = _trading()
+    venue.info_fail("activeAssetData", after=0)
+    with pytest.raises(ExchangeDown) as caught:
+        await adapter.place_order(_session(), _intent(leverage=20))
+    _hidden(str(caught.value) + repr(caught.value))
+    assert venue.action_calls == 0
+    assert adapter._ledger.get("acct-1", _CLIENT_ID) is None
+    venue.info_fail("activeAssetData", after=100)
+    order = await adapter.place_order(_session(), _intent(leverage=20))
+    assert order.client_order_id == _CLIENT_ID
+    assert venue.action_calls == 1
+
+
+async def test_place_order_isolated_venue_leverage_is_refused() -> None:
+    adapter, venue, _clock = _trading()
+    venue.set_coin_leverage("BTC", "isolated", 20)
+    with pytest.raises(ValidationFailed) as caught:
+        await adapter.place_order(_session(), _intent(leverage=20))
+    _hidden(str(caught.value) + repr(caught.value))
+    assert venue.action_calls == 0
+    assert adapter._ledger.get("acct-1", _CLIENT_ID) is None
