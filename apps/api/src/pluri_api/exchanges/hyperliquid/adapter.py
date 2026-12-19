@@ -209,6 +209,7 @@ class _CancelCallState:
     """Per-call flags for one cancel_all. Never stored on the adapter."""
 
     dropped: bool = False
+    skipped_unsupported_orders: int = 0
 
 
 def _cancel_batch_weight(batch_length: int) -> int:
@@ -486,17 +487,9 @@ class HyperliquidAdapter(ExchangeAdapter):
     async def get_open_orders(self, session: AdapterSession) -> list[ExchangeOrder]:
         self._session(session)
         await self._require_unified_account()
-        orders = self._parse(
-            "frontendOpenOrders",
-            parse_open_orders,
-            await self._post("frontendOpenOrders", user=self._master_address),
-        )
-        flat = _flatten(orders)
+        flat = await self._frontend_open_order_rows()
         instruments = await self._coins([item.coin for item in flat])
-        return [
-            self._order("frontendOpenOrders", item, instruments[item.coin], status=None, raw=None)
-            for item in flat
-        ]
+        return [self._open_order_row(item, instruments[item.coin]) for item in flat]
 
     async def get_order_by_client_id(
         self,
@@ -711,10 +704,12 @@ class HyperliquidAdapter(ExchangeAdapter):
         session: AdapterSession,
         instrument: Instrument | None,
     ) -> CancelAllResult:
-        """Cancel every open order, including website orders, by exchange order id.
+        """Cancel every open perpetual order, including website orders, by exchange order id.
 
-        Never retries a send. Raises only when nothing was sent. After any send,
-        returns a per-order result. Testnet only.
+        Open orders whose coin is not a perpetual of this universe are not
+        cancelled. They are counted in skipped_unsupported_orders. Never retries
+        a send. Raises only when nothing was sent. After any send, returns a
+        per-order result. Testnet only.
         """
         self._session(session)
         if not self._trading:
@@ -1114,10 +1109,15 @@ class HyperliquidAdapter(ExchangeAdapter):
     ) -> CancelAllResult:
         if instrument is not None:
             await self._universe_perpetual(instrument)
-        chosen = await self._open_orders_for_cancel(session, instrument)
+        chosen, skipped = await self._open_orders_for_cancel(session, instrument)
+        for order, _asset_index, _found in chosen:
+            venue_id = order.exchange_order_id
+            if not isinstance(venue_id, str) or venue_id == "":
+                raise ValidationFailed("hyperliquid open order is missing a venue id")
         self._trial_cancel_all_items(chosen)
         local_unresolved = await self._ledger_unresolved(session.account_ref)
         call = _CancelCallState()
+        call.skipped_unsupported_orders = skipped
         if not chosen:
             return self._cancel_all_result([], session.account_ref, local_unresolved, call)
         items: list[CancelAllItem] = []
@@ -1161,14 +1161,39 @@ class HyperliquidAdapter(ExchangeAdapter):
                 return self._cancel_all_result(items, session.account_ref, local_unresolved, call)
         return self._cancel_all_result(items, session.account_ref, local_unresolved, call)
 
+    async def _frontend_open_order_rows(self) -> list[VenueOrder]:
+        orders = self._parse(
+            "frontendOpenOrders",
+            parse_open_orders,
+            await self._post("frontendOpenOrders", user=self._master_address),
+        )
+        return _flatten(orders)
+
+    def _open_order_row(self, item: VenueOrder, instrument: Instrument) -> ExchangeOrder:
+        return self._order("frontendOpenOrders", item, instrument, status=None, raw=None)
+
     async def _open_orders_for_cancel(
         self,
         session: AdapterSession,
         instrument: Instrument | None,
-    ) -> list[_CancelTarget]:
-        orders = await self.get_open_orders(session)
+    ) -> tuple[list[_CancelTarget], int]:
+        await self._require_unified_account()
+        flat = await self._frontend_open_order_rows()
+        if not self._by_coin:
+            await self._load_universe()
+        reloaded = False
         chosen: list[_CancelTarget] = []
-        for order in orders:
+        skipped = 0
+        for item in flat:
+            if item.coin not in self._by_coin and not reloaded:
+                await self._load_universe()
+                reloaded = True
+            found = self._by_coin.get(item.coin)
+            if found is None:
+                if instrument is None:
+                    skipped += 1
+                continue
+            order = self._open_order_row(item, found)
             if instrument is not None and order.instrument_symbol != instrument.canonical_symbol:
                 continue
             perpetual = await self._perpetual_for_symbol(order.instrument_symbol)
@@ -1176,7 +1201,7 @@ class HyperliquidAdapter(ExchangeAdapter):
             if not isinstance(venue_id, str) or venue_id == "":
                 raise ValidationFailed("hyperliquid open order is missing a venue id")
             chosen.append((order, perpetual.asset_index, perpetual.instrument))
-        return chosen
+        return chosen, skipped
 
     def _trial_cancel_all_items(self, chosen: list[_CancelTarget]) -> None:
         try:
@@ -1432,10 +1457,19 @@ class HyperliquidAdapter(ExchangeAdapter):
             unresolved = True
         if call is not None and call.dropped:
             unresolved = True
+        skipped = 0 if call is None else call.skipped_unsupported_orders
         try:
-            return CancelAllResult(items=items, local_unresolved=unresolved)
+            return CancelAllResult(
+                items=items,
+                local_unresolved=unresolved,
+                skipped_unsupported_orders=skipped,
+            )
         except Exception:
-            return CancelAllResult.model_construct(items=items, local_unresolved=True)
+            return CancelAllResult.model_construct(
+                items=items,
+                local_unresolved=True,
+                skipped_unsupported_orders=skipped,
+            )
 
     async def _set_leverage_send(
         self,

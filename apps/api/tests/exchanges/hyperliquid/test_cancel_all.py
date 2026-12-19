@@ -466,8 +466,9 @@ async def test_get_open_orders_never_returns_a_spot_or_unknown_coin() -> None:
         await adapter.get_open_orders(_session())
     assert "could not be read" in caught.value.message or "universe" in caught.value.message
     before = venue.action_calls
-    with pytest.raises(ValidationFailed):
-        await adapter.cancel_all(_session(), None)
+    result = await adapter.cancel_all(_session(), None)
+    assert result.items == []
+    assert result.skipped_unsupported_orders == 1
     assert venue.action_calls == before
 
 
@@ -480,10 +481,13 @@ async def test_cancel_all_non_string_venue_id_sends_nothing() -> None:
     dumped["exchange_order_id"] = 12345
     bad = opened[0].model_construct(**dumped)
 
-    async def _fake(_session: AdapterSession) -> list:
-        return [bad]
+    async def _fake_cancel(
+        _session: AdapterSession,
+        _instrument: Instrument | None,
+    ) -> tuple[list, int]:
+        return [(bad, 0, _btc())], 0
 
-    adapter.get_open_orders = _fake  # type: ignore[method-assign]
+    adapter._open_orders_for_cancel = _fake_cancel  # type: ignore[method-assign]
     with pytest.raises(ValidationFailed):
         await adapter.cancel_all(_session(), None)
     assert venue.action_calls == before
@@ -575,16 +579,19 @@ async def test_cancel_all_two_concurrent_calls_send_once() -> None:
 async def test_cancel_all_failed_read_releases_the_lock() -> None:
     adapter, venue, _clock = _trading()
     await _place(adapter, _btc(), 1, "30000")
-    original = adapter.get_open_orders
+    original = adapter._open_orders_for_cancel
     calls = {"n": 0}
 
-    async def _fail_once(session: AdapterSession) -> list:
+    async def _fail_once(
+        session: AdapterSession,
+        instrument: Instrument | None,
+    ) -> tuple[list, int]:
         calls["n"] += 1
         if calls["n"] == 1:
             raise ExchangeDown("hyperliquid exchange is unavailable")
-        return await original(session)
+        return await original(session, instrument)
 
-    adapter.get_open_orders = _fail_once  # type: ignore[method-assign]
+    adapter._open_orders_for_cancel = _fail_once  # type: ignore[method-assign]
     with pytest.raises(ExchangeDown):
         await adapter.cancel_all(_session(), None)
     result = await adapter.cancel_all(_session(), None)
@@ -641,3 +648,145 @@ async def test_get_open_orders_never_returns_an_order_without_a_venue_id() -> No
     with pytest.raises(ValidationFailed):
         await adapter.cancel_all(_session(), None)
     assert venue.action_calls == before
+
+
+class _OpenOrdersPlus:
+    """SIMULATED info stand-in. Appends extra frontendOpenOrders rows."""
+
+    SIMULATED = True
+
+    def __init__(self, venue: SimVenue, extra: list[object]) -> None:
+        self._venue = venue
+        self._extra = extra
+
+    async def post_info(self, request_type: str, **params: object) -> object:
+        raw = await self._venue.post_info(request_type, **params)
+        if request_type != "frontendOpenOrders":
+            return raw
+        assert isinstance(raw, list)
+        return [*raw, *copy.deepcopy(self._extra)]
+
+
+async def test_cancel_all_cancels_perps_and_counts_a_spot_row() -> None:
+    adapter, venue, _clock = _trading()
+    adapter._info = _OpenOrdersPlus(venue, [_open_row(coin="@107", oid=91001)])
+    await _place(adapter, _btc(), 1, "30000")
+    await _place(adapter, _eth(), 2, "2000")
+    before = venue.action_calls
+    result = await adapter.cancel_all(_session(), None)
+    assert venue.action_calls == before + 1
+    assert len(result.items) == 2
+    assert all(item.outcome is CancelOutcome.CANCELLED for item in result.items)
+    assert result.skipped_unsupported_orders == 1
+    assert venue.live_orders() == []
+
+
+async def test_cancel_all_only_a_spot_row_sends_nothing() -> None:
+    venue_clock = _MsClock()
+    venue = SimVenue(venue_clock, agent_address=_AGENT)
+    info = _OpenOrdersOverride(venue, [_open_row(coin="PURR/USDC")])
+    adapter, _venue, _clock = _trading(info=info)
+    result = await adapter.cancel_all(_session(), None)
+    assert result.items == []
+    assert result.skipped_unsupported_orders == 1
+    assert venue.action_calls == 0
+
+
+async def test_cancel_all_counts_a_builder_dex_coin_without_crashing() -> None:
+    venue_clock = _MsClock()
+    venue = SimVenue(venue_clock, agent_address=_AGENT)
+    info = _OpenOrdersOverride(venue, [_open_row(coin="xyz:XYZ100")])
+    adapter, _venue, _clock = _trading(info=info)
+    result = await adapter.cancel_all(_session(), None)
+    assert result.items == []
+    assert result.skipped_unsupported_orders == 1
+    assert venue.action_calls == 0
+
+
+async def test_cancel_all_instrument_filter_ignores_a_spot_row() -> None:
+    adapter, venue, _clock = _trading()
+    adapter._info = _OpenOrdersPlus(venue, [_open_row(coin="@107", oid=91002)])
+    await _place(adapter, _btc(), 1, "30000")
+    await _place(adapter, _eth(), 2, "2000")
+    result = await adapter.cancel_all(_session(), _btc())
+    assert [item.instrument.canonical_symbol for item in result.items] == ["BTC"]
+    assert result.items[0].outcome is CancelOutcome.CANCELLED
+    assert result.skipped_unsupported_orders == 0
+    leftover = venue.live_orders()
+    assert len(leftover) == 1
+    assert leftover[0].coin == "ETH"
+
+
+async def test_cancel_all_reloads_universe_before_skipping_a_missing_coin() -> None:
+    adapter, venue, _clock = _trading()
+    await adapter.list_instruments(_session())
+    await _place(adapter, _eth(), 1, "2000")
+    adapter._by_coin.pop("ETH", None)
+    adapter._by_perp.pop("ETH", None)
+    before = venue.action_calls
+    result = await adapter.cancel_all(_session(), None)
+    assert venue.action_calls == before + 1
+    assert len(result.items) == 1
+    assert result.items[0].instrument.canonical_symbol == "ETH"
+    assert result.items[0].outcome is CancelOutcome.CANCELLED
+    assert result.skipped_unsupported_orders == 0
+    assert venue.live_orders() == []
+
+
+async def test_cancel_all_malformed_row_fails_closed_with_zero_sends() -> None:
+    venue_clock = _MsClock()
+    venue = SimVenue(venue_clock, agent_address=_AGENT)
+    row = _open_row()
+    del row["oid"]
+    info = _OpenOrdersOverride(venue, [row])
+    adapter, _venue, _clock = _trading(info=info)
+    before = venue.action_calls
+    with pytest.raises(ValidationFailed):
+        await adapter.cancel_all(_session(), None)
+    assert venue.action_calls == before
+
+
+async def test_cancel_all_skipped_count_survives_second_batch_connect_failure() -> None:
+    adapter, venue, _clock = _trading()
+    adapter._info = _OpenOrdersPlus(venue, [_open_row(coin="@107", oid=91003)])
+    _seed_many(venue, 51)
+    venue.arm("fail_connect", after=1)
+    result = await adapter.cancel_all(_session(), None)
+    assert result.skipped_unsupported_orders == 1
+    cancelled = [item for item in result.items if item.outcome is CancelOutcome.CANCELLED]
+    not_sent = [item for item in result.items if item.outcome is CancelOutcome.NOT_SENT]
+    assert len(cancelled) == 50
+    assert len(not_sent) == 1
+
+
+async def test_cancel_all_skipped_count_survives_drop_reply() -> None:
+    adapter, venue, _clock = _trading()
+    adapter._info = _OpenOrdersPlus(venue, [_open_row(coin="@107", oid=91004)])
+    await _place(adapter, _btc(), 1, "30000")
+    venue.arm("drop_reply")
+    result = await adapter.cancel_all(_session(), None)
+    assert result.skipped_unsupported_orders == 1
+    assert result.items
+    assert all(item.outcome is CancelOutcome.UNKNOWN for item in result.items)
+
+
+async def test_cancel_all_skipped_count_survives_trial_item_failure() -> None:
+    adapter, venue, _clock = _trading()
+    adapter._info = _OpenOrdersPlus(venue, [_open_row(coin="@107", oid=91005)])
+    await _place(adapter, _btc(), 1, "30000")
+    before = venue.action_calls
+    original = adapter._cancel_all_item
+
+    def _fail(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("trial item failed")
+
+    adapter._cancel_all_item = _fail  # type: ignore[method-assign]
+    with pytest.raises(ValidationFailed) as caught:
+        await adapter.cancel_all(_session(), None)
+    assert caught.value.message == "hyperliquid open order cannot be reported"
+    assert venue.action_calls == before
+    adapter._cancel_all_item = original  # type: ignore[method-assign]
+    result = await adapter.cancel_all(_session(), None)
+    assert result.skipped_unsupported_orders == 1
+    assert len(result.items) == 1
+    assert result.items[0].outcome is CancelOutcome.CANCELLED
