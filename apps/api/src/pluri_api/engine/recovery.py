@@ -6,6 +6,7 @@ import asyncio
 import logging
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
@@ -537,13 +538,44 @@ def _client_id_matches(order: ExchangeOrder, client_order_id: str) -> bool:
     return order.client_order_id is None or order.client_order_id == client_order_id
 
 
-def _map_found(leg: Leg, order: ExchangeOrder) -> EngineEvent | None:
-    last = leg.attempts[-1]
-    if not _client_id_matches(order, last.client_order_id):
-        return None
+class FoundLookupKind(StrEnum):
+    """How a looked-up order agrees with one attempt. Shared with re-send."""
+
+    REJECTED = "REJECTED"
+    PLACED = "PLACED"
+    UNMAPPED = "UNMAPPED"
+
+
+@dataclass(frozen=True)
+class FoundLookup:
+    kind: FoundLookupKind
+    order_status: OrderStatus | None = None
+    filled_quantity: Decimal | None = None
+    exchange_order_id: str | None = None
+
+
+def classify_found_order(leg: Leg, order: ExchangeOrder, client_order_id: str) -> FoundLookup:
+    """Classify a found order for one client id. None of these results is a send."""
+    if not _client_id_matches(order, client_order_id):
+        return FoundLookup(FoundLookupKind.UNMAPPED)
     status = order.status
     filled = order.filled_quantity
     if status is OrderStatus.REJECTED and filled == 0:
+        return FoundLookup(FoundLookupKind.REJECTED)
+    if status is OrderStatus.EXPIRED:
+        status = OrderStatus.CANCELLED
+    oid = order.exchange_order_id
+    overfill = filled > leg.quantity and status in PLACED_ORDER_STATUSES
+    consistent = fill_matches_status(status, filled, leg.quantity)
+    if status in PLACED_ORDER_STATUSES and oid is not None and (consistent or overfill):
+        return FoundLookup(FoundLookupKind.PLACED, status, filled, oid)
+    return FoundLookup(FoundLookupKind.UNMAPPED)
+
+
+def _map_found(leg: Leg, order: ExchangeOrder) -> EngineEvent | None:
+    last = leg.attempts[-1]
+    found = classify_found_order(leg, order, last.client_order_id)
+    if found.kind is FoundLookupKind.REJECTED:
         if leg.status is LegStatus.UNCLEAR:
             return LookupRejected(
                 sequence=leg.last_sequence + 1,
@@ -557,12 +589,12 @@ def _map_found(leg: Leg, order: ExchangeOrder) -> EngineEvent | None:
                 reason=_REJECTED_ON_LOOKUP,
             )
         return None
-    if status is OrderStatus.EXPIRED:
-        status = OrderStatus.CANCELLED
-    oid = order.exchange_order_id
-    overfill = filled > leg.quantity and status in PLACED_ORDER_STATUSES
-    consistent = fill_matches_status(status, filled, leg.quantity)
-    if status in PLACED_ORDER_STATUSES and oid is not None and (consistent or overfill):
+    if found.kind is FoundLookupKind.PLACED:
+        status = found.order_status
+        filled = found.filled_quantity
+        oid = found.exchange_order_id
+        if status is None or filled is None or oid is None:
+            return None
         if leg.status is LegStatus.UNCLEAR:
             return LookupFound(
                 sequence=leg.last_sequence + 1,
