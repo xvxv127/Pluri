@@ -179,6 +179,16 @@ class CancelAllResult(DomainModel):
 
     items: list[CancelAllItem]
     local_unresolved: bool
+    # Open orders that were in scope but are not supported by this adapter.
+    # They were not cancelled.
+    skipped_unsupported_orders: int = 0
+
+    @field_validator("skipped_unsupported_orders", mode="before")
+    @classmethod
+    def skipped_unsupported_orders_is_plain_int(cls, value: object) -> object:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("skipped_unsupported_orders must be a non-negative whole number")
+        return value
 
     def still_open(self) -> list[CancelAllItem]:
         """Items whose outcome is not CANCELLED."""

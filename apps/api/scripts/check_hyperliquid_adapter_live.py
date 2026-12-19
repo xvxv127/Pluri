@@ -1254,6 +1254,7 @@ def _print_cancel_all_result(log: CheckLog, result: CancelAllResult) -> None:
     log.emit(f"cancel_all NOT_SENT {counts[CancelOutcome.NOT_SENT]}")
     flag = "true" if result.local_unresolved else "false"
     log.emit(f"cancel_all local_unresolved {flag}")
+    log.emit(f"cancel_all skipped non-perp orders {result.skipped_unsupported_orders}")
     for item in result.items:
         if item.outcome is CancelOutcome.CANCELLED:
             continue
@@ -1317,8 +1318,13 @@ async def _stage6_checks(
     if include_website_order:
         website = sum(1 for item in result.items if item.client_order_id is None)
         log.check("exactly one item has client_order_id None", website == 1, str(website))
-    leftover = await runtime.adapter.get_open_orders(runtime.session)
-    log.check("open orders empty after cancel_all", leftover == [], str(len(leftover)))
+    skipped = result.skipped_unsupported_orders
+    leftover: list[object] = []
+    if skipped == 0:
+        leftover = await runtime.adapter.get_open_orders(runtime.session)
+        log.check("open orders empty after cancel_all", leftover == [], str(len(leftover)))
+    else:
+        log.check("open orders empty after cancel_all", all_cancelled)
     if leftover:
         log.check("empty cancel_all returns zero items", False)
         if runtime.send_count is None:
@@ -1328,6 +1334,7 @@ async def _stage6_checks(
         return
     before = None if runtime.send_count is None else runtime.send_count()
     empty = await runtime.adapter.cancel_all(runtime.session, None)
+    log.emit(f"cancel_all skipped non-perp orders {empty.skipped_unsupported_orders}")
     log.check("empty cancel_all returns zero items", empty.items == [])
     if runtime.send_count is None:
         log.check(

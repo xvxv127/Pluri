@@ -403,6 +403,32 @@ def test_cancel_all_empty_reason_is_rejected() -> None:
         CancelAllItem.model_validate(_cancel_item(reason=""))
 
 
+def test_cancel_all_result_skipped_count_defaults_to_zero() -> None:
+    result = CancelAllResult(items=[], local_unresolved=False)
+    assert result.skipped_unsupported_orders == 0
+
+
+def test_cancel_all_result_skipped_count_accepts_a_plain_int() -> None:
+    result = CancelAllResult(
+        items=[],
+        local_unresolved=False,
+        skipped_unsupported_orders=2,
+    )
+    assert result.skipped_unsupported_orders == 2
+
+
+@pytest.mark.parametrize("value", [True, False, -1, 1.5, "1"])
+def test_cancel_all_result_skipped_count_rejects_bool_and_non_ints(value: object) -> None:
+    with pytest.raises(ValidationError, match="skipped_unsupported_orders"):
+        CancelAllResult.model_validate(
+            {
+                "items": [],
+                "local_unresolved": False,
+                "skipped_unsupported_orders": value,
+            }
+        )
+
+
 def test_cancel_all_still_open_returns_non_cancelled_items() -> None:
     cancelled = CancelAllItem.model_validate(
         _cancel_item(outcome="CANCELLED", conclusive_after_ms=None)
