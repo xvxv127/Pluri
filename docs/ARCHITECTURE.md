@@ -157,7 +157,7 @@ Re-send is explicit. `ResendService.resend` is the only path that may start anot
 6. Preflight the stored spec with fresh instrument data. A stale or cached rule set must not be used. Refusal or a checker exception is PREFLIGHT_REFUSED and no write. A checker exception uses reason code CHECK_FAILED.
 7. Re-read the leg. If `last_sequence` or status changed, CONFLICT and no write.
 8. Commit ResendRequested with the same shielded StorageBusy retries as the executor. EventConflict or IllegalTransition is ALREADY_IN_PROGRESS when the re-read leg has left the original failed status, otherwise CONFLICT. Exhausted retries or an integrity error is WRITE_FAILED and the leg is unchanged.
-9. Send through the existing executor `send_leg` path. Result codes: RESENT_SENT, RESENT_REFUSED, RESENT_NOT_SENT, RESENT_UNCLEAR, RESENT_NOT_STARTED, RESENT_OUTCOME_NOT_RECORDED, RESENT_CLAIMED_BY_OTHER. RESENT_NOT_STARTED means ResendRequested was committed but the claim did not happen; the leg is PENDING and a later execute is safe.
+9. Send through the existing executor `send_leg` path. Result codes: RESENT_SENT, RESENT_REFUSED, RESENT_NOT_SENT, RESENT_UNCLEAR, RESENT_NOT_STARTED, RESENT_OUTCOME_NOT_RECORDED, RESENT_CLAIMED_BY_OTHER. If the claim does not start after ResendRequested is committed (RESENT_NOT_STARTED), the leg stays PENDING and resend() refuses it (NOT_RESENDABLE). It must NOT be sent later by a plain execute without repeating the lookups of all previous attempts and the fresh preflight. E5/scheduler must provide a retry path that does both, or an operator must review. Not built yet.
 
 Logs carry the leg id and result code, plus error class names.
 

@@ -10,6 +10,13 @@ left, and NOT_PLACED means recovery already recorded two empty lookups.
 
 The PreflightChecker must use fresh instrument data. A stale or cached rule
 set must not be used. Reason codes are short fixed strings.
+
+If the claim does not start after ResendRequested is committed
+(RESENT_NOT_STARTED), the leg stays PENDING and resend() refuses it
+(NOT_RESENDABLE). It must NOT be sent later by a plain execute without
+repeating the lookups of all previous attempts and the fresh preflight.
+E5/scheduler must provide a retry path that does both, or an operator must
+review. Not built yet.
 """
 
 from __future__ import annotations
@@ -21,7 +28,6 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
-from pluri_api.domain.errors import RateLimited
 from pluri_api.domain.ids import derive_client_order_id
 from pluri_api.domain.models import ExchangeOrder, Instrument
 from pluri_api.engine.enums import AttemptState, LegStatus
@@ -230,8 +236,6 @@ class ResendService:
                 raise
             except Exception as exc:
                 logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
-                if isinstance(exc, RateLimited):
-                    return self._done(leg, ResendCode.BLOCKED_LOOKUP_FAILED)
                 return self._done(leg, ResendCode.BLOCKED_LOOKUP_FAILED)
             if found is None:
                 continue

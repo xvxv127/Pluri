@@ -90,6 +90,7 @@ class ResendAdapter:
         self.placer = placer or ScriptedAdapter()
         self.lookup = lookup or ScriptedLookup(result=None)
         self.order: list[str] = []
+        self.lookup_by_id: dict[str, object] = {}
 
     @property
     def calls(self):
@@ -101,6 +102,12 @@ class ResendAdapter:
 
     async def get_order_by_client_id(self, session, instrument, client_order_id):
         self.order.append("lookup")
+        if client_order_id in self.lookup_by_id:
+            self.lookup.lookups.append(client_order_id)
+            found = self.lookup_by_id[client_order_id]
+            if isinstance(found, BaseException):
+                raise found
+            return found
         return await self.lookup.get_order_by_client_id(session, instrument, client_order_id)
 
 
@@ -665,3 +672,84 @@ async def test_logs_omit_ids_prices_sizes_and_notes(engine_store, caplog) -> Non
     assert "hidden" not in text
     assert str(LEG) in text
     assert ResendCode.RESENT_SENT.value in text
+
+
+async def test_frozen_clock_simultaneous_resends_place_once(engine_store) -> None:
+    repo = engine_store.repo
+    adapter, _stored = await _seed_rejected(repo)
+    adapter.placer.error = None
+    adapter.placer.status = OrderStatus.FILLED
+    adapter.placer.calls.clear()
+    clock = FakeClock(NOW)
+    service = _service(repo, adapter, clock=clock)
+    first, second = await asyncio.gather(service.resend(USER, LEG), service.resend(USER, LEG))
+    codes = {first.code, second.code}
+    assert len(adapter.calls) == 1
+    assert ResendCode.RESENT_SENT in codes
+    others = codes - {ResendCode.RESENT_SENT}
+    assert others <= {
+        ResendCode.ALREADY_IN_PROGRESS,
+        ResendCode.RESENT_CLAIMED_BY_OTHER,
+    }
+    assert len(others) == 1
+    events = await repo.list_events(USER, LEG)
+    sequences = [row.sequence for row in events]
+    assert sequences == list(range(1, len(sequences) + 1))
+    assert [row.event_type for row in events].count("ResendRequested") == 1
+
+
+async def _seed_two_rejected_attempts(repo) -> tuple[ResendAdapter, Leg]:
+    adapter, _first = await _seed_rejected(repo)
+    adapter.placer.error = ExchangeRejected("no", "E1", "hidden")
+    resent = await _service(repo, adapter).resend(USER, LEG)
+    assert resent.code is ResendCode.RESENT_REFUSED
+    stored = await repo.get_leg(USER, LEG)
+    assert stored.status is LegStatus.REJECTED
+    assert len(stored.attempts) == 2
+    adapter.placer.calls.clear()
+    adapter.order.clear()
+    return adapter, stored
+
+
+@pytest.mark.parametrize("which", ["earlier", "last"])
+async def test_found_order_on_named_attempt_blocks_resend(engine_store, which) -> None:
+    repo = engine_store.repo
+    adapter, stored = await _seed_two_rejected_attempts(repo)
+    target = stored.attempts[0] if which == "earlier" else stored.attempts[-1]
+    adapter.lookup_by_id[target.client_order_id] = make_lookup_order(
+        client_order_id=target.client_order_id,
+        status=OrderStatus.OPEN,
+        filled=Decimal("0"),
+    )
+    events_before = await repo.list_events(USER, LEG)
+    result = await _service(repo, adapter).resend(USER, LEG)
+    assert result.code is ResendCode.BLOCKED_ORDER_FOUND
+    assert result.leg.status is LegStatus.NEEDS_REVIEW
+    assert adapter.calls == []
+    events = await repo.list_events(USER, LEG)
+    assert [row.event_type for row in events][-1] == "LookupFound"
+    assert "ResendRequested" not in [row.event_type for row in events[len(events_before) :]]
+    payload = events[-1].payload
+    assert payload["attempt_no"] == target.attempt_no
+    await _folded(repo, result.leg)
+
+
+async def test_pending_after_resent_not_started_is_not_resendable(engine_store) -> None:
+    wrapped = FaultRepo(engine_store.repo)
+    adapter, _stored = await _seed_rejected(wrapped)
+    adapter.placer.error = None
+    adapter.placer.calls.clear()
+    wrapped.busy_on_started = 20
+    first = await _service(wrapped, adapter).resend(USER, LEG)
+    assert first.code is ResendCode.RESENT_NOT_STARTED
+    pending = await wrapped.get_leg(USER, LEG)
+    assert pending.status is LegStatus.PENDING
+    adapter.order.clear()
+    adapter.placer.calls.clear()
+    events = await wrapped.list_events(USER, LEG)
+    second = await _service(wrapped, adapter).resend(USER, LEG)
+    assert second.code is ResendCode.NOT_RESENDABLE
+    assert adapter.order == []
+    assert adapter.calls == []
+    assert await wrapped.get_leg(USER, LEG) == pending
+    assert await wrapped.list_events(USER, LEG) == events
