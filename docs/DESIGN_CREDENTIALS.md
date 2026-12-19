@@ -6,9 +6,14 @@ the pieces named as already in the repository.
 
 ## Plain-language summary
 
-Pluri will hold a trade-only key for each exchange account a user connects.
-That key can place and cancel orders. It must never be able to withdraw
-funds. Pluri never asks for a main wallet key or a recovery phrase.
+Pluri will hold a trade-capable key for each exchange account a user
+connects. On Hyperliquid that key is an API wallet. Official docs, still
+VERIFY, say an API wallet only signs, and a withdrawal needs the user's
+own wallet signature. The precise claim is: the key cannot withdraw to
+another address. It can still trade, and it can still move funds between
+the account's own balances. A stolen trade-capable key can therefore
+bleed the account by trading. That loss can equal the whole account
+balance. Pluri never asks for a main wallet key or a recovery phrase.
 
 Each secret is locked with its own one-time data key. That data key is
 itself locked by a master key that lives in a managed key service, not in
@@ -24,12 +29,14 @@ the key again.
 If the key service is down, Pluri refuses to open a trading session. It
 does not fall back to a weaker store. Read-only market data keeps working.
 
-This design does not yet stop a fully compromised trading worker, a stolen
-key-service login that is allowed to decrypt, or a user who pastes a key
-that can withdraw on a venue where Pluri cannot see that permission.
-Hyperliquid is the first exchange. Its adapter today cannot detect a
-withdrawal permission: it reports that fact as unknown. That conflict with
-the product rule is stated in section 1 and section 8.
+This design does not stop a stolen trade-capable key from trading until
+the user removes the API wallet on the exchange or it expires. Pluri-side
+revoke destroys only Pluri's copy. The design also does not stop a fully
+compromised trading worker, or a deploy of hostile code to that worker.
+Hyperliquid is the first exchange. Its adapter today cannot report
+withdrawal permission: it reports that fact as unknown. Pluri still
+refuses a main-wallet key by deriving the address and checking the
+approved-agent list. That gate is in section 8.
 
 ---
 
@@ -46,20 +53,22 @@ does not silently adapt.
    `None`, and its capabilities set `withdrawal_permission_detectable` to
    false. The comment in the adapter says an agent key cannot withdraw.
    `docs/EXCHANGE_MATRIX.md` still marks "Agent cannot withdraw" as VERIFY.
-   So today Pluri cannot flag a Hyperliquid key that has withdrawal rights.
-   The design therefore: refuse any key whose check returns true; refuse a
-   pasted value that looks like a main-wallet secret when the shape can be
-   checked; for Hyperliquid, require the user to confirm they created an
-   API wallet, and treat "cannot withdraw" as VERIFY until official docs
-   confirm it. Do not pretend the adapter already detects withdrawal.
+   So today Pluri cannot flag a Hyperliquid key by a permission bit.
+   The design therefore uses a real gate, not a user checkbox: derive the
+   address from the pasted private key; REFUSE if it equals the declared
+   master address (that is a main wallet key); require the derived address
+   to appear in the master's approved agents (`extraAgents`, VERIFY).
+   Keep the rule that `withdrawal_permission_detected == true` is refused.
+   Keep the honest statement that Hyperliquid cannot report withdrawal
+   permission. Do not pretend the adapter already detects withdrawal.
 
-2. **Master address is not a signing secret, but it is personal data.**
+2. **Master address is public on-chain metadata, and still personal data.**
    Hyperliquid reads must use the master account address, not the agent
    address (`docs/EXCHANGE_MATRIX.md`). The live-check scripts load that
    address from `apps/api/.env.local`. Customer storage must not reuse that
-   file. The master address is stored as account metadata, never logged,
-   and never sent back to the browser after connect except as a fingerprint
-   or a masked display the lawyer later approves.
+   file. Decision: store the master address as plaintext account metadata
+   so dashboard reads do not depend on the key service. Never log it.
+   Mask it in the UI. The lawyer confirms the display rule.
 
 3. **Current secrets path is operator-only.** `HyperliquidTestnetSecrets`
    reads `.env.local` for the owner's testnet agent key. That path is for
@@ -83,8 +92,8 @@ does not silently adapt.
    granted by default.
 
 7. **No AEAD library is in the API dependencies yet.** `apps/api/pyproject.toml`
-   has no `cryptography` or equivalent package. Adding one needs explicit
-   approval before C1.
+   has no `cryptography` package. Decision: `cryptography`, pinned and
+   hash-locked, is approved for C1. This document does not add it.
 
 8. **Fourth migration.** Three engine migrations already exist under
    `supabase/migrations/`. Credential tables are the planned fourth
@@ -98,8 +107,10 @@ does not silently adapt.
 ### What we protect, in order
 
 1. **User funds.** A stolen Pluri database, log, or backup must not let
-   anyone withdraw, and must not let anyone trade unless they also break
-   the key service and a trading worker.
+   anyone withdraw to another address, and must not let anyone trade
+   unless they also break the key service and a trading worker. A stolen
+   trade-capable key can still trade and can still move funds between the
+   account's own balances. That is the real worst case.
 2. **Keys.** Agent keys, API secrets, and passphrases stay encrypted at
    rest and hidden in memory, logs, errors, and the UI.
 3. **Trading history.** Orders, fills, and positions stay scoped to the
@@ -115,7 +126,9 @@ does not silently adapt.
   so a blob cannot be moved to another account.
 - Let only trading workers decrypt, and only to open a session.
 - Validate a new key against the exchange before storing it.
-- Let the user revoke a key at any time by destroying the wrapped data key.
+- Let the user revoke Pluri's copy at any time by destroying the wrapped
+  data key, and tell the user that the exchange API wallet must also be
+  removed on the venue.
 - Fail closed when the key service is unavailable.
 - Keep the existing rule: secrets never logged, never returned by an API,
   never sent to the frontend, never committed.
@@ -125,10 +138,18 @@ does not silently adapt.
 - A fully compromised trading worker that is allowed to decrypt. That
   process can trade while it holds a live session. Isolation limits the
   blast radius; it does not make a stolen worker harmless.
+- A stolen trade-capable key used to bleed the account by trading
+  (off-market limits filled by an accomplice, wash trades, forced bad
+  fills). Guardrails reduce this; they do not remove it. The loss can
+  equal the whole account balance.
 - A user who is tricked into approving a malicious API wallet on the
   exchange website. Pluri can warn; it cannot stop the user on the venue.
-- Withdrawal detection on a venue that cannot report permissions.
-  Hyperliquid is in this class today.
+- Withdrawal-permission detection on a venue that cannot report
+  permissions. Hyperliquid is in this class today. The approved-agent
+  gate is not a withdrawal-permission read.
+- An attacker who already holds the agent key, after Pluri-side revoke.
+  Only removing the API wallet on the exchange, or expiry, stops that
+  attacker.
 - Nation-state attack on the cloud KMS operator.
 - Malware on the user's own computer that reads the key as they paste it.
 - Perfect memory wiping in Python. See section 7.
@@ -150,9 +171,9 @@ prevents moving a blob onto another account even if an attacker can write
 to a restored copy.
 
 **Residual:** Metadata leaks: which users connected which exchange, key
-status, timestamps, fingerprints, and the master address if it is stored
-as account metadata. That is personal data. An attacker who also has the
-key-service decrypt permission can open every blob.
+status, timestamps, fingerprints, and the master address stored as
+plaintext account metadata. That is personal data. An attacker who also
+has the key-service decrypt permission can open every blob.
 
 ### Stolen Supabase service key
 
@@ -261,16 +282,39 @@ chat or a ticket. Tooling is not a vault.
 
 ### User mistakes
 
-**Stops:** The form asks for a trade-only API wallet or API key. The
-backend validates before encrypting. Error messages never echo the
-paste. If `withdrawal_permission_detected` is true, the key is refused.
-If the paste is a recovery phrase, it is refused.
+**Stops:** The form asks for an API wallet or API key. The backend
+validates before encrypting. Error messages never echo the paste. If
+`withdrawal_permission_detected` is true, the key is refused. If the
+paste is a recovery phrase, it is refused. On Hyperliquid, Pluri derives
+the address from the pasted private key and REFUSES if it equals the
+declared master address. The derived address must appear in the master's
+approved agents. A main-wallet key fails that gate.
 
-**Residual:** On Hyperliquid, withdrawal cannot be detected today. A
-user who pastes a main-wallet key might still pass a shape check if the
-main key has the same shape as an agent key. The UI must say: create an
-API wallet on the exchange; never paste the main wallet key or the
-recovery phrase. Pluri cannot prove the user followed that advice.
+**Residual:** Hyperliquid still cannot report withdrawal permission.
+An approved agent can still trade and can still move funds between the
+account's own balances. The UI must say: create an API wallet on the
+exchange; never paste the main wallet key or the recovery phrase.
+
+### Stolen trade-capable key bleeds the account by trading
+
+**Attack path:** An attacker who holds the agent key, or who controls a
+trading worker, places off-market limit orders that an accomplice fills,
+runs wash trades, or forces bad fills. The key cannot withdraw to
+another address (VERIFY), but it can trade and can move funds between
+the account's own balances (VERIFY).
+
+**Stops:** Envelope encryption stops a database dump from yielding the
+key. Session checks stop one user from using another user's key.
+Guardrails before any send (maximum notional per order and per account,
+maximum distance of a limit price from a reference price, and the
+slippage caps that already exist) limit how bad one order can be.
+Anomaly alerts flag unusual order patterns. Users are told to fund the
+connected account with only what they will trade.
+
+**Residual:** This is the real worst case. A stolen trade-capable key
+can lose up to the whole account balance. Guardrails are required
+before real money. They are not in the engine yet. Whether an agent can
+be limited to one sub-account is VERIFY.
 
 ---
 
@@ -303,7 +347,7 @@ Related account metadata, not inside the secret blob:
 | Field | Stored? | Notes |
 |---|---|---|
 | `account_ref` | Yes | The value engine legs already carry. |
-| `external_account_ref` | Yes | Venue account id, such as the Hyperliquid master address. Personal data. Never logged. |
+| `external_account_ref` | Yes | Venue account id. On Hyperliquid this is the master address, stored as plaintext metadata because it is public on-chain and dashboard reads need it without the key service. Personal data. Never logged. Masked in the UI. |
 | `environment` | Yes | `TESTNET` or later `LIVE`. |
 | `label` | Yes, optional | User nickname. Not a secret. |
 
@@ -319,8 +363,9 @@ validates a schema:
 - Later API-key venues: API key, API secret, and passphrase where the
   venue requires one.
 
-The master address is needed for reads. It may live in account metadata
-so a read path does not have to decrypt. It is still personal data.
+The master address is needed for reads. It lives in plaintext account
+metadata so a read path does not depend on the key service. It is public
+on-chain and still personal data. Never log it. Mask it in the UI.
 
 ### Never stored in plaintext, logs, events, engine tables, errors, or Sentry
 
@@ -362,16 +407,21 @@ Associated data, as bytes, binds:
 - user id
 - account id
 - exchange code
+- environment (`TESTNET` or `LIVE`)
 - credential record id
 - schema version
 - credential version
 
-A ciphertext copied onto another account, user, or version fails to open.
+A ciphertext copied onto another account, user, environment, or version
+fails to open.
 
-Nonce: generated by a cryptographically secure random source, unique for
-each encryption under one data key. Never reuse a nonce with the same
-data key. Store the nonce beside the ciphertext. VERIFY the library's
-required nonce length in the same docs.
+Each data key encrypts exactly one message: one DEK per record version.
+A nonce therefore cannot repeat under a key. Store the nonce beside the
+ciphertext. VERIFY the library's required nonce length in the same docs.
+
+Decision: the public API may wrap only (encrypt / GenerateDataKey-style
+permission; VERIFY the exact IAM actions). The public API can never
+unwrap. Workers can unwrap only.
 
 ### Create
 
@@ -430,7 +480,10 @@ and does not send. A session that does not match the leg is also
    shredding). Ciphertext may remain as a tombstone or be deleted.
 2. Drop any cached session for that account.
 3. Audit revoke.
-4. Open positions stay on the exchange. Pluri can no longer sign. The
+4. Pluri-side revoke destroys only Pluri's copy. An attacker who already
+   holds the key can keep trading until the user removes the API wallet
+   on the exchange or it expires.
+5. Open positions stay on the exchange. Pluri can no longer sign. The
    user must manage those positions on the venue or reconnect a new key.
 
 ### User deletes the Pluri account
@@ -474,11 +527,10 @@ section 14. Do not treat this table as confirmed vendor fact.
 
 ### Recommendation
 
-Use a managed cloud KMS in an EU region, with one customer-managed master
-key used only to wrap data keys. First choice: the KMS of the cloud that
-will host the trading workers, **after** VERIFY of EU region, audit log,
-and IAM. AWS KMS and Google Cloud KMS are the two candidates to check
-first.
+Use AWS KMS in Frankfurt, with one customer-managed master key used only
+to wrap data keys. VERIFY region, IAM, and CloudTrail against the
+official AWS KMS docs before C3. Google Cloud KMS remains the documented
+alternative if AWS fails that VERIFY.
 
 ### Fallback
 
@@ -497,15 +549,31 @@ non-programmer-operated team.
 
 ### Fly.io secrets, explained
 
-Fly.io secrets are acceptable only to hold the credentials needed to
-**call** the key service, for example a cloud role or access key that
-can encrypt and decrypt with the one master key. Those call credentials
-are not the master key. They are still powerful: anyone who steals them
-can ask the key service to unwrap data keys. That is why:
+The master key never lives in Fly.io secrets.
 
-- only the trading worker app or process group receives them;
-- the public API app does not;
-- IAM allows encrypt and decrypt on that one key, not key admin;
+Preferred worker authentication: Fly.io OIDC federation. Fly issues OIDC
+tokens to Machines. AWS trusts the Fly OIDC provider through an IAM role
+whose trust policy is restricted to one org and app. Official docs the
+architect has seen:
+
+- https://fly.io/docs/security/openid-connect/
+- https://fly.io/docs/reference/openid-connect/
+
+The exact trust-policy conditions for the later hand-run check stay
+VERIFY. With OIDC, no long-lived key-service credential is stored as a
+Fly secret.
+
+Google Cloud equivalent: workload identity federation. VERIFY against
+official Google docs.
+
+Long-lived call credentials remain only a fallback, with rotation. If
+that fallback is used, Fly.io secrets may hold only those call
+credentials, never the master key. Those credentials are still powerful.
+Then:
+
+- only the trading worker app or process group receives unwrap rights;
+- the public API app receives wrap-only rights, never unwrap;
+- IAM allows the specific action on that one key, not key admin;
 - rotation of the call credentials is part of incident response.
 
 VERIFY Fly.io secret scoping per process group in the official Fly docs.
@@ -519,17 +587,16 @@ VERIFY Fly.io secret scoping per process group in the official Fly docs.
 Only trading workers. Never the public API process. Never the browser.
 Never a support tool.
 
-Preferred: separate Fly apps, one public API and one trading worker,
-with different key-service credentials. Minimum: separate process groups
-and separate credentials. VERIFY Fly process-group secrets.
+Preferred: separate Fly apps, one public API and one trading worker.
+The worker authenticates to AWS with Fly OIDC, not with a long-lived
+Fly secret. Minimum: separate process groups. VERIFY Fly process-group
+OIDC tokens.
 
-The API process may encrypt a new secret at connect time, or it may hand
-the validated secret to a short-lived encryptor that the API cannot later
-use to decrypt. Prefer: API can call **encrypt/wrap only**; workers can
-call **decrypt/unwrap**. VERIFY whether the chosen KMS can split those
-rights.
+Decision: the API can call **wrap only**. Workers can call **unwrap
+only**. VERIFY the exact AWS KMS IAM actions for encrypt-only versus
+decrypt-only.
 
-Least privilege: encrypt and decrypt on the specific master key. No
+Least privilege: the specific action on the specific master key. No
 create-key, disable-key, or schedule-deletion rights on the worker.
 
 ### One trading process per account
@@ -564,7 +631,30 @@ talks to exchanges and never holds secrets (`docs/ARCHITECTURE.md`).
 
 No query, tool, or log can reveal a secret. Support sees: connected or
 not, fingerprint, status, last used, last error class. If a user lost a
-key, they revoke and paste a new one.
+key, they revoke Pluri's copy and remove the API wallet on the exchange.
+
+---
+
+## Trust boundary of the deploy pipeline and cloud accounts
+
+Whoever can deploy code to the trading worker can decrypt. That is the
+trust boundary.
+
+- Protected `main` with required reviews and required checks already
+  exist. Keep them.
+- Hardware-key 2FA on GitHub, Fly.io, AWS, Supabase, and the domain
+  registrar.
+- No standing production credentials on developer laptops.
+- Deploy tokens with minimum scope and rotation.
+- The KMS key lives in a SEPARATE AWS account from the application
+  account, or at minimum a separate IAM boundary.
+- No shared administrator login.
+- CloudTrail alerts on key policy changes. VERIFY CloudTrail.
+- A written list of who holds which account, and the break-glass path.
+
+Decision: for the closed beta the owner alone holds break-glass with a
+hardware-key-protected recovery account. A second named person is
+required before real customers.
 
 ---
 
@@ -572,8 +662,7 @@ key, they revoke and paste a new one.
 
 - A decrypted secret lives only for the duration of `open()` plus the
   adapter call that needs it. No disk cache. No Redis cache of plaintext.
-- Optional in-process cache: short TTL, one account, wiped on revoke.
-  Default for the first build: no cache; decrypt per session open.
+- Decision: no decrypt cache. Decrypt on every session open.
 - `AdapterSession` already refuses to print secrets. New types must do
   the same: no `repr` or `str` that includes the secret, including in
   tracebacks.
@@ -594,11 +683,15 @@ key, they revoke and paste a new one.
 
 ### User perspective
 
-1. On the exchange, create a trade-only API wallet or API key. Do not
-   paste a main wallet key or a recovery phrase.
+1. On the exchange, create an API wallet or API key. Do not paste a
+   main wallet key or a recovery phrase.
 2. In Pluri, open the connect form and paste the key once.
-3. Pluri checks the key, stores it locked, and shows a fingerprint.
-4. The user can revoke the key at any time.
+3. Pluri checks the key, stores it locked, and shows a fingerprint and
+   the API-wallet expiry.
+4. The user can revoke Pluri's copy at any time. The first line of the
+   revoke UI says: this removes Pluri's copy only. An attacker who
+   already holds the key can keep trading until you remove the API
+   wallet on the exchange or it expires.
 
 ### System
 
@@ -608,23 +701,50 @@ key, they revoke and paste a new one.
 3. Build a temporary `AdapterSession` and call `validate_credentials`.
 4. If `ok` is false, return a fixed error. Never echo the paste.
 5. If `withdrawal_permission_detected` is true, refuse.
-6. If it is `None`, apply the venue rule. For Hyperliquid today, show a
-   clear warning that Pluri cannot see withdrawal rights, and require
-   the user to confirm they created an API wallet. Do not claim the
-   adapter checked withdrawal.
+6. Hyperliquid gate, not a user checkbox:
+   - Derive the address from the pasted private key.
+   - REFUSE if that address equals the declared master address. That
+     paste is a main wallet key.
+   - Require the derived address to appear in the master account's
+     approved agents. The info request is `extraAgents`, which returns
+     name, address and validUntil. VERIFY against the official
+     Hyperliquid info docs.
+   - Record `validUntil`. Show the expiry in the UI. Warn before it
+     expires.
+   - If `validUntil` is absent: fail closed and refuse to store until
+     the official meaning of a missing value is confirmed. VERIFY.
+   - On a later check, "no longer listed or expired" becomes `INVALID`
+     / `AUTH_FAILED`.
+   - Keep the honest statement that Hyperliquid cannot report
+     withdrawal permission.
 7. Check `external_account_ref` matches the declared account.
-8. Enforce one exchange account per platform user
-   (`docs/ARCHITECTURE.md`).
-9. Encrypt and store. Return fingerprint.
+8. A given `(exchange, external account)` can be connected by only ONE
+   Pluri user at a time. A user may connect several accounts. The limit
+   per subscription tier is an open question.
+   `docs/ARCHITECTURE.md` says: "A given exchange account can be
+   connected to only one platform user at a time." That sentence is
+   about one venue account and one Pluri user. It does not say a user
+   may connect only one account. The product connects many accounts per
+   user.
+9. Encrypt and store. Return fingerprint and expiry.
 
 ### What the UI says
 
-- Pluri asks only for a trade-only key.
+- Pluri asks only for an API wallet or API key.
 - Pluri never asks for a recovery phrase.
 - Pluri will refuse a key that the exchange reports as able to withdraw.
-- On Hyperliquid, Pluri cannot currently see withdrawal rights; the user
-  must create an API wallet on the exchange. VERIFY the official
-  Hyperliquid statement that API wallets cannot withdraw.
+- On Hyperliquid, Pluri cannot currently see withdrawal rights.
+- Precise Hyperliquid wording, VERIFY the official pages: API wallets
+  only sign; the withdrawal flow needs the user's own wallet signature;
+  an agent can sign an "agent send asset" action but the destination
+  must equal the source address; an agent can also sign some other
+  actions, for example staking deposits. The full list of
+  agent-signable actions is VERIFY and is not filled in here, because
+  the official exchange-endpoint pages were not read in this revision.
+- Say: the key cannot withdraw to another address. It can still move
+  funds between the account's own balances and can trade.
+- Show the API-wallet expiry. Warn before it expires.
+- Fund the connected account with only what you will trade.
 
 ### Error messages
 
@@ -635,9 +755,14 @@ include the agent address, the key, or a raw reply.
 
 ### Revoke
 
-The user deletes the key. Pluri shreds the wrapped data key. Status
-becomes `REVOKED`. The fingerprint may remain so the user can see that a
-key was removed.
+The first UI line: Pluri-side revoke destroys only Pluri's copy. An
+attacker who already holds the key can keep trading until you remove
+the API wallet on the exchange or it expires.
+
+Then: open the exchange, remove that API wallet, confirm it is gone.
+Pluri shreds the wrapped data key. Status becomes `REVOKED`. The
+fingerprint may remain so the user can see that a key was removed.
+Remind the user to close positions after revoke.
 
 ### Open positions and engine legs
 
@@ -672,8 +797,7 @@ Record who, what, when for:
 - revoke
 - master-key re-wrap
 
-Never the secret, never the master address in the clear if the lawyer
-says to mask it, never a raw venue reply.
+Never the secret, never the master address, never a raw venue reply.
 
 The table is append-only: no update, no delete, no cascade. Same idea as
 `engine_events`.
@@ -685,6 +809,9 @@ The table is append-only: no update, no delete, no cascade. Same idea as
 - Repeated `AuthFailed` on one account.
 - Key-service permission denied or key disabled.
 - Spike in credential-endpoint failures.
+- Unusual order pattern: off-market limits, wash-like fills, or a
+  sudden drain of account equity.
+- CloudTrail alert on KMS key policy changes. VERIFY.
 
 ### Key-service audit logs
 
@@ -699,24 +826,28 @@ audit product and retention.
    password / service key, snapshot evidence.
 2. Ciphertext alone is not enough to trade. Still treat metadata as
    leaked personal data.
-3. If the key-service call credentials may also have leaked, rotate
-   those and consider re-wrapping.
+3. If OIDC trust or fallback call credentials may also have leaked,
+   rotate those and consider re-wrapping.
 4. Tell users if personal data left the system. Lawyer decides the
    notice.
 
 **Suspected key-service credential leak**
 
-1. Owner, immediately: disable the leaked call credentials, revoke
-   decrypt IAM, pause trading workers.
+1. Owner, immediately: if OIDC is in use, tighten or disable the IAM
+   trust policy. If fallback call credentials leaked, disable those.
+   Pause trading workers.
 2. Rotate master key version and re-wrap if unwrap may have happened.
 3. If unwrap is confirmed, treat every active key as stolen: revoke all
-   credentials, tell users to revoke API wallets on the exchange.
-4. Users must reconnect.
+   Pluri copies, and tell each user to remove the API wallet on the
+   exchange. Pluri-side revoke alone does not stop an attacker who
+   already holds the key.
+4. Users must reconnect after the venue wallet is removed.
 
 **User reports unauthorized trades**
 
-1. Owner, immediately: revoke that user's Pluri credential, tell the
-   user to revoke the API wallet on the exchange.
+1. Owner, immediately: tell the user to remove the API wallet on the
+   exchange first. Then revoke that user's Pluri credential. Pluri-side
+   revoke destroys only Pluri's copy.
 2. Read engine legs and venue history. Do not decrypt "to investigate"
    unless a written break-glass step is approved.
 3. Check audit log for session opens.
@@ -727,7 +858,7 @@ audit product and retention.
    lockfile.
 2. If a trading worker ran the bad package, follow the key-service leak
    path.
-3. Rotate call credentials and re-wrap.
+3. Rotate OIDC trust or fallback call credentials and re-wrap.
 
 How fast: trading pause first, user notice after facts are known, lawyer
 involved before any public statement.
@@ -740,18 +871,19 @@ involved before any public statement.
   encryption and region.
 - A restored backup exposes ciphertext and metadata, not usable keys,
   unless the key service is also available to the restorer.
-- Restore must not resurrect revoked keys. Either re-apply the audit
-  log of revocations after restore, or store wrapped keys in a system
-  whose restore is tied to current shreds. This needs a written restore
-  drill.
+- Restore must not resurrect revoked keys. This is a requirement of C2
+  and C6: after any restore, re-apply revocations from a record kept
+  outside the restored database, for example the append-only audit
+  shipped to a second store. A restore drill and a test are required.
 - If the master key is lost or the key-service account is locked, every
   credential is crypto-shredded in practice. Users must reconnect. There
   is no back door.
 - Avoid a single point of failure without weakening security: keep the
   master key in the KMS with the vendor's durability, VERIFY multi-region
-  or replica options, and keep an offline break-glass process that still
-  requires two people or two factors. Do not export the master key into
-  a file "for safety".
+  or replica options. Closed-beta break-glass is the owner alone, with a
+  hardware-key-protected recovery account. A second named person is
+  required before real customers. Do not export the master key into a
+  file "for safety".
 - EU / GDPR: credentials, master addresses, and trading history are
   personal data. Users have deletion rights. VERIFY with the lawyer what
   must be deleted, what may be kept for fraud or accounting, and where
@@ -809,13 +941,16 @@ Constraints:
 - Status transitions: `ACTIVE` -> `ROTATING` -> `ACTIVE`; `ACTIVE` ->
   `REVOKED`; `ACTIVE` -> `INVALID`. No path back from `REVOKED`.
 - One `ACTIVE` credential per account.
+- Unique `(exchange_code, external_account_ref)` among connected
+  accounts, so one venue account belongs to only one Pluri user at a
+  time. A user may have several account rows.
 - Audit rows cannot be updated or deleted.
 
 Sketch:
 
 | Table | Key | Notes |
 |---|---|---|
-| exchange_accounts | account_id | Unique `(user_id, account_ref)` |
+| exchange_accounts | account_id | Unique `(user_id, account_ref)`; unique `(exchange_code, external_account_ref)` |
 | exchange_credentials | id | Unique active row per account_id |
 | credential_audit | id | Append-only |
 
@@ -838,6 +973,8 @@ Sketch:
 - A real key-service check is hand-run by the owner, like the live
   testnet check: throwaway test key, never production, never pasted into
   chat, dry run by default.
+- Restore drill: restore a backup, re-apply revocations from the
+  external audit copy, and prove a revoked key cannot open a session.
 
 ---
 
@@ -846,40 +983,57 @@ Sketch:
 Each item is security-critical. Trading-critical where it can open a
 session. Review before merge. No real money until the last gate.
 
+Decision: `cryptography`, pinned and hash-locked, is approved for C1.
+The KMS SDK choice (boto3 versus a smaller client) is decided in C3
+with the smallest dependency footprint. VERIFY.
+
 | Task | What it proves | Review |
 |---|---|---|
+| C0.5 Independent review of this document | The brief is reviewed before C1 starts | Security-critical gate |
 | C1 Pure crypto, fake key service, tests | AEAD, AAD binding, tamper, fake wrap/unwrap | Security-critical |
-| C2 Migration and store | Tables, RLS, shred, append-only audit | Security-critical |
-| C3 Real key-service adapter behind a flag, hand-run check | Wrap/unwrap against the chosen KMS with a throwaway key | Security-critical |
+| C2 Migration and store | Tables, RLS, shred, append-only audit, restore re-applies revocations | Security-critical |
+| C3 Real key-service adapter behind a flag, hand-run check | Wrap/unwrap against AWS KMS with a throwaway key; OIDC trust policy | Security-critical |
 | C4 Session provider | Legs open a session without the executor seeing a secret; mismatch refused | Trading-critical and security-critical |
-| C5 Write-only API endpoint with validation | Paste once, fingerprint only, rate limit, no echo | Security-critical |
-| C6 Audit log and alerts | Who/what/when, no secrets, anomaly signals | Security-critical |
+| G1 Order guardrails | Max notional and price band inside the OPEN PreflightChecker, before any send | Trading-critical |
+| C5 Write-only API endpoint with validation | Paste once, fingerprint only, rate limit, no echo; G1 must already exist before this endpoint goes live | Security-critical |
+| C6 Audit log and alerts | Who/what/when, no secrets, anomaly signals, restore drill | Security-critical |
+
+G1 belongs with the real PreflightChecker for OPEN orders. It is
+required before real money.
 
 Before real money:
 
+- C0.5 review of this document, before C1.
 - Independent security review using this document as the brief.
 - Penetration test of the credentials endpoint.
-- Key-compromise drill: leak simulation, revoke, user notice.
+- Key-compromise drill: leak simulation, venue wallet removal, user
+  notice.
 - Lawyer review of GDPR, deletion, and subprocessors.
-- Confirm Hyperliquid API wallets cannot withdraw, from official docs.
+- Confirm from official Hyperliquid docs: API wallets cannot withdraw
+  to another address; list every agent-signable action.
 
 ---
 
 ## 14. Open questions and VERIFY list
 
+### User decisions recorded
+
+1. AWS KMS in Frankfurt first. VERIFY region, IAM, and CloudTrail.
+2. The public API may wrap only. Workers may unwrap only.
+3. Master address is plaintext account metadata, never logged, masked
+   in the UI. The lawyer confirms.
+4. After revoke, remind the user to close positions on the exchange.
+5. No decrypt cache.
+6. Closed beta: the owner alone holds break-glass with a
+   hardware-key-protected recovery account. A second named person is
+   required before real customers.
+7. Testnet-only customer keys until mainnet is approved.
+
 ### Open questions for the user
 
-1. Which managed KMS should be checked first: AWS or Google Cloud?
-2. May the public API process wrap a new key, or must wrap also happen
-   only on a worker?
-3. Should the master address be stored as account metadata so reads do
-   not decrypt, knowing it is personal data?
-4. After revoke, should Pluri try to remind the user to close positions
-   on the exchange website?
-5. Is a short in-process decrypt cache acceptable, or decrypt on every
-   session open?
-6. Who is the second person for break-glass key-service admin, if any?
-7. Testnet-only customer keys until mainnet is approved?
+1. What is the maximum number of connected accounts per subscription
+   tier?
+2. Can a Hyperliquid agent be limited to one sub-account? VERIFY.
 
 ### Open questions for the lawyer
 
@@ -890,22 +1044,30 @@ Before real money:
 3. Which subprocessors and regions are allowed?
 4. What notice is required after a database leak of ciphertext only?
 5. May support staff see fingerprints and master-address masks?
+6. Confirm that storing the public master address as plaintext account
+   metadata is acceptable, with UI masking.
 
 ### VERIFY list
 
 Confirm each item in the official docs before treating it as fact.
 
-1. Hyperliquid: API / agent wallets cannot withdraw.
-   Official Hyperliquid documentation.
-2. Hyperliquid: `extraAgents` request and `validUntil` meaning.
+1. Hyperliquid: API wallets only sign; withdrawal needs the user's own
+   wallet signature; an agent cannot withdraw to another address.
+   Official Hyperliquid docs, exact pages VERIFY.
+   https://hyperliquid.gitbook.io/hyperliquid-docs
+2. Hyperliquid: `extraAgents` request and `validUntil` meaning, and
+   what happens if `validUntil` is absent.
    Official Hyperliquid info docs. Already marked VERIFY in the matrix.
+   https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint
 3. Hyperliquid adapter: `withdrawal_permission_detectable` stays false
    unless the venue adds a permission read.
 4. AES-256-GCM API, nonce length, and tag handling.
    https://cryptography.io/en/latest/hazmat/primitives/aead/
-5. Whether `cryptography` may be added as a dependency.
-6. AWS KMS: EU regions, CloudTrail, key policy, generate-data-key,
-   re-encrypt / re-wrap, cost, latency.
+5. Pin and hash-lock `cryptography` in C1. The approval itself is
+   recorded above.
+6. AWS KMS: Frankfurt region, CloudTrail, key policy, generate-data-key,
+   re-encrypt / re-wrap, cost, latency, and the exact IAM actions for
+   encrypt-only versus decrypt-only.
    https://docs.aws.amazon.com/kms/
 7. Google Cloud KMS: EU regions, audit logs, IAM, data-key helpers,
    cost, latency.
@@ -925,3 +1087,16 @@ Confirm each item in the official docs before treating it as fact.
 15. GDPR subprocessors for Fly, Supabase, Redis host, Sentry, and the
     chosen KMS.
 16. Python / host limits on disabling swap and crash dumps on Fly.
+17. Hyperliquid: an agent can sign "agent send asset" only when the
+    destination equals the source address.
+    https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint
+18. Hyperliquid: the full list of actions an agent can sign, including
+    staking deposits and any balance-moving action.
+    Same exchange-endpoint docs.
+19. Hyperliquid: whether an agent can be limited to one sub-account.
+20. Fly.io OIDC: exact IAM trust-policy conditions for one org and app.
+    https://fly.io/docs/security/openid-connect/
+    https://fly.io/docs/reference/openid-connect/
+21. Google Cloud workload identity federation, if AWS is not used.
+    Official Google Cloud docs.
+22. KMS SDK choice in C3: boto3 versus a smaller client.
