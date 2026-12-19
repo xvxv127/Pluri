@@ -343,12 +343,14 @@ async def test_simulated_stage4_prints_redacted_fake_rejection() -> None:
     finally:
         await runtime.close()
     text = "\n".join(str(item) for item in lines)
-    assert "SIMULATED" in text
-    assert "ExchangeRejected" in text
-    assert "<redacted>" in text
+    block = _paste_block(text)
+    assert "SIMULATED" in block
+    assert "ExchangeRejected" in block
+    assert "stage 4a exchange_text" in block
+    assert "stage 4a exchange_code" in block
+    assert "<redacted>" in block
     assert "0x" + ("ab" * 20) not in text
-    assert "exchange_text" in text
-    assert "oid <redacted>" in text
+    assert "oid <redacted>" in block
     assert code == 0, text
 
 
@@ -363,6 +365,15 @@ async def _run_simulated(
         argv.append("--allow-orders")
     code = await module.run_check(argv, output=lines.append, runtime=runtime)
     return code, "\n".join(str(item) for item in lines)
+
+
+def _paste_block(text: str) -> str:
+    lines = text.splitlines()
+    assert lines[0] == "PASTE"
+    assert lines[-1] == "END PASTE"
+    assert lines.count("PASTE") == 1
+    assert lines.count("END PASTE") == 1
+    return "\n".join(lines[1:-1])
 
 
 @pytest.mark.asyncio
@@ -505,6 +516,7 @@ async def test_simulated_stage_output_contains_no_secrets_or_venue_ids() -> None
         for stage in ("1", "2", "3"):
             code, text = await _run_simulated(module, runtime, stage)
             assert code == 0, text
+            _paste_block(text)
             texts.append(text)
         rejecting = _RejectingVenue(venue)
         runtime.adapter = HyperliquidAdapter(
@@ -519,6 +531,7 @@ async def test_simulated_stage_output_contains_no_secrets_or_venue_ids() -> None
         runtime.info = rejecting
         code, text = await _run_simulated(module, runtime, "4")
         assert code == 0, text
+        _paste_block(text)
         texts.append(text)
     finally:
         await runtime.close()
@@ -529,3 +542,89 @@ async def test_simulated_stage_output_contains_no_secrets_or_venue_ids() -> None
     for oid in venue.orders:
         assert str(oid) not in combined
     assert "88001122" not in combined
+
+
+@pytest.mark.asyncio
+async def test_drop_reply_stage2_manual_check_is_inside_paste_block() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.arm("drop_reply")
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "2")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "MANUAL CHECK NEEDED" in block
+    assert "STAGE FAIL" in block
+
+
+@pytest.mark.asyncio
+async def test_unexpected_runtime_error_is_inside_paste_block() -> None:
+    module = _script()
+    address = "0x" + ("ab" * 20)
+    number = "123456789"
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+
+    async def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError(f"wallet {address} order {number}")
+
+    runtime.adapter.list_instruments = boom
+    try:
+        code, text = await _run_simulated(module, runtime, "1")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "FAIL unexpected RuntimeError" in block
+    assert address not in block
+    assert number not in block
+
+
+@pytest.mark.asyncio
+async def test_stage2_refuse_line_is_inside_paste_block() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue._store("BTC", 0, True, Decimal("0.001"), Decimal("100"), "Gtc", False, None)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "2")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "stage 2 refused" in block
+
+
+@pytest.mark.asyncio
+async def test_run_output_is_only_the_paste_block() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        for stage in ("1", "2", "3"):
+            code, text = await _run_simulated(module, runtime, stage)
+            assert code == 0, text
+            _paste_block(text)
+        rejecting = _RejectingVenue(venue)
+        runtime.adapter = HyperliquidAdapter(
+            HyperliquidNetwork.TESTNET,
+            _MASTER,
+            rejecting,
+            exchange_client=rejecting,
+            nonce_manager=NonceManager(clock=clock),
+            skew_guard=ClockSkewGuard(runtime.probe, clock),
+            ms_clock=clock,
+        )
+        runtime.info = rejecting
+        code, text = await _run_simulated(module, runtime, "4")
+        assert code == 0, text
+        _paste_block(text)
+    finally:
+        await runtime.close()

@@ -53,13 +53,20 @@ Stage 4, expected rejections:
 
 ## What to paste back
 
-After each stage, paste only the `PASTE` ... `END PASTE` block. That block
-has no key, no address, and no order id.
+The script prints one `PASTE` ... `END PASTE` block. Paste that whole block
+and nothing else. That block has no key, no address, and no order id.
 
 ## If you see MANUAL CHECK NEEDED
 
 Stop. Do not run the next stage. Do not retry the script. Tell me that the
 line appeared and paste the `PASTE` block only.
+
+If a line says `MANUAL CHECK NEEDED` because an order may be open: do not
+run any other stage. Run stage 1 (it prints the count of open orders and
+positions) and paste its block. To remove a leftover testnet order or
+position, use the Hyperliquid testnet web app with the same wallet
+(Open Orders, Cancel), or tell me and I will give you a small safe cleanup
+script. Never trade on mainnet for this.
 
 ## Stage order
 

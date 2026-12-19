@@ -137,7 +137,6 @@ class CheckRuntime:
 @dataclass
 class CheckLog:
     lines: list[str] = field(default_factory=list)
-    paste: list[str] = field(default_factory=list)
     failed: bool = False
 
     def emit(self, text: object) -> None:
@@ -147,7 +146,6 @@ class CheckLog:
         word = "PASS" if ok else "FAIL"
         suffix = f" {detail}" if detail else ""
         self.emit(f"{word} {name}{suffix}")
-        self.paste.append(f"{name}: {word}{suffix}")
         if not ok:
             self.failed = True
         return ok
@@ -785,21 +783,13 @@ async def _flatten_stage3(
 
 def _print_rejection(log: CheckLog, label: str, error: BaseException) -> None:
     log.emit(f"{label} exception {type(error).__name__}")
-    log.paste.append(f"{label} exception: {type(error).__name__}")
     if not isinstance(error, TradingError):
         return
     message = redact_exchange_text(error.message)
     log.emit(f"{label} message {message}")
-    log.paste.append(f"{label} message: {message}")
     if isinstance(error, ExchangeRejected):
         log.emit(f"{label} exchange_text {redact_exchange_text(error.exchange_text)}")
         log.emit(f"{label} exchange_code {redact_exchange_text(error.exchange_code)}")
-        log.paste.append(
-            f"{label} exchange_text: {redact_exchange_text(error.exchange_text)}"
-        )
-        log.paste.append(
-            f"{label} exchange_code: {redact_exchange_text(error.exchange_code)}"
-        )
 
 
 def _handle_stage4_place_error(
@@ -898,7 +888,7 @@ def _print_paste(log: CheckLog, stage: int, output: Output, simulated: bool) -> 
     if simulated:
         output("SIMULATED")
     output(f"stage {stage}")
-    for line in log.paste:
+    for line in log.lines:
         output(line)
     output("STAGE PASS" if not log.failed else "STAGE FAIL")
     output("END PASTE")
@@ -929,9 +919,6 @@ async def run_check(
         loaded = _load_settings(emit) if settings is None else settings
         runtime = await build_live_runtime(loaded)
     log = CheckLog()
-    if runtime.simulated:
-        emit("SIMULATED")
-        log.paste.append("SIMULATED")
     run_id = uuid4() if request_id is None else request_id
     try:
         try:
@@ -951,8 +938,6 @@ async def run_check(
     finally:
         if owned:
             await runtime.close()
-    for line in log.lines:
-        emit(line)
     _print_paste(log, args.stage, emit, runtime.simulated)
     return 1 if log.failed else 0
 
