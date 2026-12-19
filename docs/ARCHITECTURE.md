@@ -161,7 +161,23 @@ Re-send is explicit. `ResendService.resend` is the only path that may start anot
 
 Logs carry the leg id and result code, plus error class names.
 
-The executor does not yet track fills for resting orders, close, cancel, or set leverage.
+Fill tracking polls resting orders. `FillTracker.run_once` lists legs whose status is OPEN or PARTIALLY_FILLED and whose last attempt is PLACED, through `list_open_legs_for_tracking`. It never sends, cancels, or places. The lookup port can only look up by client order id. A leg is not polled again sooner than `min_interval_s` (10). Eligible legs are ordered by last poll time, longest ago first, then leg id. At most `max_legs_per_run` (20) are looked up. A FOUND_UNMAPPED result starts `unmapped_cooldown_s` (300).
+
+| Lookup | Rule | Result |
+|---|---|---|
+| Session cannot open | no write | PROVIDER_UNAVAILABLE |
+| Error, timeout, or RateLimited | no write; RateLimited stops further lookups in this run | LOOKUP_FAILED, then DEFERRED_RATE_LIMIT |
+| None | no write. None is never cancelled | NOT_FOUND_NO_ACTION |
+| OPEN or PARTIALLY_FILLED, same fill | no write | UNCHANGED |
+| OPEN or PARTIALLY_FILLED, higher fill | FillUpdate | FILL_RECORDED |
+| FILLED | FillUpdate to the full quantity | FILL_RECORDED |
+| CANCELLED or EXPIRED | CancelConfirmed; a cancelled partial fill stays a fill. If the reported fill is higher, FillUpdate first | CANCEL_RECORDED |
+| Fill decrease or over-fill | FillUpdate; the machine moves the leg to NEEDS_REVIEW | NEEDS_REVIEW_RECORDED |
+| REJECTED, UNKNOWN, or any reply the classifier cannot map | no write | FOUND_UNMAPPED |
+
+A None lookup after `stale_after_s` (86400) is added to the report's stale list only. The leg is not closed. Before a write the tracker re-reads the leg; a changed sequence or status is CONFLICT. Writes are shielded and retried on StorageBusy. Exhausted retries are WRITE_FAILED. Hyperliquid lookup weight is 22 (userAbstraction 20 + orderStatus 2). VERIFY. Logs carry the leg id, result code, and error class names.
+
+The executor does not yet close, cancel, or set leverage.
 
 Executor safety argument: a crash before AttemptStarted leaves the leg PENDING and nothing was sent. A crash after that commit and before the adapter call leaves SENDING with the attempt; a later execute_action does not send again. A crash inside the adapter call, or after the adapter returned and before the outcome commit, also leaves SENDING; recovery finds it through `list_open_attempts_for_recovery`. A crash after the outcome commit leaves the recorded terminal or UNCLEAR state. The adapter is never called twice for the same attempt.
 
