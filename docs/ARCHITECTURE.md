@@ -243,7 +243,7 @@ A given exchange account can be connected to only one platform user at a time.
 
 - Trade-only credentials; never request or store withdrawal permission; refuse keys that have it where detectable.
 - Secrets never logged, never returned by an API, never sent to the frontend, never committed.
-- Envelope encryption with KMS and key versions for rotation.
+- Envelope encryption with KMS and key versions for rotation. Design: `docs/DESIGN_CREDENTIALS.md`.
 - Every query scoped by user; account ownership verified on every trading call; cross-tenant tests are automated.
 - Short-lived JWTs; step-up 2FA for connecting accounts and for close-all.
 - Rate limiting, strict CORS and CSP, dependency and secret scanning, separate dev, staging and production environments.
