@@ -1,10 +1,10 @@
 import asyncio
 import copy
-from decimal import Decimal
 from uuid import UUID
 
 from pluri_api.domain.enums import RequestType
-from pluri_api.engine.enums import AttemptState, LegStatus
+from pluri_api.engine.enums import AttemptState
+from pluri_api.engine.freshness import is_fresh_leg
 from pluri_api.engine.machine import apply
 from pluri_api.engine.models import Action, EngineEvent, Leg
 from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt
@@ -97,7 +97,7 @@ class InMemoryEngineRepository:
                     raise RequestIdConflict("request_id was reused with a different fingerprint")
                 return _copy_record(existing), self._action_from_store(key), False
             for leg in action.legs:
-                if not _is_fresh(leg):
+                if not is_fresh_leg(leg):
                     raise InvalidNewAction("create_action requires a fresh PENDING leg")
             for leg in action.legs:
                 if leg.leg_id in self._legs:
@@ -205,16 +205,6 @@ class InMemoryEngineRepository:
             if item.sequence == sequence:
                 return item
         return None
-
-
-def _is_fresh(leg: Leg) -> bool:
-    return (
-        leg.status is LegStatus.PENDING
-        and leg.attempts == ()
-        and leg.filled_quantity == Decimal("0")
-        and leg.version == 0
-        and leg.last_sequence == 0
-    )
 
 
 def _copy_leg(leg: Leg) -> Leg:

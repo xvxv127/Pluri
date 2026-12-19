@@ -3,58 +3,18 @@
 from __future__ import annotations
 
 import json
-import os
-from collections.abc import Iterator
-from pathlib import Path
-from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
 
 import pytest
-
-_URL = os.environ.get("PLURI_TEST_DATABASE_URL")
-_MIGRATION_HEADER = "-- Engine storage schema."
-
-
-def _migrations_dir() -> Path:
-    """Find supabase/migrations by walking up from this test file."""
-    start = Path(__file__).resolve()
-    tried: list[str] = []
-    for folder in (start.parent, *start.parents):
-        candidate = folder / "supabase" / "migrations"
-        tried.append(str(candidate))
-        if candidate.is_dir():
-            return candidate
-    raise AssertionError(
-        "supabase/migrations was not found. Tried: " + "; ".join(tried)
-    )
-
-
-def _engine_schema_files() -> list[Path]:
-    return sorted(_migrations_dir().glob("*_engine_schema.sql"))
-
-
-def _migration_sql() -> str:
-    files = _engine_schema_files()
-    assert len(files) == 1, "exactly one engine schema migration is required"
-    # Read as UTF-8 text. Path handles Windows and Linux separators.
-    # Newlines are left as stored; Postgres accepts LF and CRLF.
-    return files[0].read_text(encoding="utf-8")
-
-
-def _psycopg():
-    return pytest.importorskip("psycopg")
-
-
-def _sql():
-    _psycopg()
-    from psycopg import sql
-
-    return sql
-
-
-def _url_for_database(url: str, database: str) -> str:
-    parsed = urlparse(url)
-    return urlunparse(parsed._replace(path="/" + database))
+from tests.engine.postgres_db import TEST_DATABASE_URL as _URL
+from tests.engine.postgres_db import db as db
+from tests.engine.postgres_db import engine_schema_files as _engine_schema_files
+from tests.engine.postgres_db import migrated_database_url as migrated_database_url
+from tests.engine.postgres_db import migration_header as _migration_header
+from tests.engine.postgres_db import migration_sql as _migration_sql
+from tests.engine.postgres_db import psycopg_module as _psycopg
+from tests.engine.postgres_db import sql_module as _sql
+from tests.engine.postgres_db import url_for_database as _url_for_database
 
 
 def test_migration_locator_finds_one_engine_schema_file() -> None:
@@ -62,36 +22,7 @@ def test_migration_locator_finds_one_engine_schema_file() -> None:
     assert len(files) == 1, "exactly one engine schema migration is required"
     text = files[0].read_text(encoding="utf-8")
     assert text.strip() != ""
-    assert text.startswith(_MIGRATION_HEADER)
-
-
-@pytest.fixture
-def db() -> Iterator[object]:
-    if not _URL:
-        pytest.skip(
-            "PLURI_TEST_DATABASE_URL is not set; schema tests need the CI throwaway Postgres"
-        )
-    psycopg = _psycopg()
-    sql = _sql()
-    database = "engine_test_" + uuid4().hex
-    admin = psycopg.connect(_URL, autocommit=True)
-    conn = None
-    try:
-        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
-        conn = psycopg.connect(_url_for_database(_URL, database))
-        # No parameters: psycopg then sends the file as-is, including '%' and '?'.
-        conn.execute(_migration_sql())
-        conn.commit()
-        yield conn
-    finally:
-        if conn is not None:
-            conn.close()
-        admin.execute(
-            sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(
-                sql.Identifier(database)
-            )
-        )
-        admin.close()
+    assert text.startswith(_migration_header())
 
 
 def _ids() -> tuple[str, str, str]:
@@ -146,6 +77,7 @@ def _insert_leg(
     version: int = 0,
     last_sequence: int = 0,
     last_attempt_state: str | None = None,
+    position: int = 0,
     leg: str | None = None,
     initial_leg: str | None = None,
 ) -> None:
@@ -161,10 +93,10 @@ def _insert_leg(
         """
         INSERT INTO engine_legs (
             leg_id, user_id, request_id, account_ref, exchange_code,
-            status, version, last_sequence, last_attempt_state, leg, initial_leg
+            status, version, last_sequence, last_attempt_state, position, leg, initial_leg
         ) VALUES (
             %s, %s, %s, 'acct-1', 'hyperliquid',
-            %s, %s, %s, %s, %s::jsonb, %s::jsonb
+            %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb
         )
         """,
         (
@@ -175,6 +107,7 @@ def _insert_leg(
             version,
             last_sequence,
             last_attempt_state,
+            position,
             payload,
             initial_leg or payload,
         ),
@@ -719,6 +652,42 @@ def test_non_fresh_leg_insert_is_rejected(db, kwargs: dict[str, object]) -> None
             ),
             leg=payload,
             initial_leg=initial,
+        )
+        db.commit()
+    db.rollback()
+
+
+def test_duplicate_leg_position_is_rejected(db) -> None:
+    psycopg = _psycopg()
+    user_id, request_id, _leg_id = _seed(db)
+    with pytest.raises(psycopg.Error):
+        _insert_leg(db, user_id, request_id, str(uuid4()), position=0)
+        db.commit()
+    db.rollback()
+
+
+def test_negative_leg_position_is_rejected(db) -> None:
+    psycopg = _psycopg()
+    user_id, request_id, _leg_id = _ids()
+    _insert_action(db, user_id, request_id)
+    db.commit()
+    with pytest.raises(psycopg.Error):
+        _insert_leg(db, user_id, request_id, str(uuid4()), position=-1)
+        db.commit()
+    db.rollback()
+
+
+def test_leg_position_cannot_be_updated(db) -> None:
+    psycopg = _psycopg()
+    _user_id, _request_id, leg_id = _seed(db)
+    with pytest.raises(psycopg.Error, match="immutable"):
+        db.execute(
+            """
+            UPDATE engine_legs
+            SET position = 1, version = 1, last_sequence = 1
+            WHERE leg_id = %s
+            """,
+            (leg_id,),
         )
         db.commit()
     db.rollback()

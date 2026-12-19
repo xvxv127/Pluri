@@ -37,6 +37,18 @@ class LegIdConflict(TradingError):
     code = "leg_id_conflict"
 
 
+class StorageBusy(TradingError):
+    """The store timed out waiting for a lock or a statement. The caller may retry."""
+
+    code = "storage_busy"
+
+
+class StorageIntegrityError(TradingError):
+    """The store rejected a write or could not rebuild a stored row."""
+
+    code = "storage_integrity_error"
+
+
 class EngineRepository(Protocol):
     """Storage boundary for engine actions, legs and events.
 

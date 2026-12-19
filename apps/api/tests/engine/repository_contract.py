@@ -1,6 +1,7 @@
 """Shared engine-repository contract. Importable by any implementation."""
 
 import asyncio
+from collections.abc import Callable
 from decimal import Decimal
 
 import pytest
@@ -53,6 +54,22 @@ FINGERPRINT = "fp-1"
 NOW = 1_000
 OTHER_REQUEST_ID = REQUEST_ID.__class__("44444444-4444-4444-4444-444444444444")
 UNKNOWN_LEG_ID = REQUEST_ID.__class__("55555555-5555-5555-5555-555555555555")
+
+
+class RepositoryHarness:
+    """One repository plus restart() over the same committed storage."""
+
+    def __init__(
+        self,
+        repository: EngineRepository,
+        restart: Callable[[], EngineRepository],
+    ) -> None:
+        self.repository = repository
+        self._restart = restart
+
+    def restart(self) -> EngineRepository:
+        self.repository = self._restart()
+        return self.repository
 
 
 def _action(*legs) -> Action:
