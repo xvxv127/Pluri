@@ -53,6 +53,14 @@ class PlacementLedger:
     def get(self, account_ref: str, client_order_id: str) -> LedgerEntry | None:
         return self._entries.get((account_ref, client_order_id))
 
+    def has_unresolved(self, account_ref: str) -> bool:
+        """True when this account still has a SENDING or UNRESOLVED placement."""
+        open_states = {LedgerState.SENDING, LedgerState.UNRESOLVED}
+        return any(
+            key[0] == account_ref and entry.state in open_states
+            for key, entry in self._entries.items()
+        )
+
     def reserve(
         self, account_ref: str, client_order_id: str, fingerprint: Fingerprint
     ) -> LedgerEntry:

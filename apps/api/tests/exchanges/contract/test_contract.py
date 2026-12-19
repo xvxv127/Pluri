@@ -617,14 +617,24 @@ async def test_public_methods_raise_only_trading_errors(
     if kind not in injector.supported_kinds(operation):
         pytest.skip(f"{operation} does not support fault kind {kind}")
     adapter, session, instrument = _ready(harness)
+    if operation == "cancel_all":
+        near, _farther = _resting_buy_prices(instrument, MID)
+        await adapter.place_order(session, _limit(harness, instrument, "fault-all", near))
     _arm(injector, operation, kind)
     if kind == "TIMEOUT_BEFORE_SEND":
         with pytest.raises((UnknownOutcome, ExchangeDown)):
             await _call(harness, adapter, session, instrument, operation)
         return
+    if operation == "cancel_all" and kind == "REJECT":
+        try:
+            result = await adapter.cancel_all(session, instrument)
+        except ExchangeRejected:
+            return
+        assert isinstance(result, CancelAllResult)
+        assert result.items
+        assert all(item.outcome is CancelOutcome.REJECTED for item in result.items)
+        return
     if operation == "cancel_all" and kind == "TIMEOUT_AFTER_SEND":
-        near, _farther = _resting_buy_prices(instrument, MID)
-        await adapter.place_order(session, _limit(harness, instrument, "unclear-all", near))
         result = await adapter.cancel_all(session, instrument)
         assert isinstance(result, CancelAllResult)
         assert result.items

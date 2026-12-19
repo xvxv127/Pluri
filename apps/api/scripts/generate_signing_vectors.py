@@ -159,6 +159,16 @@ def _cases() -> list[dict[str, object]]:
             20,
         )
     )
+    index += 1
+    cases.append(
+        _cancel_by_oid_case(
+            index,
+            "testnet",
+            False,
+            True,
+            [{"asset_index": 3, "oid": 77738308}, {"asset_index": 4, "oid": 99}],
+        )
+    )
     return cases
 
 
@@ -192,6 +202,28 @@ def _order_case(
         vault,
         expires,
         {"kind": "order", "grouping": "na", "orders": orders},
+        action,
+    )
+
+
+def _cancel_by_oid_case(
+    index: int,
+    network: str,
+    vault: bool,
+    expires: bool,
+    cancels: list[dict[str, int]],
+) -> dict[str, object]:
+    # Official SDK bulk_cancel wire form: type, cancels, then a and o.
+    action = {
+        "type": "cancel",
+        "cancels": [{"a": item["asset_index"], "o": item["oid"]} for item in cancels],
+    }
+    return _signed_case(
+        index,
+        network,
+        vault,
+        expires,
+        {"kind": "cancel_by_oid", "cancels": cancels},
         action,
     )
 

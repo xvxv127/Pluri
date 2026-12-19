@@ -29,6 +29,7 @@ from eth_account import Account
 from pydantic import SecretStr
 
 from pluri_api.domain.enums import (
+    CancelOutcome,
     CredentialStyle,
     ExchangeEnvironment,
     MarginMode,
@@ -55,6 +56,7 @@ from pluri_api.domain.errors import (
 )
 from pluri_api.domain.models import (
     Balance,
+    CancelAllItem,
     CancelAllResult,
     ExchangeOrder,
     Fill,
@@ -113,6 +115,7 @@ from pluri_api.exchanges.hyperliquid.ledger import (
 )
 from pluri_api.exchanges.hyperliquid.signing import (
     cancel_by_cloid_action,
+    cancel_by_oid_action,
     order_action,
     order_wire,
     sign_l1_action,
@@ -178,6 +181,43 @@ _CANCEL_ORDER_WEIGHT = (
 _VALIDATE_WEIGHT = info_weight("userAbstraction") + info_weight("extraAgents")
 # Cold-cache set_leverage: meta 20 + action 1 + activeAssetData 20.
 _SET_LEVERAGE_WEIGHT = info_weight("meta") + 1 + info_weight("activeAssetData")
+# Conservative batch size. VERIFY the real venue limit.
+_CANCEL_ALL_BATCH = 50
+# Official open-order cap is 5,000. VERIFY that cancel_all never sees more.
+_CANCEL_ALL_MAX_ORDERS = 5000
+_CANCEL_ALL_NOT_SENT = "hyperliquid cancel batch was not sent"
+# One chosen open order: the read result, the perp asset index, and the Instrument
+# resolved before any send.
+_CancelTarget = tuple[ExchangeOrder, int, Instrument]
+
+
+def _cancel_batch_weight(batch_length: int) -> int:
+    """Exchange action weight: 1 plus floor(batch length / 40). Official docs."""
+    return 1 + batch_length // 40
+
+
+def _cancel_all_weight() -> int:
+    """Cold-cache cancel_all: open-orders read, meta, then one action per batch.
+
+    Open-orders read is userAbstraction 20 plus frontendOpenOrders 20. Meta is 20.
+    Each batch weighs 1 plus floor(batch length / 40). Worst case is 5,000 orders
+    in batches of 50. VERIFY the batch size and the open-order cap in live use.
+    """
+    remaining = _CANCEL_ALL_MAX_ORDERS
+    actions = 0
+    while remaining > 0:
+        size = remaining if remaining < _CANCEL_ALL_BATCH else _CANCEL_ALL_BATCH
+        actions += _cancel_batch_weight(size)
+        remaining -= size
+    return (
+        info_weight("userAbstraction")
+        + info_weight("frontendOpenOrders")
+        + info_weight("meta")
+        + actions
+    )
+
+
+_CANCEL_ALL_WEIGHT = _cancel_all_weight()
 _TERMINAL = frozenset(
     {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
 )
@@ -280,6 +320,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         self._ledger_lock = asyncio.Lock()
         self._inflight: dict[tuple[str, str], asyncio.Task[ExchangeOrder]] = {}
         self._cancel_tasks: set[asyncio.Task[ExchangeOrder]] = set()
+        self._cancel_all_tasks: set[asyncio.Task[CancelAllResult]] = set()
         self._leverage_tasks: set[asyncio.Task[None]] = set()
         self._account_ref: str | None = None
 
@@ -649,8 +690,23 @@ class HyperliquidAdapter(ExchangeAdapter):
         session: AdapterSession,
         instrument: Instrument | None,
     ) -> CancelAllResult:
+        """Cancel every open order, including website orders, by exchange order id.
+
+        Never retries a send. Raises only when nothing was sent. After any send,
+        returns a per-order result. Testnet only.
+        """
         self._session(session)
-        raise NotSupported("cancel_all")
+        if not self._trading:
+            raise NotSupported("cancel_all")
+        if session.environment is ExchangeEnvironment.LIVE:
+            raise ValidationFailed("hyperliquid placement is testnet only")
+        if instrument is not None and instrument.exchange_code != self.exchange_code:
+            raise ValidationFailed("instrument is not a hyperliquid instrument")
+        secret = _agent_secret(session)
+        task = asyncio.create_task(self._cancel_all_send(session, instrument, secret))
+        self._cancel_all_tasks.add(task)
+        task.add_done_callback(self._forget_cancel_all)
+        return await asyncio.shield(task)
 
     async def close_position(
         self,
@@ -897,6 +953,246 @@ class HyperliquidAdapter(ExchangeAdapter):
         self._leverage_tasks.discard(task)
         if not task.cancelled():
             task.exception()
+
+    def _forget_cancel_all(self, task: asyncio.Task[CancelAllResult]) -> None:
+        self._cancel_all_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    async def _cancel_all_send(
+        self,
+        session: AdapterSession,
+        instrument: Instrument | None,
+        secret: SecretStr,
+    ) -> CancelAllResult:
+        if self._skew is None or self._exchange is None or self._nonces is None:
+            raise ValidationFailed("hyperliquid trading dependencies must be supplied together")
+        if instrument is not None:
+            await self._universe_perpetual(instrument)
+        chosen = await self._open_orders_for_cancel(session, instrument)
+        local_unresolved = await self._ledger_unresolved(session.account_ref)
+        if not chosen:
+            return CancelAllResult(items=[], local_unresolved=local_unresolved)
+        items: list[CancelAllItem] = []
+        sent_any = False
+        batches = [
+            chosen[index : index + _CANCEL_ALL_BATCH]
+            for index in range(0, len(chosen), _CANCEL_ALL_BATCH)
+        ]
+        for batch_index, batch in enumerate(batches):
+            try:
+                mapped = await self._cancel_all_batch(batch, secret)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # After the first send, nothing may raise. A later batch whose
+                # post_action was never attempted, or whose post_action raised
+                # ExchangeDown or RateLimited, is NOT_SENT. A batch whose send
+                # was started and then failed in any other way is UNKNOWN and
+                # is returned by _cancel_all_batch, never raised from here.
+                if not sent_any:
+                    raise
+                items.extend(self._cancel_all_not_sent(batches[batch_index:]))
+                return self._cancel_all_result(items, session.account_ref, local_unresolved)
+            sent_any = True
+            items.extend(mapped)
+        return self._cancel_all_result(items, session.account_ref, local_unresolved)
+
+    async def _open_orders_for_cancel(
+        self,
+        session: AdapterSession,
+        instrument: Instrument | None,
+    ) -> list[_CancelTarget]:
+        orders = await self.get_open_orders(session)
+        chosen: list[_CancelTarget] = []
+        for order in orders:
+            if instrument is not None and order.instrument_symbol != instrument.canonical_symbol:
+                continue
+            perpetual = await self._perpetual_for_symbol(order.instrument_symbol)
+            if order.exchange_order_id is None:
+                raise ValidationFailed("hyperliquid open order is missing a venue id")
+            chosen.append((order, perpetual.asset_index, perpetual.instrument))
+        return chosen
+
+    async def _perpetual_for_symbol(self, canonical_symbol: str) -> HyperliquidPerpetual:
+        if not self._by_perp:
+            await self._load_universe()
+        for perpetual in self._by_perp.values():
+            if perpetual.instrument.canonical_symbol == canonical_symbol:
+                return perpetual
+        await self._load_universe()
+        for perpetual in self._by_perp.values():
+            if perpetual.instrument.canonical_symbol == canonical_symbol:
+                return perpetual
+        raise ValidationFailed("hyperliquid instrument is unknown")
+
+    async def _ledger_unresolved(self, account_ref: str) -> bool:
+        async with self._ledger_lock:
+            return self._ledger.has_unresolved(account_ref)
+
+    async def _cancel_all_batch(
+        self,
+        batch: list[_CancelTarget],
+        secret: SecretStr,
+    ) -> list[CancelAllItem]:
+        if self._skew is None or self._exchange is None or self._nonces is None:
+            raise ValidationFailed("hyperliquid trading dependencies must be supplied together")
+        await self._skew.ensure_within_limit()
+        expires_after = self._ms_now() + _EXPIRES_AFTER_MS
+        nonce = self._nonces.next(_agent_address(secret))
+        action = cancel_by_oid_action(
+            [
+                {
+                    "asset_index": asset_index,
+                    "oid": _oid_param(order.exchange_order_id or ""),
+                }
+                for order, asset_index, _instrument in batch
+            ]
+        )
+        signature = sign_l1_action(
+            secret,
+            action,
+            nonce,
+            self._network,
+            expires_after=expires_after,
+        )
+        # A batch whose send was started (post_action reached) and then failed
+        # in any way is UNKNOWN, never NOT_SENT. NOT_SENT is only for batches
+        # where no post_action was ever attempted, or where post_action raised
+        # ExchangeDown or RateLimited.
+        attempted = False
+        try:
+            attempted = True
+            raw = await self._exchange.post_action(action, nonce, signature, expires_after)
+        except asyncio.CancelledError:
+            raise
+        except ExchangeRejected as error:
+            return self._cancel_all_rejected(batch, _cancel_all_reason(error))
+        except (ExchangeDown, RateLimited):
+            raise
+        except Exception:
+            return self._cancel_all_unknown(batch, expires_after)
+        try:
+            outcomes = parse_cancel_response(raw, len(batch))
+            items: list[CancelAllItem] = []
+            for (order, _asset_index, instrument), outcome in zip(batch, outcomes, strict=True):
+                if isinstance(outcome, Success):
+                    items.append(
+                        self._cancel_all_item(order, instrument, CancelOutcome.CANCELLED)
+                    )
+                    continue
+                if isinstance(outcome, Error):
+                    items.append(
+                        self._cancel_all_item(
+                            order,
+                            instrument,
+                            CancelOutcome.REJECTED,
+                            reason=_placement_venue_text(outcome.message) or None,
+                        )
+                    )
+                    continue
+                return self._cancel_all_unknown(batch, expires_after)
+            return items
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if attempted:
+                return self._cancel_all_unknown(batch, expires_after)
+            raise
+
+    def _cancel_all_item(
+        self,
+        order: ExchangeOrder,
+        instrument: Instrument,
+        outcome: CancelOutcome,
+        *,
+        conclusive_after_ms: int | None = None,
+        reason: str | None = None,
+    ) -> CancelAllItem:
+        oid = order.exchange_order_id if isinstance(order.exchange_order_id, str) else "0"
+        if oid == "":
+            oid = "0"
+        safe_reason = reason if isinstance(reason, str) and reason != "" else None
+        conclusive = conclusive_after_ms if outcome is CancelOutcome.UNKNOWN else None
+        if conclusive is not None and (
+            isinstance(conclusive, bool) or not isinstance(conclusive, int) or conclusive < 0
+        ):
+            conclusive = 0
+        payload = {
+            "exchange_order_id": oid,
+            "client_order_id": order.client_order_id,
+            "instrument": instrument,
+            "outcome": outcome,
+            "conclusive_after_ms": conclusive,
+            "reason": safe_reason,
+        }
+        try:
+            return CancelAllItem.model_validate(payload)
+        except Exception:
+            return CancelAllItem.model_construct(**payload)
+
+    def _cancel_all_unknown(
+        self,
+        batch: list[_CancelTarget],
+        expires_after: int,
+    ) -> list[CancelAllItem]:
+        conclusive = expires_after + _CONCLUSIVE_AFTER_MS
+        if isinstance(conclusive, bool) or not isinstance(conclusive, int) or conclusive < 0:
+            conclusive = 0
+        return [
+            self._cancel_all_item(
+                order,
+                instrument,
+                CancelOutcome.UNKNOWN,
+                conclusive_after_ms=conclusive,
+            )
+            for order, _asset_index, instrument in batch
+        ]
+
+    def _cancel_all_rejected(
+        self,
+        batch: list[_CancelTarget],
+        reason: str | None,
+    ) -> list[CancelAllItem]:
+        return [
+            self._cancel_all_item(
+                order,
+                instrument,
+                CancelOutcome.REJECTED,
+                reason=reason,
+            )
+            for order, _asset_index, instrument in batch
+        ]
+
+    def _cancel_all_not_sent(
+        self,
+        batches: list[list[_CancelTarget]],
+    ) -> list[CancelAllItem]:
+        items: list[CancelAllItem] = []
+        for batch in batches:
+            for order, _asset_index, instrument in batch:
+                items.append(
+                    self._cancel_all_item(
+                        order,
+                        instrument,
+                        CancelOutcome.NOT_SENT,
+                        reason=_CANCEL_ALL_NOT_SENT,
+                    )
+                )
+        return items
+
+    def _cancel_all_result(
+        self,
+        items: list[CancelAllItem],
+        account_ref: str,
+        fallback_unresolved: bool,
+    ) -> CancelAllResult:
+        unresolved = fallback_unresolved
+        try:
+            unresolved = self._ledger.has_unresolved(account_ref)
+        except Exception:
+            unresolved = True
+        return CancelAllResult(items=items, local_unresolved=unresolved)
 
     async def _set_leverage_send(
         self,
@@ -1520,6 +1816,13 @@ def _client_id_from_cloid(cloid: str | None) -> str | None:
     return cloid[2:]
 
 
+def _cancel_all_reason(error: ExchangeRejected) -> str | None:
+    text = _placement_venue_text(error.message)
+    if text == "":
+        text = _placement_venue_text(error.exchange_text)
+    return text or None
+
+
 def _placement_venue_text(value: object) -> str:
     """Keep a short venue reason and hide every 0x hex run."""
     text = safe_exchange_text(value)
@@ -1686,7 +1989,7 @@ def _trading_capabilities() -> ExchangeCapabilities:
             "supports_leverage_per_side": False,
             "supports_client_order_id": True,
             "supports_order_lookup_by_client_id": True,
-            "supports_cancel_all": False,
+            "supports_cancel_all": True,
             "supports_set_leverage": True,
             "supports_tp_sl": False,
             "supports_private_stream": False,
@@ -1702,8 +2005,8 @@ def _trading_capabilities() -> ExchangeCapabilities:
             "max_open_orders_per_account": None,
             "matrix_reviewed_on": "2026-12-18",
             "notes": (
-                "Testnet limit and market placement and cancel by client id. "
-                "set_leverage is cross only. TP/SL, close and cancel_all come later. "
+                "Testnet limit and market placement, cancel by client id, and cancel_all. "
+                "set_leverage is cross only. TP/SL and close come later. "
                 "The $10 minimum is left to the exchange."
             ),
         }
@@ -1722,6 +2025,9 @@ def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
     validate_credentials weight 40 is userAbstraction 20 plus extraAgents 20.
     set_leverage weight 41 is meta 20, the exchange action 1, and
     activeAssetData 20.
+    cancel_all weight is the open-orders read, meta, and one action per
+    batch of 50, each weighing 1 plus floor(batch length / 40). The declared
+    worst case assumes the official 5,000 open-order cap. VERIFY.
     """
     weights = {
         "ping": info_weight("allMids"),
@@ -1741,6 +2047,7 @@ def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
         )
         weights["place_order"] = _PLACE_ORDER_WEIGHT
         weights["cancel_order"] = _CANCEL_ORDER_WEIGHT
+        weights["cancel_all"] = _CANCEL_ALL_WEIGHT
         weights["set_leverage"] = _SET_LEVERAGE_WEIGHT
         weights["validate_credentials"] = _VALIDATE_WEIGHT
     return RateLimitConfig(

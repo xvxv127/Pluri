@@ -169,6 +169,11 @@ def cancel_action(cancels: Sequence[Mapping[str, object]]) -> dict[str, object]:
     return {"type": "cancel", "cancels": items}
 
 
+def cancel_by_oid_action(cancels: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    """Cancel by exchange order id. Official key order is type, cancels, then a, o."""
+    return cancel_action(cancels)
+
+
 def update_leverage_action(asset_index: int, is_cross: bool, leverage: int) -> dict[str, object]:
     """An updateLeverage action. Key order is type, asset, isCross, leverage."""
     if isinstance(leverage, bool) or not isinstance(leverage, int) or leverage < 1:
