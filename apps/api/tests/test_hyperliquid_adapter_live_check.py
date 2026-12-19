@@ -1380,7 +1380,7 @@ async def test_stage7_partial_close_drop_reply_manual_check_no_cleanup() -> None
     assert code == 1
     assert "MANUAL CHECK NEEDED (a BTC position may remain)" in block
     assert "waiting for the unclear send to become conclusive" in block
-    assert "BTC position exists" in block
+    assert "BTC position after unclear send: present" in block
     assert "cleanup close" not in block
     assert slept
     assert clock.now >= started + 18_000
@@ -1431,3 +1431,128 @@ async def test_simulated_stage7_output_contains_no_secrets_prices_or_sizes() -> 
     for value in (mid, size, half):
         assert str(value) not in text
     assert "STAGE PASS" in block
+
+
+@pytest.mark.asyncio
+async def test_stage7_unexpected_open_error_manual_check_no_cleanup() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+
+    async def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("injected")
+
+    runtime.adapter.place_order = boom
+    try:
+        code, text = await _run_simulated(module, runtime, "7")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "MANUAL CHECK NEEDED (a BTC position may remain)" in block
+    assert "BTC position after unclear send: absent" in block
+    assert "cleanup close" not in block
+    assert "STAGE FAIL" in block
+    assert venue.action_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_stage7_unexpected_partial_close_error_manual_check_no_cleanup() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+
+    async def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("injected")
+
+    runtime.adapter.close_position = boom
+    try:
+        code, text = await _run_simulated(module, runtime, "7")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "MANUAL CHECK NEEDED (a BTC position may remain)" in block
+    assert "BTC position after unclear send: present" in block
+    assert "cleanup close" not in block
+    assert "STAGE FAIL" in block
+    assert venue.action_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_stage7_unexpected_full_close_error_manual_check_no_cleanup() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    original = runtime.adapter.close_position
+    calls = {"n": 0}
+
+    async def boom_on_full(*args: object, **kwargs: object) -> object:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("injected")
+        return await original(*args, **kwargs)
+
+    runtime.adapter.close_position = boom_on_full
+    try:
+        code, text = await _run_simulated(module, runtime, "7")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "MANUAL CHECK NEEDED (a BTC position may remain)" in block
+    assert "BTC position after unclear send: present" in block
+    assert "cleanup close" not in block
+    assert "STAGE FAIL" in block
+    assert venue.action_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_stage7_full_close_drop_reply_reports_absent_position() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.arm("drop_reply", after=2)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "7")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "MANUAL CHECK NEEDED (a BTC position may remain)" in block
+    assert "BTC position after unclear send: absent" in block
+    assert "cleanup close" not in block
+    assert "STAGE FAIL" in block
+    assert venue.action_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_stage7_unexpected_replay_error_prints_manual_check() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    original = runtime.adapter.close_position
+    calls = {"n": 0}
+
+    async def boom_on_replay(*args: object, **kwargs: object) -> object:
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise RuntimeError("injected")
+        return await original(*args, **kwargs)
+
+    runtime.adapter.close_position = boom_on_replay
+    try:
+        code, text = await _run_simulated(module, runtime, "7")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "MANUAL CHECK NEEDED (a BTC position may remain)" in block
+    assert "cleanup close" not in block
+    assert "STAGE FAIL" in block
+    assert venue.action_calls == 3

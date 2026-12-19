@@ -1436,21 +1436,33 @@ def _print_stage7_close_reject(log: CheckLog, error: ExchangeRejected) -> None:
     log.emit(f"exchange_text {redact_exchange_text(error.exchange_text)}")
 
 
+def _stage7_conclusive_after_ms(error: BaseException) -> int | None:
+    value = getattr(error, "conclusive_after_ms", None)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 async def _stage7_unclear(
     runtime: CheckRuntime,
     log: CheckLog,
-    error: UnknownOutcome,
+    error: BaseException,
 ) -> None:
     log.emit("MANUAL CHECK NEEDED (a BTC position may remain)")
     log.failed = True
-    await _wait_until_conclusive(runtime, log, error.conclusive_after_ms)
+    conclusive = _stage7_conclusive_after_ms(error)
+    if conclusive is not None:
+        await _wait_until_conclusive(runtime, log, conclusive)
     try:
         positions = await runtime.adapter.get_positions(runtime.session)
     except Exception as read_error:
         log.emit(f"FAIL unexpected {type(read_error).__name__}")
         log.failed = True
         return
-    log.check("BTC position exists", bool(_btc_positions(positions)))
+    if _btc_positions(positions):
+        log.emit("BTC position after unclear send: present")
+        return
+    log.emit("BTC position after unclear send: absent")
 
 
 async def _stage7_cleanup(
@@ -1544,8 +1556,8 @@ async def run_stage7(
                 log.failed = True
             else:
                 log.emit(f"FAIL unexpected {type(error).__name__}")
-                log.failed = True
                 unclear = True
+                await _stage7_unclear(runtime, log, error)
             return
         if not log.check("open BUY MARKET FILLED", placed.status is OrderStatus.FILLED):
             return
@@ -1585,8 +1597,8 @@ async def run_stage7(
                 log.failed = True
             else:
                 log.emit(f"FAIL unexpected {type(error).__name__}")
-                log.failed = True
                 unclear = True
+                await _stage7_unclear(runtime, log, error)
             return
         log.emit(partial.status.value)
         if not log.check("partial close FILLED", partial.status is OrderStatus.FILLED):
@@ -1615,8 +1627,8 @@ async def run_stage7(
                 log.failed = True
             else:
                 log.emit(f"FAIL unexpected {type(error).__name__}")
-                log.failed = True
                 unclear = True
+                await _stage7_unclear(runtime, log, error)
             return
         if not log.check("full close FILLED", full.status is OrderStatus.FILLED):
             return
@@ -1640,7 +1652,11 @@ async def run_stage7(
             return
         except Exception as error:
             log.emit(f"FAIL unexpected {type(error).__name__}")
-            log.failed = True
+            if definitely_not_placed(error):
+                log.failed = True
+            else:
+                unclear = True
+                await _stage7_unclear(runtime, log, error)
             return
         same_id = (
             full.exchange_order_id is not None
@@ -1753,7 +1769,7 @@ async def run_check(
                 await run_stage7(runtime, log, run_id)
         except Exception as error:
             log.emit(f"FAIL unexpected {type(error).__name__}")
-            if args.stage in {2, 3, 4, 6}:
+            if args.stage in {2, 3, 4, 6, 7}:
                 log.emit("MANUAL CHECK NEEDED: an order or position may exist")
             log.failed = True
     finally:
