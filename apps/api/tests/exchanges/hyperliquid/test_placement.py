@@ -263,7 +263,7 @@ def test_read_only_construction_is_unchanged() -> None:
     assert adapter.capabilities.supported_order_types == {OrderType.LIMIT, OrderType.MARKET}
 
 
-def test_trading_capabilities_are_limit_only() -> None:
+def test_trading_capabilities_include_limit_and_market() -> None:
     adapter, *_rest = _trading()
     caps = adapter.capabilities
     assert caps.read_only is False
@@ -271,7 +271,7 @@ def test_trading_capabilities_are_limit_only() -> None:
     assert caps.supports_order_lookup_by_client_id is True
     assert caps.supports_reduce_only is True
     assert caps.supports_post_only is True
-    assert caps.supported_order_types == {OrderType.LIMIT}
+    assert caps.supported_order_types == {OrderType.LIMIT, OrderType.MARKET}
     assert caps.supported_time_in_force == {TimeInForce.GTC, TimeInForce.IOC, TimeInForce.ALO}
     assert caps.tp_sl_style.value == "NONE"
     assert caps.supports_close_position is False
@@ -318,7 +318,6 @@ def test_mainnet_trading_dependencies_are_refused() -> None:
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"order_type": OrderType.MARKET, "limit_price": None, "max_slippage_bps": 100},
         {"take_profit": Decimal("31000")},
         {"stop_loss": Decimal("29000")},
         {"client_order_id": "not-a-cloid"},
@@ -770,6 +769,6 @@ def test_place_order_weight_matches_cold_cache_calls() -> None:
     from pluri_api.exchanges.hyperliquid.info_client import info_weight
 
     adapter, *_rest = _trading()
-    expected = 1 + info_weight("meta") + info_weight("userAbstraction")
-    assert expected == 41
+    expected = 1 + info_weight("meta") + info_weight("userAbstraction") + info_weight("allMids")
+    assert expected == 43
     assert adapter.rate_limits.default_request_weights["place_order"] == expected

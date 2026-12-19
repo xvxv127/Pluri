@@ -17,6 +17,7 @@ from pluri_api.exchanges.hyperliquid.instruments import (
     parse_universe,
     round_price,
     round_size,
+    slippage_limit_price,
 )
 
 FIXTURE_DIR = Path(__file__).resolve().parents[2] / "fixtures" / "hyperliquid" / "testnet"
@@ -715,3 +716,67 @@ def test_zero_and_negative_prices_and_sizes_follow_the_rules() -> None:
         round_size(Decimal("0"), 2)
     with pytest.raises(ValidationFailed, match="positive"):
         round_size(Decimal("-1"), 2)
+
+
+@pytest.mark.parametrize(
+    ("bps", "is_buy", "expected"),
+    [
+        (1, True, Decimal("46032")),
+        (1, False, Decimal("46023")),
+        (100, True, Decimal("46487")),
+        (100, False, Decimal("45568")),
+        (1000, True, Decimal("50630")),
+        (1000, False, Decimal("41425")),
+    ],
+)
+def test_slippage_limit_price_for_btc_mids(bps: int, is_buy: bool, expected: Decimal) -> None:
+    price = slippage_limit_price(Decimal("46027.5"), bps, is_buy, 5)
+    assert price == expected
+    exact = Decimal("46027.5") * (
+        Decimal(1) + Decimal(bps) / Decimal(10000)
+        if is_buy
+        else Decimal(1) - Decimal(bps) / Decimal(10000)
+    )
+    if is_buy:
+        assert price <= exact
+    else:
+        assert price >= exact
+
+
+@given(
+    mid=st.decimals(
+        min_value=Decimal("0.01"),
+        max_value=Decimal("1000000"),
+        allow_nan=False,
+        allow_infinity=False,
+        places=6,
+    ),
+    bps=st.integers(min_value=1, max_value=1000),
+    sz_decimals=st.integers(min_value=0, max_value=6),
+    is_buy=st.booleans(),
+)
+@settings(max_examples=400, deadline=None)
+def test_slippage_limit_price_never_loosens_the_cap(
+    mid: Decimal,
+    bps: int,
+    sz_decimals: int,
+    is_buy: bool,
+) -> None:
+    try:
+        price = slippage_limit_price(mid, bps, is_buy, sz_decimals)
+    except ValidationFailed:
+        return
+    slip = Decimal(bps) / Decimal(10000)
+    exact = mid * (Decimal(1) + slip) if is_buy else mid * (Decimal(1) - slip)
+    assert price > 0
+    assert is_valid_price(price, sz_decimals)
+    if is_buy:
+        assert price <= exact
+    else:
+        assert price >= exact
+
+
+@pytest.mark.parametrize("bps", [None, 0, -1])
+def test_slippage_limit_price_refuses_bad_bps(bps: object) -> None:
+    with pytest.raises(ValidationFailed):
+        slippage_limit_price(Decimal("46027.5"), bps, True, 5)
