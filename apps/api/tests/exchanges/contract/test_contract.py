@@ -769,6 +769,7 @@ async def test_unknown_outcomes_are_not_retried(harness: ContractHarness) -> Non
         Decimal("0"),
     )
     assert net_position == fill_quantity
+    assert sum((fill.quantity for fill in after_fills), Decimal("0")) == found.quantity
 
     quiet, quiet_session, quiet_instrument = _ready(harness)
     injector = _faults(harness)
