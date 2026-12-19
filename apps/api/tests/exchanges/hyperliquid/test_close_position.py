@@ -473,3 +473,141 @@ async def test_repeat_close_id_with_different_slippage_is_refused() -> None:
             max_slippage_bps=50,
         )
     assert venue.action_calls == before
+
+
+def _venue_state(venue: SimVenue) -> tuple[dict[str, Decimal], tuple[object, ...]]:
+    return dict(venue._positions), tuple(venue.fills)
+
+
+async def test_unclear_close_retry_before_conclusive_time_sends_nothing() -> None:
+    adapter, venue, clock = _trading()
+    await _open_long(adapter)
+    before = venue.action_calls
+    venue.arm("drop_reply")
+    with pytest.raises(UnknownOutcome) as first:
+        await adapter.close_position(
+            _session(),
+            _btc(),
+            None,
+            _CLOSE_ID,
+            max_slippage_bps=100,
+        )
+    conclusive = first.value.conclusive_after_ms
+    assert conclusive is not None
+    assert venue.action_calls == before + 1
+    state_after_drop = _venue_state(venue)
+    clock.now = conclusive - 1
+    with pytest.raises(UnknownOutcome) as early:
+        await adapter.close_position(
+            _session(),
+            _btc(),
+            None,
+            _CLOSE_ID,
+            max_slippage_bps=100,
+        )
+    assert early.value.conclusive_after_ms == conclusive
+    assert venue.action_calls == before + 1
+    assert _venue_state(venue) == state_after_drop
+    clock.now = conclusive
+    found = await adapter.close_position(
+        _session(),
+        _btc(),
+        None,
+        _CLOSE_ID,
+        max_slippage_bps=100,
+    )
+    assert found.client_order_id == _CLOSE_ID
+    assert found.status is OrderStatus.FILLED
+    assert venue.action_calls == before + 1
+
+
+async def test_close_with_an_opening_client_id_is_refused() -> None:
+    adapter, venue, _clock = _trading()
+    await _open_long(adapter)
+    before = venue.action_calls
+    with pytest.raises(ValidationFailed, match="different parameters") as caught:
+        await adapter.close_position(
+            _session(),
+            _btc(),
+            None,
+            _OPEN_ID,
+            max_slippage_bps=100,
+        )
+    _hidden(f"{caught.value!s} {caught.value!r} {caught.value.message}")
+    assert venue.action_calls == before
+    left = await adapter.get_positions(_session())
+    assert len(left) == 1
+    assert left[0].side is PositionSide.LONG
+    assert left[0].size == Decimal("0.001")
+
+
+async def test_matching_position_side_closes_and_changed_quantity_is_refused() -> None:
+    adapter, venue, _clock = _trading()
+    await _open_long(adapter)
+    before = venue.action_calls
+    closed = await adapter.close_position(
+        _session(),
+        _btc(),
+        None,
+        _CLOSE_ID,
+        PositionSide.LONG,
+        max_slippage_bps=100,
+    )
+    assert closed.status is OrderStatus.FILLED
+    assert venue.action_calls == before + 1
+    assert await adapter.get_positions(_session()) == []
+
+    adapter, venue, _clock = _trading()
+    await _open_short(adapter)
+    before = venue.action_calls
+    closed = await adapter.close_position(
+        _session(),
+        _btc(),
+        None,
+        _CLOSE_ID,
+        PositionSide.SHORT,
+        max_slippage_bps=100,
+    )
+    assert closed.status is OrderStatus.FILLED
+    assert venue.action_calls == before + 1
+    assert await adapter.get_positions(_session()) == []
+
+    adapter, venue, _clock = _trading()
+    await _open_long(adapter, "0.002")
+    await adapter.close_position(
+        _session(),
+        _btc(),
+        None,
+        _CLOSE_ID,
+        max_slippage_bps=100,
+    )
+    before = venue.action_calls
+    with pytest.raises(ValidationFailed, match="different parameters"):
+        await adapter.close_position(
+            _session(),
+            _btc(),
+            Decimal("0.001"),
+            _CLOSE_ID,
+            max_slippage_bps=100,
+        )
+    assert venue.action_calls == before
+
+    adapter, venue, _clock = _trading()
+    await _open_long(adapter, "0.002")
+    await adapter.close_position(
+        _session(),
+        _btc(),
+        Decimal("0.001"),
+        _CLOSE_ID,
+        max_slippage_bps=100,
+    )
+    before = venue.action_calls
+    with pytest.raises(ValidationFailed, match="different parameters"):
+        await adapter.close_position(
+            _session(),
+            _btc(),
+            Decimal("0.002"),
+            _CLOSE_ID,
+            max_slippage_bps=100,
+        )
+    assert venue.action_calls == before
