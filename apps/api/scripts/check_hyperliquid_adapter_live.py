@@ -36,7 +36,14 @@ from pluri_api.domain.enums import (  # noqa: E402
     OrderType,
     TimeInForce,
 )
-from pluri_api.domain.errors import ExchangeRejected, TradingError  # noqa: E402
+from pluri_api.domain.errors import (  # noqa: E402
+    AuthFailed,
+    ExchangeDown,
+    ExchangeRejected,
+    InsufficientMargin,
+    TradingError,
+    ValidationFailed,
+)
 from pluri_api.domain.ids import derive_client_order_id  # noqa: E402
 from pluri_api.domain.models import ExchangeOrder, Instrument, OrderIntent  # noqa: E402
 from pluri_api.exchanges.hyperliquid.account import (  # noqa: E402
@@ -86,7 +93,7 @@ _MIN_NOTIONAL = Decimal("10")
 _STAGE2_FRACTION = Decimal("0.80")
 _STAGE4_FRACTION = Decimal("0.50")
 _STAGE4_MIN_NOTIONAL = Decimal("100000")
-_STAGE4_EQUITY_MULT = Decimal("50")
+_STAGE4_EQUITY_MULT = Decimal("200")
 _DAY_SECONDS = 86_400
 _FILL_LOOKBACK = timedelta(days=7)
 _OX_HEX = re.compile(r"(?i)0x[0-9a-f]+")
@@ -124,6 +131,7 @@ class CheckRuntime:
     close: Callable[[], Awaitable[None]]
     simulated: bool = False
     agent_address: str = ""
+    pause: Callable[[], Awaitable[None]] | None = None
 
 
 @dataclass
@@ -242,11 +250,12 @@ def print_plan(output: Output) -> None:
     output("  at that price, lookup by client id, open orders, repeat place with the same id,")
     output("  cancel, lookup, open orders")
     output("stage 2 prices and sizes are computed from the live mid and BTC rules at run time")
+    output("stage 2 refuses to start if any open order already exists")
     output("stage 3 refuses to start if any BTC position or any open order exists")
     output("stage 3 sends: one BUY MARKET about 12 USD notional with max_slippage_bps 100,")
     output("  fills, raw userFillsByTime, then one SELL MARKET reduce_only of the filled size")
     output("stage 3 prices and sizes are computed from the live mid and BTC rules at run time")
-    output("stage 4a sends: one BUY GTC limit at mid x 0.50 with notional 50 times equity,")
+    output("stage 4a sends: one BUY GTC limit at mid x 0.50 with notional 200 times equity,")
     output("  never below 100000 USD, expected to be rejected for margin")
     output("stage 4b sends: one small far-from-market BUY GTC limit signed with a throwaway key")
     output("stage 4 prices and sizes are computed from the live mid, equity and BTC rules")
@@ -399,6 +408,30 @@ def _days_left(agents_raw: object, agent_address: str, now: datetime) -> int | N
     return seconds // _DAY_SECONDS
 
 
+def definitely_not_placed(error: BaseException) -> bool:
+    """True when a place_order error means the venue never received a live order."""
+    return isinstance(error, (ExchangeRejected, ValidationFailed, ExchangeDown))
+
+
+def stage4_counts_as_rejected(error: BaseException) -> bool:
+    return isinstance(error, (ExchangeRejected, InsufficientMargin, AuthFailed))
+
+
+async def _pause(runtime: CheckRuntime) -> None:
+    if runtime.pause is not None:
+        await runtime.pause()
+        return
+    await asyncio.sleep(1)
+
+
+def _manual_unclear(log: CheckLog, client_id: str) -> None:
+    log.emit(
+        "MANUAL CHECK NEEDED: an order may exist (client id prefix "
+        f"{client_id_prefix(client_id)})"
+    )
+    log.failed = True
+
+
 def _fill_rows(raw: object) -> list[dict[str, object]]:
     if not isinstance(raw, list):
         return []
@@ -476,8 +509,7 @@ async def _cancel_once(
         log.emit("MANUAL CHECK NEEDED: an order may still be open")
         log.failed = True
         return
-    log.emit("MANUAL CHECK NEEDED: an order may still be open")
-    log.failed = True
+    log.emit("cleanup cancel sent")
 
 
 async def run_stage2(
@@ -489,6 +521,12 @@ async def run_stage2(
         return
     instruments = await runtime.adapter.list_instruments(runtime.session)
     instrument = _btc_instrument(instruments)
+    existing = await runtime.adapter.get_open_orders(runtime.session)
+    if existing:
+        log.check("stage 2 refuses existing open order", False)
+        log.emit("stage 2 refused: an open order already exists")
+        return
+    log.check("stage 2 refuses existing open order", True, "clear")
     meta = await runtime.info.post_info("meta")
     sz_decimals = _btc_sz_decimals(meta)
     mid = _mid_from_raw(await runtime.info.post_info("allMids"))
@@ -506,8 +544,17 @@ async def run_stage2(
         time_in_force=TimeInForce.GTC,
     )
     placed: ExchangeOrder | None = None
+    cancelled = False
     try:
-        placed = await runtime.adapter.place_order(runtime.session, intent)
+        try:
+            placed = await runtime.adapter.place_order(runtime.session, intent)
+        except Exception as error:
+            if definitely_not_placed(error):
+                log.emit("FAIL stage 2")
+                log.failed = True
+            else:
+                _manual_unclear(log, client_id)
+            return
         log.check("place_order status OPEN", placed.status is OrderStatus.OPEN, placed.status.value)
         found = await runtime.adapter.get_order_by_client_id(
             runtime.session, instrument, client_id
@@ -529,11 +576,12 @@ async def run_stage2(
         log.check("repeat place returns the same order", same)
         log.check("open order count stays 1", before == 1 and len(after_orders) == 1)
         log.check("repeat place did not add a second open order", len(ours) == 1)
-        cancelled = await runtime.adapter.cancel_order(runtime.session, instrument, client_id)
+        cancel_result = await runtime.adapter.cancel_order(runtime.session, instrument, client_id)
+        cancelled = True
         log.check(
             "cancel_order result CANCELLED",
-            cancelled.status is OrderStatus.CANCELLED,
-            cancelled.status.value,
+            cancel_result.status is OrderStatus.CANCELLED,
+            cancel_result.status.value,
         )
         terminal = await runtime.adapter.get_order_by_client_id(
             runtime.session, instrument, client_id
@@ -546,11 +594,9 @@ async def run_stage2(
         leftover = await runtime.adapter.get_open_orders(runtime.session)
         log.check("get_open_orders is empty", leftover == [])
     except Exception:
-        if placed is not None:
+        if placed is not None and not cancelled:
             await _cancel_once(runtime, instrument, client_id, log)
-        else:
-            log.emit("FAIL stage 2")
-            log.failed = True
+        raise
 
 
 async def run_stage3(
@@ -593,41 +639,83 @@ async def run_stage3(
     )
     placed: ExchangeOrder | None = None
     filled_size = Decimal("0")
+    buy_unclear = False
     try:
-        placed = await runtime.adapter.place_order(runtime.session, buy)
-        accepted = placed.status is OrderStatus.FILLED or (
-            placed.status is OrderStatus.CANCELLED and placed.raw_status == "filled_partial"
+        try:
+            placed = await runtime.adapter.place_order(runtime.session, buy)
+        except Exception as error:
+            if definitely_not_placed(error):
+                log.emit("FAIL stage 3 buy")
+                log.failed = True
+            else:
+                _manual_unclear(log, buy_id)
+                buy_unclear = True
+        if placed is not None:
+            accepted = placed.status is OrderStatus.FILLED or (
+                placed.status is OrderStatus.CANCELLED and placed.raw_status == "filled_partial"
+            )
+            log.check(
+                "market buy FILLED or CANCELLED filled_partial",
+                accepted,
+                placed.status.value,
+            )
+            filled_size = placed.filled_quantity
+            after_fills = await runtime.adapter.get_fills(runtime.session, since)
+            new_fills = [fill for fill in after_fills if fill.exchange_trade_id not in before_ids]
+            after_raw = await _raw_fills(runtime, start_ms)
+            new_rows = [row for row in after_raw if row.get("tid") not in before_tids]
+            reads = 1
+            while not new_fills and reads < 3:
+                await _pause(runtime)
+                after_fills = await runtime.adapter.get_fills(runtime.session, since)
+                new_fills = [
+                    fill for fill in after_fills if fill.exchange_trade_id not in before_ids
+                ]
+                after_raw = await _raw_fills(runtime, start_ms)
+                new_rows = [row for row in after_raw if row.get("tid") not in before_tids]
+                reads += 1
+            log.check("new adapter fill exists", bool(new_fills), "yes" if new_fills else "no")
+            none_client = bool(new_fills) and all(
+                fill.client_order_id is None for fill in new_fills
+            )
+            log.check(
+                "adapter fill client_order_id is None",
+                none_client if new_fills else False,
+                "yes" if none_client else "no",
+            )
+            has_cloid = bool(new_rows) and any("cloid" in row for row in new_rows)
+            log.check(
+                "raw new fill has cloid key",
+                True,
+                "true" if has_cloid else "false",
+            )
+            expected = "0x" + buy_id
+            equals = bool(new_rows) and any(row.get("cloid") == expected for row in new_rows)
+            log.check(
+                "raw new fill cloid equals our id",
+                True,
+                "true" if equals else "false",
+            )
+    finally:
+        await _flatten_stage3(
+            runtime, log, request_id, instrument, filled_size, buy_unclear=buy_unclear
         )
-        log.check("market buy FILLED or CANCELLED filled_partial", accepted, placed.status.value)
-        filled_size = placed.filled_quantity
-        after_fills = await runtime.adapter.get_fills(runtime.session, since)
-        new_fills = [fill for fill in after_fills if fill.exchange_trade_id not in before_ids]
-        log.check("new adapter fill exists", bool(new_fills), "yes" if new_fills else "no")
-        none_client = bool(new_fills) and all(fill.client_order_id is None for fill in new_fills)
-        log.check(
-            "adapter fill client_order_id is None",
-            none_client if new_fills else False,
-            "yes" if none_client else "no",
-        )
-        after_raw = await _raw_fills(runtime, start_ms)
-        new_rows = [row for row in after_raw if row.get("tid") not in before_tids]
-        has_cloid = bool(new_rows) and any("cloid" in row for row in new_rows)
-        log.check(
-            "raw new fill has cloid key",
-            True,
-            "true" if has_cloid else "false",
-        )
-        expected = "0x" + buy_id
-        equals = bool(new_rows) and any(row.get("cloid") == expected for row in new_rows)
-        log.check(
-            "raw new fill cloid equals our id",
-            True,
-            "true" if equals else "false",
-        )
-    except Exception:
-        log.emit("FAIL stage 3 buy")
-        log.failed = True
-    await _flatten_stage3(runtime, log, request_id, instrument, filled_size)
+
+
+async def _flatten_place(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    intent: OrderIntent,
+    client_id: str,
+) -> None:
+    try:
+        await runtime.adapter.place_order(runtime.session, intent)
+    except Exception as error:
+        if definitely_not_placed(error):
+            log.emit("FAIL stage 3 flatten")
+            log.failed = True
+        else:
+            _manual_unclear(log, client_id)
 
 
 async def _flatten_stage3(
@@ -636,6 +724,8 @@ async def _flatten_stage3(
     request_id: UUID,
     instrument: Instrument,
     filled_size: Decimal,
+    *,
+    buy_unclear: bool = False,
 ) -> None:
     positions = await runtime.adapter.get_positions(runtime.session)
     btc = _btc_positions(positions)
@@ -643,7 +733,9 @@ async def _flatten_stage3(
     if btc:
         size = getattr(btc[0], "size", filled_size)
     if size <= 0 and not btc:
-        log.check("final position size", True, "0")
+        log.emit("final position size 0")
+        if not buy_unclear:
+            log.check("final position size", True, "0")
         return
     sell_id = new_client_id(request_id, _LEG_STAGE3_SELL)
     log.emit(f"client id prefix {client_id_prefix(sell_id)}")
@@ -658,14 +750,12 @@ async def _flatten_stage3(
         reduce_only=True,
         max_slippage_bps=100,
     )
-    try:
-        await runtime.adapter.place_order(runtime.session, sell)
-    except Exception:
-        log.emit("FAIL stage 3 flatten")
-        log.failed = True
+    await _flatten_place(runtime, log, sell, sell_id)
     leftover = _btc_positions(await runtime.adapter.get_positions(runtime.session))
     final = getattr(leftover[0], "size", Decimal("0")) if leftover else Decimal("0")
     log.emit(f"final position size {final}")
+    if buy_unclear:
+        return
     if final == 0:
         log.check("final position size", True, "0")
         return
@@ -681,10 +771,7 @@ async def _flatten_stage3(
         reduce_only=True,
         max_slippage_bps=100,
     )
-    try:
-        await runtime.adapter.place_order(runtime.session, retry)
-    except Exception:
-        pass
+    await _flatten_place(runtime, log, retry, retry_id)
     leftover = _btc_positions(await runtime.adapter.get_positions(runtime.session))
     final = getattr(leftover[0], "size", Decimal("0")) if leftover else Decimal("0")
     log.emit(f"final position size {final}")
@@ -698,20 +785,36 @@ async def _flatten_stage3(
 
 def _print_rejection(log: CheckLog, label: str, error: BaseException) -> None:
     log.emit(f"{label} exception {type(error).__name__}")
-    message = redact_exchange_text(str(getattr(error, "message", str(error))))
+    log.paste.append(f"{label} exception: {type(error).__name__}")
+    if not isinstance(error, TradingError):
+        return
+    message = redact_exchange_text(error.message)
     log.emit(f"{label} message {message}")
+    log.paste.append(f"{label} message: {message}")
     if isinstance(error, ExchangeRejected):
         log.emit(f"{label} exchange_text {redact_exchange_text(error.exchange_text)}")
         log.emit(f"{label} exchange_code {redact_exchange_text(error.exchange_code)}")
-    log.paste.append(f"{label} exception: {type(error).__name__}")
-    log.paste.append(f"{label} message: {message}")
-    if isinstance(error, ExchangeRejected):
         log.paste.append(
             f"{label} exchange_text: {redact_exchange_text(error.exchange_text)}"
         )
         log.paste.append(
             f"{label} exchange_code: {redact_exchange_text(error.exchange_code)}"
         )
+
+
+def _handle_stage4_place_error(
+    log: CheckLog,
+    label: str,
+    client_id: str,
+    error: BaseException,
+) -> None:
+    _print_rejection(log, label, error)
+    if stage4_counts_as_rejected(error):
+        log.check(f"{label} rejected", True)
+        return
+    log.check(f"{label} rejected", False)
+    if not isinstance(error, ValidationFailed):
+        _manual_unclear(log, client_id)
 
 
 async def run_stage4(
@@ -754,12 +857,8 @@ async def run_stage4(
         else:
             log.emit(f"stage 4a unexpected status {placed.status.value}")
             log.failed = True
-    except TradingError as error:
-        log.check("stage 4a rejected", True)
-        _print_rejection(log, "stage 4a", error)
     except Exception as error:
-        log.check("stage 4a rejected", False)
-        _print_rejection(log, "stage 4a", error)
+        _handle_stage4_place_error(log, "stage 4a", margin_id, error)
 
     small_price = choose_limit_price(mid, sz_decimals, _STAGE2_FRACTION)
     small_size = choose_size(small_price, sz_decimals)
@@ -785,17 +884,13 @@ async def run_stage4(
         if placed.status is OrderStatus.OPEN:
             try:
                 await runtime.adapter.cancel_order(
-                    runtime.session, instrument, agent_id
+                    throwaway_session, instrument, agent_id
                 )
             except Exception:
                 log.emit("MANUAL CHECK NEEDED: an order may still be open")
         log.failed = True
-    except TradingError as error:
-        log.check("stage 4b rejected", True)
-        _print_rejection(log, "stage 4b", error)
     except Exception as error:
-        log.check("stage 4b rejected", False)
-        _print_rejection(log, "stage 4b", error)
+        _handle_stage4_place_error(log, "stage 4b", agent_id, error)
 
 
 def _print_paste(log: CheckLog, stage: int, output: Output, simulated: bool) -> None:
@@ -839,14 +934,20 @@ async def run_check(
         log.paste.append("SIMULATED")
     run_id = uuid4() if request_id is None else request_id
     try:
-        if args.stage == 1:
-            await run_stage1(runtime, log)
-        elif args.stage == 2:
-            await run_stage2(runtime, log, run_id)
-        elif args.stage == 3:
-            await run_stage3(runtime, log, run_id)
-        else:
-            await run_stage4(runtime, log, run_id)
+        try:
+            if args.stage == 1:
+                await run_stage1(runtime, log)
+            elif args.stage == 2:
+                await run_stage2(runtime, log, run_id)
+            elif args.stage == 3:
+                await run_stage3(runtime, log, run_id)
+            else:
+                await run_stage4(runtime, log, run_id)
+        except Exception as error:
+            log.emit(f"FAIL unexpected {type(error).__name__}")
+            if args.stage in {2, 3, 4}:
+                log.emit("MANUAL CHECK NEEDED: an order or position may exist")
+            log.failed = True
     finally:
         if owned:
             await runtime.close()

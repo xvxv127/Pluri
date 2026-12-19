@@ -12,6 +12,12 @@ Do not paste keys, addresses, order ids, or raw exchange replies back.
 2. Use the project virtualenv Python.
 3. Run the stages in order. Stop if a stage prints `STAGE FAIL` or
    `MANUAL CHECK NEEDED`.
+4. Each stage takes under a minute.
+5. Never press Ctrl+C or close the window during a stage. If that happens
+   anyway, run stage 1 afterwards and tell me. Its open orders and positions
+   counts show what is left.
+6. Paste text only. Do not send screenshots of the terminal.
+7. If a line says `STAGE FAIL`, paste the `PASTE` block and stop.
 
 ## Commands
 
