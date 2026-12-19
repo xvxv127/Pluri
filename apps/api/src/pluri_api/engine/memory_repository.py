@@ -4,11 +4,11 @@ from collections.abc import Mapping
 from uuid import UUID
 
 from pluri_api.domain.enums import RequestType
-from pluri_api.engine.enums import AttemptState
+from pluri_api.engine.enums import AttemptState, LegStatus
 from pluri_api.engine.freshness import is_fresh_leg
 from pluri_api.engine.machine import apply
 from pluri_api.engine.models import Action, EngineEvent, Leg
-from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt
+from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt, TrackedLeg
 from pluri_api.engine.repository import (
     EventConflict,
     InjectedTestFailure,
@@ -25,6 +25,7 @@ from pluri_api.engine.serialization import (
 from pluri_api.engine.specs import OrderSpec, require_matching_specs
 
 _OPEN_ATTEMPTS = frozenset({AttemptState.SENDING, AttemptState.UNCLEAR})
+_TRACKED_STATUSES = frozenset({LegStatus.OPEN, LegStatus.PARTIALLY_FILLED})
 
 
 class InMemoryEngineRepository:
@@ -229,6 +230,24 @@ class InMemoryEngineRepository:
                         leg=_copy_leg(leg),
                     )
                 )
+        return found
+
+    async def list_open_legs_for_tracking(self) -> list[TrackedLeg]:
+        found: list[TrackedLeg] = []
+        for leg_id, leg in self._legs.items():
+            if (
+                leg.status in _TRACKED_STATUSES
+                and leg.attempts
+                and leg.attempts[-1].state is AttemptState.PLACED
+            ):
+                found.append(
+                    TrackedLeg(
+                        user_id=self._leg_owners[leg_id],
+                        request_id=leg.request_id,
+                        leg=_copy_leg(leg),
+                    )
+                )
+        found.sort(key=lambda item: item.leg.leg_id)
         return found
 
     def _owned_leg(self, user_id: str, leg_id: UUID) -> Leg:

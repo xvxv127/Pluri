@@ -20,7 +20,7 @@ from pluri_api.domain.errors import TradingError
 from pluri_api.engine.freshness import is_fresh_leg
 from pluri_api.engine.machine import apply
 from pluri_api.engine.models import Action, EngineEvent, Leg
-from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt
+from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt, TrackedLeg
 from pluri_api.engine.repository import (
     EventConflict,
     InjectedTestFailure,
@@ -365,6 +365,30 @@ class PostgresEngineRepository:
             for row in await result.fetchall():
                 found.append(
                     OpenAttempt(
+                        user_id=row["user_id"],
+                        request_id=row["request_id"],
+                        leg=_leg_from_stored(row["leg"]),
+                    )
+                )
+            return found
+
+        return await self._run(_list)
+
+    async def list_open_legs_for_tracking(self) -> list[TrackedLeg]:
+        async def _list(conn: AsyncConnection) -> list[TrackedLeg]:
+            result = await conn.execute(
+                """
+                SELECT user_id, request_id, leg
+                FROM engine_legs
+                WHERE status IN ('OPEN', 'PARTIALLY_FILLED')
+                  AND last_attempt_state = 'PLACED'
+                ORDER BY leg_id
+                """
+            )
+            found: list[TrackedLeg] = []
+            for row in await result.fetchall():
+                found.append(
+                    TrackedLeg(
                         user_id=row["user_id"],
                         request_id=row["request_id"],
                         leg=_leg_from_stored(row["leg"]),

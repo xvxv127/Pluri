@@ -5,7 +5,7 @@ from uuid import UUID
 from pluri_api.domain.enums import RequestType
 from pluri_api.domain.errors import TradingError
 from pluri_api.engine.models import Action, EngineEvent, Leg
-from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt
+from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt, TrackedLeg
 from pluri_api.engine.specs import OrderSpec
 
 
@@ -127,3 +127,9 @@ class EngineRepository(Protocol):
 
     async def list_open_attempts_for_recovery(self) -> list[OpenAttempt]:
         """Recovery only. Stuck SENDING or UNCLEAR attempts, all users, with owner."""
+
+    async def list_open_legs_for_tracking(self) -> list[TrackedLeg]:
+        """Tracking only. OPEN or PARTIALLY_FILLED legs whose last attempt is PLACED.
+
+        System-level, all users, with owner. Ordered by leg_id.
+        """

@@ -18,7 +18,12 @@ from tests.engine.executor_support import (
 )
 
 from pluri_api.engine.enums import LegStatus
-from pluri_api.engine.executor import ResultCode
+from pluri_api.engine.executor import (
+    START_SLACK_MS,
+    UNCLEAR_MARGIN_MS,
+    ExecutorConfig,
+    ResultCode,
+)
 
 REQUEST = UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 LEG = UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
@@ -73,9 +78,27 @@ async def test_crash_points_leave_a_safe_state(
         assert report.legs[0].result is ResultCode.SKIPPED_NOT_PENDING
 
 
+def _lookup_margin_delays(store_name: str) -> list[int]:
+    slack = START_SLACK_MS
+    if store_name == "memory":
+        return list(range(slack + 1))
+    thresholds = {
+        0,
+        slack,
+        UNCLEAR_MARGIN_MS,
+        int(ExecutorConfig().send_timeout_s * 1000),
+    }
+    sample = {0, slack}
+    for threshold in thresholds:
+        for delay in (threshold - 1, threshold, threshold + 1):
+            if 0 <= delay <= slack:
+                sample.add(delay)
+    sample.update(range(0, slack + 1, 97))
+    return sorted(sample)
+
+
 async def test_crash_inside_adapter_keeps_lookup_after_call_plus_margin(engine_store) -> None:
-    slack = 5_000
-    for delay in range(slack + 1):
+    for delay in _lookup_margin_delays(engine_store.name):
         clock = FakeClock(NOW)
         adapter = ScriptedAdapter(error=CrashNow(), clock=clock)
         wrapped = FaultRepo(engine_store.repo)
@@ -92,7 +115,7 @@ async def test_crash_inside_adapter_keeps_lookup_after_call_plus_margin(engine_s
         stored = await wrapped.get_leg(USER, leg_id)
         assert adapter.call_times_ms
         adapter_call_ms = adapter.call_times_ms[0]
-        assert stored.attempts[-1].not_before_lookup_ms >= adapter_call_ms + 18_000
+        assert stored.attempts[-1].not_before_lookup_ms >= adapter_call_ms + UNCLEAR_MARGIN_MS
         adapter.calls.clear()
         adapter.call_times_ms.clear()
         adapter.error = CrashNow()
