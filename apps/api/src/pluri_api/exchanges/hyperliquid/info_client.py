@@ -61,6 +61,10 @@ ALLOWED_INFO_TYPES = frozenset(
         "extraAgents",
         "subAccounts",
         "userAbstraction",
+        # Read-only. Official info rate-limit page gives weight 2 only to a short
+        # list and 20 to all others. activeAssetData is not confirmed on that
+        # short list, so 20 is the conservative value. VERIFY.
+        "activeAssetData",
     }
 )
 
@@ -262,6 +266,8 @@ class HyperliquidInfoClient:
         """Send one allowlisted info request and return the decoded JSON value."""
         if request_type not in ALLOWED_INFO_TYPES or "type" in params:
             raise ValidationFailed("info request type is not allowed")
+        if request_type == "activeAssetData":
+            _require_active_asset_params(params)
         body = {"type": request_type, **params}
         response, _retries = await self._send(request_type, body, info_weight(request_type))
         try:
@@ -349,6 +355,30 @@ class HyperliquidInfoClient:
 def _require_weight(weight: int) -> None:
     if isinstance(weight, bool) or not isinstance(weight, int) or weight <= 0:
         raise ValidationFailed("info rate limit weight must be a positive integer")
+
+
+def _require_active_asset_params(params: dict[str, object]) -> None:
+    if set(params) != {"user", "coin"}:
+        raise ValidationFailed("info activeAssetData parameters are invalid")
+    user = params["user"]
+    coin = params["coin"]
+    if not isinstance(user, str) or not _is_address(user):
+        raise ValidationFailed("info activeAssetData user is not a wallet address")
+    if not isinstance(coin, str) or coin == "" or not _coin_is_plain(coin):
+        raise ValidationFailed("info activeAssetData coin is invalid")
+
+
+def _is_address(value: str) -> bool:
+    if len(value) != 42 or not value.startswith("0x"):
+        return False
+    return all(character in "0123456789abcdefABCDEF" for character in value[2:])
+
+
+def _coin_is_plain(coin: str) -> bool:
+    return all(
+        not character.isspace() and ord(character) >= 32 and ord(character) != 127
+        for character in coin
+    )
 
 
 def _extra_weight(request_type: str, payload: object) -> int:

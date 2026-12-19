@@ -495,6 +495,83 @@ async def run_stage1(runtime: CheckRuntime, log: CheckLog) -> None:
     except Exception:
         unified = False
     log.check("account mode unified", unified)
+    await _probe_active_asset(runtime, log, "BTC")
+    await _probe_active_asset(runtime, log, "ETH")
+    await _probe_position_leverage(runtime, log)
+
+
+def _sorted_keys(value: object) -> str:
+    if not isinstance(value, dict):
+        raise ValueError("reply is not an object")
+    return ",".join(sorted(str(key) for key in value))
+
+
+def _leverage_fields(raw: object) -> tuple[str, str]:
+    if not isinstance(raw, dict):
+        raise ValueError("leverage is not an object")
+    kind = raw.get("type")
+    amount = raw.get("value")
+    if not isinstance(kind, str) or kind == "":
+        raise ValueError("leverage type is not a string")
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)):
+        raise ValueError("leverage value is not a number")
+    return kind, str(amount)
+
+
+async def _probe_active_asset(runtime: CheckRuntime, log: CheckLog, coin: str) -> None:
+    """Read-only activeAssetData probe. VERIFY: not confirmed on the official docs."""
+    label = f"activeAssetData {coin}"
+    try:
+        raw = await runtime.info.post_info(
+            "activeAssetData",
+            user=runtime.master,
+            coin=coin,
+        )
+        keys = _sorted_keys(raw)
+        if not isinstance(raw, dict):
+            raise ValueError("reply is not an object")
+        kind, amount = _leverage_fields(raw.get("leverage"))
+        max_sizes = raw.get("maxTradeSzs")
+        available = raw.get("availableToTrade")
+        if not isinstance(max_sizes, list) or not isinstance(available, list):
+            raise ValueError("trade size lists are missing")
+        log.check(f"{label} keys", True, keys)
+        log.check(f"{label} leverage type", True, kind)
+        log.check(f"{label} leverage value", True, amount)
+        log.check(f"{label} maxTradeSzs length", True, str(len(max_sizes)))
+        log.check(f"{label} availableToTrade length", True, str(len(available)))
+        present = "yes" if "markPx" in raw else "no"
+        log.check(f"{label} markPx present", True, present)
+    except Exception as error:
+        log.check(label, False, type(error).__name__)
+
+
+async def _probe_position_leverage(runtime: CheckRuntime, log: CheckLog) -> None:
+    """Read-only clearinghouse leverage probe. Prints no sizes, prices, margin or PnL."""
+    try:
+        raw = await runtime.info.post_info("clearinghouseState", user=runtime.master)
+        if not isinstance(raw, dict):
+            raise ValueError("clearinghouse reply is not an object")
+        rows = raw.get("assetPositions")
+        if not isinstance(rows, list):
+            raise ValueError("assetPositions is not a list")
+        log.check("clearinghouseState positions", True, str(len(rows)))
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("position row is not an object")
+            position = row.get("position")
+            keys = _sorted_keys(position)
+            if not isinstance(position, dict):
+                raise ValueError("position is not an object")
+            coin = position.get("coin")
+            if not isinstance(coin, str) or coin == "":
+                raise ValueError("position coin is missing")
+            kind, amount = _leverage_fields(position.get("leverage"))
+            log.check(f"position {coin} keys", True, keys)
+            log.check(f"position {coin} leverage type", True, kind)
+            log.check(f"position {coin} leverage value", True, amount)
+    except Exception as error:
+        log.check("clearinghouseState leverage", False, type(error).__name__)
 
 
 async def _cancel_once(
