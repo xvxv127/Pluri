@@ -55,6 +55,7 @@ from pluri_api.domain.errors import (
 )
 from pluri_api.domain.models import (
     Balance,
+    CancelAllResult,
     ExchangeOrder,
     Fill,
     FundingPayment,
@@ -647,7 +648,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         self,
         session: AdapterSession,
         instrument: Instrument | None,
-    ) -> list[ExchangeOrder]:
+    ) -> CancelAllResult:
         self._session(session)
         raise NotSupported("cancel_all")
 

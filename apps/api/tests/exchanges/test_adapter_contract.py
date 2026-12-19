@@ -22,6 +22,7 @@ from pluri_api.domain.enums import (
 from pluri_api.domain.errors import TradingError, ValidationFailed
 from pluri_api.domain.models import (
     Balance,
+    CancelAllResult,
     ExchangeOrder,
     Fill,
     FundingPayment,
@@ -169,8 +170,8 @@ class TestStubAdapter(ExchangeAdapter):
         self,
         session: AdapterSession,
         instrument: Instrument | None,
-    ) -> list[ExchangeOrder]:
-        return []
+    ) -> CancelAllResult:
+        return CancelAllResult(items=[], local_unresolved=False)
 
     async def close_position(
         self,

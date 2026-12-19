@@ -20,6 +20,7 @@ from decimal import Decimal
 from functools import wraps
 
 from pluri_api.domain.enums import (
+    CancelOutcome,
     ConnectionEventKind,
     CredentialStyle,
     ExchangeEnvironment,
@@ -46,6 +47,8 @@ from pluri_api.domain.errors import (
 )
 from pluri_api.domain.models import (
     Balance,
+    CancelAllItem,
+    CancelAllResult,
     ExchangeOrder,
     Fill,
     FundingPayment,
@@ -408,7 +411,7 @@ class FakeExchangeAdapter(ExchangeAdapter):
         self,
         session: AdapterSession,
         instrument: Instrument | None,
-    ) -> list[ExchangeOrder]:
+    ) -> CancelAllResult:
         self._require_session(session)
         account = self._account(session)
         fault = self._plan.take("cancel_all", session.account_ref)
@@ -424,13 +427,24 @@ class FakeExchangeAdapter(ExchangeAdapter):
                 or order.instrument.canonical_symbol == instrument.canonical_symbol
             )
         ]
-        results: list[ExchangeOrder] = []
+        unclear = fault is not None and fault.kind is FaultKind.TIMEOUT_AFTER_SEND
+        conclusive = int(self._clock().timestamp() * 1000) + 18_000 if unclear else None
+        items: list[CancelAllItem] = []
         for order in chosen:
             self._cancel_if_open(account, order)
-            results.append(self._order_view(order))
-        if fault is not None and fault.kind is FaultKind.TIMEOUT_AFTER_SEND:
-            raise self.map_error(_SimulatedTimeout())
-        return results
+            items.append(
+                CancelAllItem.model_validate(
+                    {
+                        "exchange_order_id": order.exchange_order_id,
+                        "client_order_id": order.client_order_id,
+                        "instrument": order.instrument,
+                        "outcome": CancelOutcome.UNKNOWN if unclear else CancelOutcome.CANCELLED,
+                        "conclusive_after_ms": conclusive,
+                        "reason": None,
+                    }
+                )
+            )
+        return CancelAllResult(items=items, local_unresolved=False)
 
     @_translate
     async def close_position(

@@ -61,6 +61,13 @@ class OrderStatus(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+class CancelOutcome(StrEnum):
+    CANCELLED = "CANCELLED"
+    REJECTED = "REJECTED"
+    UNKNOWN = "UNKNOWN"
+    NOT_SENT = "NOT_SENT"
+
+
 class TpSlStyle(StrEnum):
     NONE = "NONE"
     ATTACHED_TO_ORDER = "ATTACHED_TO_ORDER"
