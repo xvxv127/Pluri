@@ -76,6 +76,7 @@ class RecoveryConfig:
     confirm_lookups: int = 2
     # VERIFY: Hyperliquid lookup weight is 22 (userAbstraction 20 + orderStatus 2).
     max_legs_per_run: int = _DEFAULT_MAX_LEGS_PER_RUN
+    unmapped_cooldown_ms: int = 300_000
 
 
 class RecoveryResult(StrEnum):
@@ -93,6 +94,8 @@ class RecoveryResult(StrEnum):
     UNEXPECTED_ERROR = "UNEXPECTED_ERROR"
     DEFERRED_LIMIT = "DEFERRED_LIMIT"
     DEFERRED_RATE_LIMIT = "DEFERRED_RATE_LIMIT"
+    COOLDOWN = "COOLDOWN"
+    NEEDS_REVIEW_RECORDED = "NEEDS_REVIEW_RECORDED"
 
 
 @dataclass(frozen=True)
@@ -137,43 +140,87 @@ class RecoveryJob:
         self._clock = clock
         self._sleeper = sleeper
         self._config = config or RecoveryConfig()
+        self._last_tried_ms: dict[UUID, int] = {}
+        self._cooldown_until_ms: dict[UUID, int] = {}
 
     async def run_once(self) -> RecoveryReport:
         listed = await self._repo.list_open_attempts_for_recovery()
-        ordered = sorted(listed, key=_oldest_first)
+        now = self._clock.now_ms()
+        open_ids = {item.leg.leg_id for item in listed}
+        self._drop_closed(open_ids)
+        cooling: list[OpenAttempt] = []
+        eligible: list[OpenAttempt] = []
+        for item in listed:
+            until = self._cooldown_until_ms.get(item.leg.leg_id)
+            if until is not None and now < until:
+                cooling.append(item)
+            else:
+                eligible.append(item)
+        eligible.sort(key=self._fair_order)
         limit = self._config.max_legs_per_run
-        selected = ordered[:limit]
-        deferred = ordered[limit:]
+        selected = eligible[:limit]
+        deferred = eligible[limit:]
+        for item in selected:
+            self._last_tried_ms[item.leg.leg_id] = now
         reports: dict[UUID, RecoveryItem] = {
             item.leg.leg_id: RecoveryItem(
-                leg_id=item.leg.leg_id, result=RecoveryResult.DEFERRED_LIMIT
+                leg_id=item.leg.leg_id, result=RecoveryResult.COOLDOWN
             )
-            for item in deferred
+            for item in cooling
         }
+        reports.update(
+            {
+                item.leg.leg_id: RecoveryItem(
+                    leg_id=item.leg.leg_id, result=RecoveryResult.DEFERRED_LIMIT
+                )
+                for item in deferred
+            }
+        )
         semaphore = asyncio.Semaphore(self._config.max_concurrency)
         rate_limited = asyncio.Event()
 
         async def run_one(item: OpenAttempt) -> None:
             async with semaphore:
                 try:
-                    reports[item.leg.leg_id] = await self._recover_leg(item, rate_limited)
+                    result = await self._recover_leg(item, rate_limited)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     logger.info(
                         "leg %s error %s", item.leg.leg_id, type(exc).__name__
                     )
-                    reports[item.leg.leg_id] = RecoveryItem(
+                    result = RecoveryItem(
                         leg_id=item.leg.leg_id,
                         result=RecoveryResult.UNEXPECTED_ERROR,
                         error_class=type(exc).__name__,
                     )
+                reports[item.leg.leg_id] = result
+                self._remember_result(item.leg.leg_id, result.result)
 
         if selected:
             await asyncio.gather(*(run_one(item) for item in selected))
 
-        ordered_ids = [item.leg.leg_id for item in ordered]
+        ordered_ids = [item.leg.leg_id for item in cooling]
+        ordered_ids.extend(item.leg.leg_id for item in eligible)
         return RecoveryReport(legs=tuple(reports[leg_id] for leg_id in ordered_ids))
+
+    def _drop_closed(self, open_ids: set[UUID]) -> None:
+        for store in (self._last_tried_ms, self._cooldown_until_ms):
+            for leg_id in [key for key in store if key not in open_ids]:
+                del store[leg_id]
+
+    def _fair_order(self, item: OpenAttempt) -> tuple[int, int, str]:
+        last = item.leg.attempts[-1]
+        tried = self._last_tried_ms.get(item.leg.leg_id, 0)
+        return (tried, last.not_before_lookup_ms, str(item.leg.leg_id))
+
+    def _remember_result(self, leg_id: UUID, result: RecoveryResult) -> None:
+        if result is RecoveryResult.FOUND_UNMAPPED:
+            self._cooldown_until_ms[leg_id] = (
+                self._clock.now_ms() + self._config.unmapped_cooldown_ms
+            )
+            return
+        self._cooldown_until_ms.pop(leg_id, None)
 
     async def run_loop(self, interval_s: float, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
@@ -372,6 +419,9 @@ class RecoveryJob:
             return self._done(
                 leg, last.attempt_no, written.result, written.error_class
             )
+        stored = written.leg
+        if stored is not None and stored.status is LegStatus.NEEDS_REVIEW:
+            return self._done(leg, last.attempt_no, RecoveryResult.NEEDS_REVIEW_RECORDED)
         result = (
             RecoveryResult.RESOLVED_REFUSED
             if isinstance(mapped, (LookupRejected, AdapterRejected))
@@ -475,11 +525,6 @@ class RecoveryJob:
         return RecoveryItem(leg_id=leg.leg_id, result=result, error_class=error_class)
 
 
-def _oldest_first(item: OpenAttempt) -> tuple[int, str]:
-    last = item.leg.attempts[-1]
-    return (last.not_before_lookup_ms, str(item.leg.leg_id))
-
-
 def _unclear_ready_at(leg: Leg) -> int:
     last = leg.attempts[-1]
     conclusive = last.conclusive_after_ms
@@ -515,11 +560,9 @@ def _map_found(leg: Leg, order: ExchangeOrder) -> EngineEvent | None:
     if status is OrderStatus.EXPIRED:
         status = OrderStatus.CANCELLED
     oid = order.exchange_order_id
-    if (
-        status in PLACED_ORDER_STATUSES
-        and oid is not None
-        and fill_matches_status(status, filled, leg.quantity)
-    ):
+    overfill = filled > leg.quantity and status in PLACED_ORDER_STATUSES
+    consistent = fill_matches_status(status, filled, leg.quantity)
+    if status in PLACED_ORDER_STATUSES and oid is not None and (consistent or overfill):
         if leg.status is LegStatus.UNCLEAR:
             return LookupFound(
                 sequence=leg.last_sequence + 1,
