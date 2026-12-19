@@ -4,7 +4,7 @@ from decimal import Decimal
 from pluri_api.domain.enums import OrderStatus
 from pluri_api.domain.errors import TradingError
 from pluri_api.domain.ids import derive_client_order_id
-from pluri_api.engine.enums import ActionStatus, AttemptState, LegStatus
+from pluri_api.engine.enums import ActionStatus, AttemptState, LegStatus, ManualResolution
 from pluri_api.engine.models import (
     Action,
     AdapterNotSent,
@@ -20,6 +20,7 @@ from pluri_api.engine.models import (
     LookupFound,
     LookupNotFound,
     LookupRejected,
+    ManualResolved,
     PreflightFailed,
     ResendRequested,
     fill_matches_status,
@@ -145,6 +146,9 @@ def apply(leg: Leg, event: EngineEvent) -> Leg:
     if event.sequence != leg.last_sequence + 1:
         raise IllegalTransition("event sequence is out of order")
 
+    if isinstance(event, ManualResolved):
+        return _manual_resolved(leg, event)
+
     if _is_contradiction(leg, event):
         return _needs_review(leg, event)
 
@@ -187,6 +191,8 @@ def apply(leg: Leg, event: EngineEvent) -> Leg:
         return _cancel_confirmed(leg, event)
     if isinstance(event, ResendRequested):
         return _resend_requested(leg, event)
+    if isinstance(event, ManualResolved):
+        return _manual_resolved(leg, event)
     raise IllegalTransition("event type is not recognised")
 
 
@@ -346,6 +352,77 @@ def _cancel_confirmed(leg: Leg, event: CancelConfirmed) -> Leg:
     if event.attempt_no != leg.attempts[-1].attempt_no:
         raise IllegalTransition("CancelConfirmed must name the last attempt")
     return _commit(leg, event, status=LegStatus.CANCELLED)
+
+
+def _manual_resolved(leg: Leg, event: ManualResolved) -> Leg:
+    """Apply a human decision. The operator fill replaces the recorded fill.
+
+    The human report is the truth, even when the fill is lower than the
+    recorded value. The previous value stays in the event log.
+    """
+    if leg.status not in {LegStatus.NEEDS_REVIEW, LegStatus.UNCLEAR}:
+        raise IllegalTransition("manual resolution is allowed only from NEEDS_REVIEW or UNCLEAR")
+    if not leg.attempts:
+        raise IllegalTransition("manual resolution requires an attempt")
+    last = leg.attempts[-1]
+    if event.resolution is ManualResolution.FILLED:
+        if event.filled_quantity != leg.quantity:
+            raise IllegalTransition("FILLED requires filled_quantity equal to quantity")
+        attempts = _update_last(
+            leg,
+            state=AttemptState.PLACED,
+            conclusive_after_ms=None,
+            exchange_order_id=(
+                event.exchange_order_id
+                if event.exchange_order_id is not None
+                else last.exchange_order_id
+            ),
+        )
+        return _commit(
+            leg,
+            event,
+            status=LegStatus.FILLED,
+            filled_quantity=event.filled_quantity,
+            attempts=attempts,
+        )
+    if event.resolution is ManualResolution.CANCELLED:
+        if event.filled_quantity > leg.quantity:
+            raise IllegalTransition("CANCELLED filled_quantity cannot exceed quantity")
+        attempts = _update_last(
+            leg,
+            state=AttemptState.PLACED,
+            conclusive_after_ms=None,
+            exchange_order_id=(
+                event.exchange_order_id
+                if event.exchange_order_id is not None
+                else last.exchange_order_id
+            ),
+        )
+        return _commit(
+            leg,
+            event,
+            status=LegStatus.CANCELLED,
+            filled_quantity=event.filled_quantity,
+            attempts=attempts,
+        )
+    if event.filled_quantity != 0:
+        raise IllegalTransition("NOT_PLACED requires filled_quantity of zero")
+    if last.state is AttemptState.PLACED:
+        raise IllegalTransition("a placed attempt cannot be resolved as NOT_PLACED")
+    attempts = leg.attempts
+    if last.state in {AttemptState.SENDING, AttemptState.UNCLEAR}:
+        attempts = _update_last(
+            leg,
+            state=AttemptState.NOT_PLACED,
+            conclusive_after_ms=None,
+        )
+    return _commit(
+        leg,
+        event,
+        status=LegStatus.NOT_PLACED,
+        filled_quantity=event.filled_quantity,
+        attempts=attempts,
+    )
 
 
 def _resend_requested(leg: Leg, event: ResendRequested) -> Leg:

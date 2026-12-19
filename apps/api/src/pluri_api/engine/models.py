@@ -7,7 +7,7 @@ from pluri_api.domain.enums import OrderStatus
 from pluri_api.domain.ids import derive_client_order_id
 from pluri_api.domain.models import DomainModel, ShortId, Text
 from pluri_api.domain.money import NonNegativeDecimal, PositiveDecimal
-from pluri_api.engine.enums import AttemptState, LegStatus
+from pluri_api.engine.enums import ActorKind, AttemptState, LegStatus, ManualResolution
 
 LIVE_ATTEMPT_STATES = frozenset({AttemptState.SENDING, AttemptState.UNCLEAR})
 PLACED_ORDER_STATUSES = frozenset(
@@ -260,6 +260,22 @@ class ResendRequested(_AttemptEvent):
     now_ms: NonNegInt
 
 
+class ManualResolved(DomainModel):
+    """Human override for a NEEDS_REVIEW or UNCLEAR leg.
+
+    The operator's filled_quantity replaces the recorded one, even if lower.
+    The human report is the truth, and the previous value stays in the event log.
+    """
+
+    sequence: SequenceNo
+    resolution: ManualResolution
+    filled_quantity: NonNegativeDecimal
+    exchange_order_id: Text | None = None
+    note: Text
+    actor: ShortId
+    actor_kind: ActorKind
+
+
 EngineEvent = (
     PreflightFailed
     | AttemptStarted
@@ -273,4 +289,5 @@ EngineEvent = (
     | FillUpdate
     | CancelConfirmed
     | ResendRequested
+    | ManualResolved
 )

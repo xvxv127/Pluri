@@ -4,7 +4,7 @@ from uuid import UUID
 from pluri_api.domain.enums import OrderSide, OrderStatus, OrderType, TimeInForce
 from pluri_api.domain.ids import derive_client_order_id
 from pluri_api.domain.models import Instrument
-from pluri_api.engine.enums import AttemptState, LegStatus
+from pluri_api.engine.enums import ActorKind, AttemptState, LegStatus, ManualResolution
 from pluri_api.engine.machine import apply
 from pluri_api.engine.models import (
     Action,
@@ -20,6 +20,7 @@ from pluri_api.engine.models import (
     LookupFound,
     LookupNotFound,
     LookupRejected,
+    ManualResolved,
     PreflightFailed,
     ResendRequested,
 )
@@ -286,6 +287,16 @@ def sample_event(leg: Leg, event_type: type) -> object:
         return CancelConfirmed(sequence=sequence, attempt_no=attempt_no)
     if event_type is ResendRequested:
         return ResendRequested(sequence=sequence, attempt_no=attempt_no, now_ms=NOW_LATE)
+    if event_type is ManualResolved:
+        return ManualResolved(
+            sequence=sequence,
+            resolution=ManualResolution.FILLED,
+            filled_quantity=leg.quantity,
+            exchange_order_id=ORDER_ID,
+            note="checked",
+            actor="op1",
+            actor_kind=ActorKind.OPERATOR,
+        )
     raise ValueError(f"unknown event type {event_type}")
 
 

@@ -25,7 +25,7 @@ from tests.engine.helpers import (
 )
 
 from pluri_api.domain.enums import OrderStatus, RequestType
-from pluri_api.engine.enums import AttemptState, LegStatus
+from pluri_api.engine.enums import ActorKind, AttemptState, LegStatus, ManualResolution
 from pluri_api.engine.machine import IllegalTransition, fold
 from pluri_api.engine.models import (
     Action,
@@ -39,6 +39,7 @@ from pluri_api.engine.models import (
     LookupFound,
     LookupNotFound,
     LookupRejected,
+    ManualResolved,
     PreflightFailed,
     ResendRequested,
 )
@@ -795,6 +796,7 @@ _KINDS = (
     "cancel",
     "resend",
     "preflight",
+    "manual",
 )
 
 
@@ -859,6 +861,15 @@ def _event(kind: str, sequence: int, attempt_no: int, filled: Decimal, now_ms: i
         )
     if kind == "cancel":
         return CancelConfirmed(sequence=sequence, attempt_no=max(attempt_no, 1))
+    if kind == "manual":
+        return ManualResolved(
+            sequence=sequence,
+            resolution=ManualResolution.CANCELLED,
+            filled_quantity=Decimal("0"),
+            note="checked",
+            actor="op1",
+            actor_kind=ActorKind.OPERATOR,
+        )
     return ResendRequested(sequence=sequence, attempt_no=max(attempt_no, 1), now_ms=now_ms)
 
 

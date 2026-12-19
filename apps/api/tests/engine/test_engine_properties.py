@@ -5,7 +5,7 @@ from hypothesis import strategies as st
 from tests.engine.helpers import ORDER_ID, pending_leg
 
 from pluri_api.domain.enums import OrderStatus
-from pluri_api.engine.enums import AttemptState, LegStatus
+from pluri_api.engine.enums import ActorKind, AttemptState, LegStatus, ManualResolution
 from pluri_api.engine.machine import IllegalTransition, apply, fold
 from pluri_api.engine.models import (
     AdapterNotSent,
@@ -18,6 +18,7 @@ from pluri_api.engine.models import (
     LookupFound,
     LookupNotFound,
     LookupRejected,
+    ManualResolved,
     PreflightFailed,
     ResendRequested,
 )
@@ -41,6 +42,7 @@ _EVENT_KINDS = (
     "fill",
     "cancel",
     "resend",
+    "manual",
 )
 
 
@@ -109,6 +111,15 @@ def _event(kind: str, sequence: int, attempt_no: int, filled: Decimal, now_ms: i
         )
     if kind == "cancel":
         return CancelConfirmed(sequence=sequence, attempt_no=max(attempt_no, 1))
+    if kind == "manual":
+        return ManualResolved(
+            sequence=sequence,
+            resolution=ManualResolution.CANCELLED,
+            filled_quantity=Decimal("0"),
+            note="checked",
+            actor="op1",
+            actor_kind=ActorKind.OPERATOR,
+        )
     return ResendRequested(
         sequence=sequence, attempt_no=max(attempt_no, 1), now_ms=now_ms
     )
@@ -169,9 +180,11 @@ def test_random_event_sequences_keep_invariants(
         except Exception as exc:  # noqa: BLE001
             raise AssertionError(f"only IllegalTransition may be raised, got {exc!r}") from exc
         if previous_status is LegStatus.UNCLEAR and nxt.status is not LegStatus.UNCLEAR:
-            assert kind in {"found", "not_found", "lookup_rejected"}
-        if previous_status is LegStatus.NEEDS_REVIEW:
-            assert nxt.status is LegStatus.NEEDS_REVIEW
+            assert kind in {"found", "not_found", "lookup_rejected", "manual"}
+        if previous_status is LegStatus.NEEDS_REVIEW and nxt.status is LegStatus.NEEDS_REVIEW:
+            pass
+        elif previous_status is LegStatus.NEEDS_REVIEW:
+            assert kind == "manual"
         if previous_status in {
             LegStatus.FILLED,
             LegStatus.CANCELLED,
@@ -181,7 +194,11 @@ def test_random_event_sequences_keep_invariants(
                 assert nxt.status is LegStatus.NEEDS_REVIEW
                 assert kind in {"placed", "found", "fill"}
         if nxt.status is not LegStatus.NEEDS_REVIEW:
-            assert nxt.filled_quantity >= previous_fill or nxt.status is LegStatus.PENDING
+            assert (
+                nxt.filled_quantity >= previous_fill
+                or nxt.status is LegStatus.PENDING
+                or kind == "manual"
+            )
         _invariants(nxt)
         applied.append(event)
         previous_fill = nxt.filled_quantity

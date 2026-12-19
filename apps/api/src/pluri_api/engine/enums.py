@@ -29,6 +29,21 @@ class AttemptState(StrEnum):
     NOT_SENT = "NOT_SENT"
 
 
+class ManualResolution(StrEnum):
+    """Human decision that can close a NEEDS_REVIEW or UNCLEAR leg."""
+
+    FILLED = "FILLED"
+    CANCELLED = "CANCELLED"
+    NOT_PLACED = "NOT_PLACED"
+
+
+class ActorKind(StrEnum):
+    """Who recorded a manual resolution. Authorization is not decided here."""
+
+    OPERATOR = "OPERATOR"
+    USER = "USER"
+
+
 class ActionStatus(StrEnum):
     """Derived from the legs. Never stored as the source of truth."""
 

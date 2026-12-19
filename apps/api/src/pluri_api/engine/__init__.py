@@ -1,6 +1,12 @@
 """Pure execution-engine state. No clocks, no I/O, no adapter calls."""
 
-from pluri_api.engine.enums import ActionStatus, AttemptState, LegStatus
+from pluri_api.engine.enums import (
+    ActionStatus,
+    ActorKind,
+    AttemptState,
+    LegStatus,
+    ManualResolution,
+)
 from pluri_api.engine.machine import (
     IllegalTransition,
     apply,
@@ -23,6 +29,7 @@ from pluri_api.engine.models import (
     LookupFound,
     LookupNotFound,
     LookupRejected,
+    ManualResolved,
     PreflightFailed,
     ResendRequested,
 )
@@ -42,9 +49,12 @@ __all__ = [
     "IllegalTransition",
     "Leg",
     "LegStatus",
+    "ActorKind",
     "LookupFound",
     "LookupNotFound",
     "LookupRejected",
+    "ManualResolution",
+    "ManualResolved",
     "PreflightFailed",
     "ResendRequested",
     "apply",
