@@ -93,11 +93,12 @@ State table:
 | UNCLEAR | LookupFound | OPEN, PARTIALLY_FILLED, FILLED or CANCELLED |
 | UNCLEAR | LookupNotFound at or after max(conclusive_after_ms, not_before_lookup_ms) | NOT_PLACED |
 | UNCLEAR | LookupNotFound before that time | unchanged |
+| UNCLEAR | LookupRejected | REJECTED |
 | OPEN or PARTIALLY_FILLED | FillUpdate | OPEN, PARTIALLY_FILLED or FILLED, fills never decrease |
 | OPEN or PARTIALLY_FILLED | CancelConfirmed | CANCELLED, filled quantity kept |
 | REJECTED, NOT_PLACED or FAILED_NOT_SENT | ResendRequested then AttemptStarted | PENDING then SENDING, next attempt number |
 
-UNCLEAR is resolved only by lookup events. A lookup that finds nothing before `max(conclusive_after_ms, not_before_lookup_ms)` is not proof. Nothing else, including a resend or an adapter result, may move an UNCLEAR leg.
+UNCLEAR is resolved only by lookup events: LookupFound, LookupNotFound, and LookupRejected. LookupRejected is a refusal, not an order report. A lookup that finds nothing before `max(conclusive_after_ms, not_before_lookup_ms)` is not proof. Nothing else, including a resend or an adapter result, may move an UNCLEAR leg.
 
 Contradictions go to NEEDS_REVIEW instead of being ignored: an order report for an attempt already marked NOT_PLACED, REJECTED or NOT_SENT; a fill above the leg quantity; an order report that lowers the filled quantity; a FillUpdate, AdapterPlaced or LookupFound on FILLED or CANCELLED whose filled quantity is greater than the recorded fill; any order report on SKIPPED_INVALID; any order report naming an attempt that does not exist. NEEDS_REVIEW is absorbing until a later human resolve. Equal or lower reports on FILLED or CANCELLED stay absorbed, except a lower filled quantity, which is a contradiction.
 
@@ -125,7 +126,15 @@ Anything that is not a clear refusal and not proven unsent is UNCLEAR. A Hyperli
 
 Each leg stores an immutable order spec: the same fields as OrderIntent except `client_order_id`, including the instrument snapshot taken at submit time. Recovery needs that instrument, and a re-send needs the whole order. The stored instrument is a snapshot from submit time, because tick size, lot size and min notional can change. A re-send must re-run preflight against fresh instrument data before using the stored spec (E4b / preflight stage). `create_action` stores the action, legs and specs in one transaction. The repository refuses specs that disagree with their leg, so recovery and re-send can trust the stored spec. A well-formed repeat returns the original action and ignores the new spec contents.
 
-The executor does not yet track fills for resting orders, run recovery, re-send, close, cancel, or set leverage.
+The recovery job looks up stuck SENDING and UNCLEAR legs by client order id. It never sends, cancels, or re-sends. A SENDING leg is left alone until `not_before_lookup_ms + grace_ms`. An UNCLEAR leg is looked up on every run, because a found order is proof at any time. A found OPEN, PARTIALLY_FILLED, FILLED, CANCELLED, or EXPIRED order is recorded as placed. A found REJECTED order with fill 0 is recorded as LookupRejected or AdapterRejected with reason RejectedOnLookup. UNKNOWN, a REJECTED order with a fill, or an inconsistent order is FOUND_UNMAPPED and left for manual resolution.
+
+A missing order is not proof on the first None. Before NOT_PLACED the job looks up twice, with `confirm_delay_s` between the two lookups, and both answers must be None at or after the conclusive time. A stale first None followed by a found order is recorded as found. A SENDING leg that is still missing after the grace moves SENDING to UNCLEAR with AdapterUnclear, then LookupNotFound. An early LookupNotFound is never stored.
+
+Each run examines at most `max_legs_per_run` legs, oldest first. The rest are DEFERRED_LIMIT. If one lookup raises RateLimited, that leg is LOOKUP_FAILED and the remaining legs in that run are DEFERRED_RATE_LIMIT. Hyperliquid lookup weight is 22 (userAbstraction 20 + orderStatus 2). VERIFY.
+
+Recovery does not track fills for OPEN legs, re-send, cancel, or resolve FOUND_UNMAPPED. Open items: Hyperliquid UNKNOWN partial-fill orders stay FOUND_UNMAPPED until the live reply shape is verified.
+
+The executor does not yet track fills for resting orders, re-send, close, cancel, or set leverage.
 
 Executor safety argument: a crash before AttemptStarted leaves the leg PENDING and nothing was sent. A crash after that commit and before the adapter call leaves SENDING with the attempt; a later execute_action does not send again. A crash inside the adapter call, or after the adapter returned and before the outcome commit, also leaves SENDING; recovery finds it through `list_open_attempts_for_recovery`. A crash after the outcome commit leaves the recorded terminal or UNCLEAR state. The adapter is never called twice for the same attempt.
 
