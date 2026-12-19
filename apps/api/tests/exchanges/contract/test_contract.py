@@ -752,12 +752,23 @@ async def test_unknown_outcomes_are_not_retried(harness: ContractHarness) -> Non
         harness, lambda: adapter.place_order(session, intent)
     )
     assert again.exchange_order_id == found.exchange_order_id
-    after_fills = [
-        fill
-        for fill in await adapter.get_fills(session, _since())
-        if _fill_matches_order(fill, harness.client_id("after"), found.exchange_order_id)
-    ]
-    assert len(after_fills) == 1
+    after_fills = await adapter.get_fills(session, _since())
+    after_positions = await adapter.get_positions(session)
+    assert after_fills
+    after_id = harness.client_id("after")
+    assert all(
+        _fill_matches_order(fill, after_id, found.exchange_order_id) for fill in after_fills
+    )
+    order_sign = Decimal("1") if found.order_side is OrderSide.BUY else Decimal("-1")
+    fill_quantity = sum((order_sign * fill.quantity for fill in after_fills), Decimal("0"))
+    net_position = sum(
+        (
+            position.size if position.side is PositionSide.LONG else -position.size
+            for position in after_positions
+        ),
+        Decimal("0"),
+    )
+    assert net_position == fill_quantity
 
     quiet, quiet_session, quiet_instrument = _ready(harness)
     injector = _faults(harness)
