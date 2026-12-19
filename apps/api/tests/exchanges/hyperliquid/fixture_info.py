@@ -31,6 +31,7 @@ class FixtureInfo:
             "67322206846": load_json("testnet_account/orderStatus_rejected_oid.json"),
         }
         self.unknown_order = load_json("testnet_account/orderStatus_unknown_oid.json")
+        self.extra_agents = load_json("testnet_account/extraAgents.json")
         self.fill_pages: list[object] | None = None
         self.funding_pages: list[object] | None = None
         self.fail_after: dict[str, int] = {}
@@ -60,6 +61,8 @@ class FixtureInfo:
             return self.open_orders
         if request_type == "orderStatus":
             return self.order_status.get(str(params.get("oid")), self.unknown_order)
+        if request_type == "extraAgents":
+            return self.extra_agents
         if request_type == "userFillsByTime":
             return self._page(self.fill_pages, self.fills, "_fill_page")
         if request_type == "userFunding":
