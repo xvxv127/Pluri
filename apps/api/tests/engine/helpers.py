@@ -91,8 +91,14 @@ def default_spec(
 def specs_for_action(
     action: Action, spec: OrderSpec | None = None
 ) -> dict[UUID, OrderSpec]:
-    chosen = spec or default_spec()
-    return {leg.leg_id: chosen for leg in action.legs}
+    if spec is not None:
+        return {leg.leg_id: spec for leg in action.legs}
+    return {
+        leg.leg_id: default_spec(
+            exchange_code=leg.exchange_code, quantity=leg.quantity
+        )
+        for leg in action.legs
+    }
 
 
 def attempt(

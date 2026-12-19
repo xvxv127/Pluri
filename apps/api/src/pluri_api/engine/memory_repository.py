@@ -22,7 +22,7 @@ from pluri_api.engine.serialization import (
     event_to_payload,
     payloads_equal,
 )
-from pluri_api.engine.specs import OrderSpec, require_specs
+from pluri_api.engine.specs import OrderSpec, require_matching_specs
 
 _OPEN_ATTEMPTS = frozenset({AttemptState.SENDING, AttemptState.UNCLEAR})
 
@@ -107,10 +107,10 @@ class InMemoryEngineRepository:
                 if not is_fresh_leg(leg):
                     raise InvalidNewAction("create_action requires a fresh PENDING leg")
             try:
-                require_specs({leg.leg_id for leg in action.legs}, specs)
+                require_matching_specs(action.legs, specs)
             except ValueError:
                 raise InvalidNewAction(
-                    "create_action requires exactly one spec per leg"
+                    "create_action requires a matching spec for every leg"
                 ) from None
             key = (user_id, action.request_id)
             existing = self._actions.get(key)

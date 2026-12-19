@@ -40,7 +40,7 @@ from pluri_api.engine.serialization import (
 )
 from pluri_api.engine.specs import (
     OrderSpec,
-    require_specs,
+    require_matching_specs,
     spec_from_payload,
     spec_to_payload,
 )
@@ -93,10 +93,10 @@ class PostgresEngineRepository:
             if not is_fresh_leg(leg):
                 raise InvalidNewAction("create_action requires a fresh PENDING leg")
         try:
-            require_specs({leg.leg_id for leg in action.legs}, specs)
+            require_matching_specs(action.legs, specs)
         except ValueError:
             raise InvalidNewAction(
-                "create_action requires exactly one spec per leg"
+                "create_action requires a matching spec for every leg"
             ) from None
 
         async def _create(conn: AsyncConnection) -> tuple[ActionRecord, Action, bool]:

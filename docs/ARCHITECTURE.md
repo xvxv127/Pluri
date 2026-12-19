@@ -123,7 +123,7 @@ Result codes: SENT_RECORDED, REFUSED_RECORDED, NOT_SENT_RECORDED, UNCLEAR_RECORD
 
 Anything that is not a clear refusal and not proven unsent is UNCLEAR. A Hyperliquid `place_order` UNKNOWN status, including a GTC or ALO partial fill that rests on the book, maps to AdapterUnclear. E4's recovery lookup is what resolves that UNCLEAR leg.
 
-Each leg stores an immutable order spec: the same fields as OrderIntent except `client_order_id`, including the instrument snapshot taken at submit time. Recovery needs that instrument, and a re-send needs the whole order. The stored instrument is a snapshot from submit time, because tick size, lot size and min notional can change. A re-send must re-run preflight against fresh instrument data before using the stored spec (E4b / preflight stage). `create_action` stores the action, legs and specs in one transaction. A well-formed repeat returns the original action and ignores the new spec contents.
+Each leg stores an immutable order spec: the same fields as OrderIntent except `client_order_id`, including the instrument snapshot taken at submit time. Recovery needs that instrument, and a re-send needs the whole order. The stored instrument is a snapshot from submit time, because tick size, lot size and min notional can change. A re-send must re-run preflight against fresh instrument data before using the stored spec (E4b / preflight stage). `create_action` stores the action, legs and specs in one transaction. The repository refuses specs that disagree with their leg, so recovery and re-send can trust the stored spec. A well-formed repeat returns the original action and ignores the new spec contents.
 
 The executor does not yet track fills for resting orders, run recovery, re-send, close, cancel, or set leverage.
 

@@ -661,6 +661,91 @@ async def check_malformed_repeat_is_refused(repo: EngineRepository) -> None:
     assert await repo.get_order_spec(USER, LEG_ID) == original
 
 
+async def _assert_nothing_stored(repo: EngineRepository, *leg_ids) -> None:
+    with pytest.raises(NotFound):
+        await repo.get_action(USER, REQUEST_ID)
+    with pytest.raises(NotFound):
+        await repo.get_order_specs(USER, REQUEST_ID)
+    for leg_id in leg_ids or (LEG_ID,):
+        with pytest.raises(NotFound):
+            await repo.get_leg(USER, leg_id)
+        with pytest.raises(NotFound):
+            await repo.get_order_spec(USER, leg_id)
+
+
+async def check_create_refuses_spec_quantity_mismatch(repo: EngineRepository) -> None:
+    action = _action()
+    with pytest.raises(InvalidNewAction) as caught:
+        await repo.create_action(
+            USER,
+            action,
+            RequestType.OPEN,
+            FINGERPRINT,
+            NOW,
+            {LEG_ID: default_spec(quantity=Decimal("2"))},
+        )
+    assert caught.value.code == "invalid_new_action"
+    await _assert_nothing_stored(repo, LEG_ID)
+
+
+async def check_create_refuses_spec_exchange_mismatch(repo: EngineRepository) -> None:
+    action = _action()
+    with pytest.raises(InvalidNewAction) as caught:
+        await repo.create_action(
+            USER,
+            action,
+            RequestType.OPEN,
+            FINGERPRINT,
+            NOW,
+            {LEG_ID: default_spec(exchange_code="other")},
+        )
+    assert caught.value.code == "invalid_new_action"
+    await _assert_nothing_stored(repo, LEG_ID)
+
+
+async def check_create_refuses_one_mismatching_spec_among_legs(
+    repo: EngineRepository,
+) -> None:
+    action = _action(pending_leg(), with_leg_id(pending_leg(), OTHER_LEG_ID))
+    specs = {
+        LEG_ID: default_spec(),
+        OTHER_LEG_ID: default_spec(quantity=Decimal("2")),
+    }
+    with pytest.raises(InvalidNewAction) as caught:
+        await repo.create_action(USER, action, RequestType.OPEN, FINGERPRINT, NOW, specs)
+    assert caught.value.code == "invalid_new_action"
+    await _assert_nothing_stored(repo, LEG_ID, OTHER_LEG_ID)
+
+
+async def check_repeat_create_with_mismatching_spec_is_refused(
+    repo: EngineRepository,
+) -> None:
+    await _create(repo)
+    before_record, before_action = await repo.get_action(USER, REQUEST_ID)
+    original = await repo.get_order_spec(USER, LEG_ID)
+    repeat_leg_id = uuid4()
+    repeat_action = Action(
+        request_id=REQUEST_ID,
+        legs=(pending_leg(leg_id=repeat_leg_id),),
+    )
+    with pytest.raises(InvalidNewAction) as caught:
+        await repo.create_action(
+            USER,
+            repeat_action,
+            RequestType.OPEN,
+            FINGERPRINT,
+            NOW,
+            {repeat_leg_id: default_spec(quantity=Decimal("2"))},
+        )
+    assert caught.value.code == "invalid_new_action"
+    record, action = await repo.get_action(USER, REQUEST_ID)
+    assert record == before_record
+    assert action == before_action
+    assert await repo.get_order_spec(USER, LEG_ID) == original
+    with pytest.raises(NotFound):
+        await repo.get_leg(USER, repeat_leg_id)
+
+
 CONTRACT_CHECKS = (
     check_create_new_repeat_and_conflict,
     check_same_request_id_for_two_users,
@@ -689,6 +774,10 @@ CONTRACT_CHECKS = (
     check_order_spec_user_scoping,
     check_repeat_create_ignores_new_specs,
     check_malformed_repeat_is_refused,
+    check_create_refuses_spec_quantity_mismatch,
+    check_create_refuses_spec_exchange_mismatch,
+    check_create_refuses_one_mismatching_spec_among_legs,
+    check_repeat_create_with_mismatching_spec_is_refused,
 )
 
 

@@ -14,6 +14,7 @@ from pluri_api.domain.models import (
     PositiveInt,
 )
 from pluri_api.domain.money import PositiveDecimal
+from pluri_api.engine.models import Leg
 from pluri_api.engine.records import _reject_floats
 
 PLACEHOLDER_CLIENT_ORDER_ID = "placeholder"
@@ -83,3 +84,16 @@ def require_specs(leg_ids: set[UUID], specs: Mapping[UUID, OrderSpec]) -> None:
     """Exactly one spec per call leg. Missing or extra keys are refused."""
     if set(specs) != leg_ids:
         raise ValueError("exactly one spec per leg is required")
+
+
+def require_matching_specs(
+    legs: tuple[Leg, ...], specs: Mapping[UUID, OrderSpec]
+) -> None:
+    """Exactly one spec per leg, and each spec agrees with its leg."""
+    require_specs({leg.leg_id for leg in legs}, specs)
+    for leg in legs:
+        spec = specs[leg.leg_id]
+        if spec.quantity != leg.quantity:
+            raise ValueError("spec quantity must match the leg")
+        if spec.instrument.exchange_code != leg.exchange_code:
+            raise ValueError("spec exchange_code must match the leg")

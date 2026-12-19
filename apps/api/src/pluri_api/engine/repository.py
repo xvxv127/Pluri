@@ -28,7 +28,7 @@ class NotFound(TradingError):
 
 
 class InvalidNewAction(TradingError):
-    """create_action was given a non-fresh leg or a bad spec mapping."""
+    """create_action was given a non-fresh leg or a spec that does not match."""
 
     code = "invalid_new_action"
 
@@ -79,7 +79,8 @@ class EngineRepository(Protocol):
 
         Every leg must be fresh: PENDING, no attempts, filled_quantity 0,
         version 0, last_sequence 0. specs must contain exactly one OrderSpec
-        per leg of this call's action. Otherwise InvalidNewAction, and nothing
+        per leg of this call's action, and each spec must agree with its leg
+        on quantity and exchange_code. Otherwise InvalidNewAction, and nothing
         is stored. A reused leg_id raises LegIdConflict.
         The same user, request_id and fingerprint returns the existing action
         with created=False and ignores the new spec contents. A different
