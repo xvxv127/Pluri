@@ -1,0 +1,64 @@
+# Live testnet check for the Hyperliquid adapter
+
+This runbook is for the project owner. Run every command from `apps/api`.
+The script talks only to Hyperliquid testnet. It never uses mainnet.
+
+Do not paste keys, addresses, order ids, or raw exchange replies back.
+
+## Before you start
+
+1. `apps/api/.env.local` must already hold the testnet master address, agent
+   address, and agent key. Do not put those values in chat.
+2. Use the project virtualenv Python.
+3. Run the stages in order. Stop if a stage prints `STAGE FAIL` or
+   `MANUAL CHECK NEEDED`.
+
+## Commands
+
+Dry run. Prints the plan and sends nothing:
+
+```
+.\.venv\Scripts\python.exe scripts\check_hyperliquid_adapter_live.py
+```
+
+Stage 1, read-only:
+
+```
+.\.venv\Scripts\python.exe scripts\check_hyperliquid_adapter_live.py --run --stage 1
+```
+
+Stage 2, resting BTC limit, then cancel:
+
+```
+.\.venv\Scripts\python.exe scripts\check_hyperliquid_adapter_live.py --run --allow-orders --stage 2
+```
+
+Stage 3, small BTC market buy, then flatten:
+
+```
+.\.venv\Scripts\python.exe scripts\check_hyperliquid_adapter_live.py --run --allow-orders --stage 3
+```
+
+Stage 4, expected rejections:
+
+```
+.\.venv\Scripts\python.exe scripts\check_hyperliquid_adapter_live.py --run --allow-orders --stage 4
+```
+
+## What to paste back
+
+After each stage, paste only the `PASTE` ... `END PASTE` block. That block
+has no key, no address, and no order id.
+
+## If you see MANUAL CHECK NEEDED
+
+Stop. Do not run the next stage. Do not retry the script. Tell me that the
+line appeared and paste the `PASTE` block only.
+
+## Stage order
+
+1. Dry run
+2. Stage 1
+3. Stage 2
+4. Stage 3
+5. Stage 4

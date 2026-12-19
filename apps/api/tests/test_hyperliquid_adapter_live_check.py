@@ -1,0 +1,340 @@
+"""Live adapter check script. No network, no .env.local, and no real key."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import socket
+import sys
+import time
+from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from eth_account import Account
+from pydantic import SecretStr
+from tests.exchanges.hyperliquid.sim_venue import SIMULATED, SimVenue
+
+from pluri_api.domain.enums import ExchangeEnvironment
+from pluri_api.exchanges.hyperliquid.adapter import AGENT_SECRET_NAME, HyperliquidAdapter
+from pluri_api.exchanges.hyperliquid.clock import ClockSkewGuard, ExchangeClockReading
+from pluri_api.exchanges.hyperliquid.info_client import HyperliquidNetwork
+from pluri_api.exchanges.hyperliquid.instruments import (
+    is_valid_price,
+    is_valid_size,
+    parse_universe,
+)
+from pluri_api.exchanges.hyperliquid.nonce import NonceManager
+from pluri_api.exchanges.session import AdapterSession
+
+_SCRIPT = (
+    Path(__file__).resolve().parents[1] / "scripts" / "check_hyperliquid_adapter_live.py"
+)
+_META = json.loads(
+    (
+        Path(__file__).resolve().parent / "fixtures" / "hyperliquid" / "testnet" / "meta.json"
+    ).read_text(encoding="utf-8")
+)
+_MASTER = "0x" + ("11" * 20)
+_KEY = "0x" + ("cd" * 32)
+_AGENT = Account.from_key(_KEY).address
+
+
+def _script():
+    spec = importlib.util.spec_from_file_location(
+        "check_hyperliquid_adapter_live", _SCRIPT
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = int(time.time() * 1000)
+
+    def __call__(self) -> int:
+        return self.now
+
+
+async def _simulated_runtime(module: object, venue: SimVenue, clock: _Clock):
+    async def probe() -> ExchangeClockReading:
+        return ExchangeClockReading(
+            offset_ms=0,
+            round_trip_ms=1,
+            measured_at_ms=clock(),
+        )
+
+    guard = ClockSkewGuard(probe, clock)
+    adapter = HyperliquidAdapter(
+        HyperliquidNetwork.TESTNET,
+        _MASTER,
+        venue,
+        exchange_client=venue,
+        nonce_manager=NonceManager(clock=clock),
+        skew_guard=guard,
+        ms_clock=clock,
+    )
+    session = AdapterSession(
+        account_ref="testnet-live-check",
+        exchange_code="hyperliquid",
+        environment=ExchangeEnvironment.TESTNET,
+        secrets={AGENT_SECRET_NAME: SecretStr(_KEY)},
+    )
+
+    async def close() -> None:
+        await adapter.aclose()
+
+    return module.CheckRuntime(
+        adapter=adapter,
+        session=session,
+        info=venue,
+        master=_MASTER,
+        probe=probe,
+        close=close,
+        simulated=True,
+        agent_address=_AGENT,
+    )
+
+
+def test_redaction_hides_addresses_order_ids_and_mixed_text() -> None:
+    module = _script()
+    address = "0x" + ("ab" * 20)
+    assert module.redact_exchange_text(address) == "<redacted>"
+    assert module.redact_exchange_text("oid 1234567") == "oid <redacted>"
+    mixed = f"wallet {address} order 998877 left"
+    assert module.redact_exchange_text(mixed) == "wallet <redacted> order <redacted> left"
+    assert module.redact_exchange_text("margin too low") == "margin too low"
+
+
+def test_mainnet_network_and_host_are_refused() -> None:
+    module = _script()
+    with pytest.raises(SystemExit, match="not testnet"):
+        module.require_testnet_network(HyperliquidNetwork.MAINNET)
+    with pytest.raises(SystemExit, match="not allowlisted"):
+        module.require_allowed("https://api.hyperliquid.xyz/info")
+    with pytest.raises(SystemExit, match="not allowlisted"):
+        module.require_allowed("https://api.hyperliquid.xyz/exchange")
+
+
+@pytest.mark.asyncio
+async def test_dry_run_makes_zero_network_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _script()
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("network call")
+
+    monkeypatch.setattr(socket, "create_connection", boom)
+    monkeypatch.setattr(socket.socket, "connect", boom)
+    lines: list[object] = []
+    code = await module.run_check(["check_hyperliquid_adapter_live.py"], output=lines.append)
+    text = "\n".join(str(item) for item in lines)
+    assert code == 0
+    assert "dry run, nothing sent" in text
+    assert "stage 1" in text
+    assert "stage 2" in text
+    assert "stage 3" in text
+    assert "stage 4" in text
+
+
+@pytest.mark.asyncio
+async def test_stage_without_run_does_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _script()
+
+    def boom(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("network call")
+
+    monkeypatch.setattr(socket, "create_connection", boom)
+    lines: list[object] = []
+    code = await module.run_check(
+        ["check_hyperliquid_adapter_live.py", "--stage", "2"],
+        output=lines.append,
+    )
+    assert code == 0
+    assert "dry run, nothing sent" in [str(item) for item in lines]
+
+
+@pytest.mark.asyncio
+async def test_order_stages_without_allow_orders_refuse() -> None:
+    module = _script()
+    for stage in ("2", "3", "4"):
+        lines: list[object] = []
+        code = await module.run_check(
+            ["check_hyperliquid_adapter_live.py", "--run", "--stage", stage],
+            output=lines.append,
+        )
+        assert code == 1
+        assert any("allow-orders" in str(item) for item in lines)
+
+
+def test_plan_lists_what_each_stage_sends() -> None:
+    module = _script()
+    lines: list[object] = []
+    module.print_plan(lines.append)
+    text = "\n".join(str(item) for item in lines)
+    assert "stage 1 places no order" in text
+    assert "BUY GTC limit at mid x 0.80" in text
+    assert "BUY MARKET about 12 USD" in text
+    assert "SELL MARKET reduce_only" in text
+    assert "notional 50 times equity" in text
+    assert "throwaway key" in text
+    assert "cannot be known offline" in text
+
+
+def test_client_ids_differ_across_two_runs() -> None:
+    module = _script()
+    first = module.new_client_id(uuid4(), module._LEG_STAGE2)
+    second = module.new_client_id(uuid4(), module._LEG_STAGE2)
+    assert first != second
+    assert len(first) == 32
+    assert len(second) == 32
+
+
+@pytest.mark.parametrize("mid", [Decimal("100"), Decimal("46027.5"), Decimal("90000")])
+def test_btc_price_and_size_are_valid_for_several_mids(mid: Decimal) -> None:
+    module = _script()
+    btc = next(item for item in parse_universe(_META) if item.instrument.venue_symbol == "BTC")
+    price = module.choose_limit_price(mid, btc.sz_decimals, Decimal("0.80"))
+    size = module.choose_size(price, btc.sz_decimals)
+    assert is_valid_price(price, btc.sz_decimals)
+    assert is_valid_size(size, btc.sz_decimals)
+    assert size * price >= Decimal("10")
+    market_size = module.choose_size(mid, btc.sz_decimals)
+    assert is_valid_size(market_size, btc.sz_decimals)
+    assert market_size * mid >= Decimal("10")
+
+
+@pytest.mark.asyncio
+async def test_stage3_refuses_when_a_simulated_position_or_order_exists() -> None:
+    assert SIMULATED is True
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue._positions["BTC"] = Decimal("0.001")
+    runtime = await _simulated_runtime(module, venue, clock)
+    lines: list[object] = []
+    try:
+        code = await module.run_check(
+            [
+                "check_hyperliquid_adapter_live.py",
+                "--run",
+                "--allow-orders",
+                "--stage",
+                "3",
+            ],
+            output=lines.append,
+            runtime=runtime,
+        )
+    finally:
+        await runtime.close()
+    text = "\n".join(str(item) for item in lines)
+    assert code == 1
+    assert "SIMULATED" in text
+    assert "stage 3 refused" in text
+    assert venue.action_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_simulated_stages_1_to_3_pass() -> None:
+    assert SIMULATED is True
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        for stage in ("1", "2", "3"):
+            lines: list[object] = []
+            argv = ["check_hyperliquid_adapter_live.py", "--run", "--stage", stage]
+            if stage != "1":
+                argv.append("--allow-orders")
+            code = await module.run_check(argv, output=lines.append, runtime=runtime)
+            text = "\n".join(str(item) for item in lines)
+            assert "SIMULATED" in text
+            assert code == 0, text
+            assert "STAGE PASS" in text
+            assert venue.live_orders() == []
+        assert venue._positions.get("BTC", Decimal("0")) == 0
+    finally:
+        await runtime.close()
+
+
+class _RejectingVenue:
+    """SIMULATED stand-in that rejects every order with mixed venue text."""
+
+    def __init__(self, venue: SimVenue) -> None:
+        self._venue = venue
+
+    async def post_info(self, request_type: str, **params: object) -> object:
+        return await self._venue.post_info(request_type, **params)
+
+    async def post_action(
+        self,
+        action: object,
+        nonce: int,
+        signature: object,
+        expires_after: int | None = None,
+    ) -> dict[str, object]:
+        del action, nonce, signature, expires_after
+        return {
+            "status": "ok",
+            "response": {
+                "type": "order",
+                "data": {
+                    "statuses": [
+                        {
+                            "error": (
+                                "Insufficient margin for 0x"
+                                + ("ab" * 20)
+                                + " oid 1234567"
+                            )
+                        }
+                    ]
+                },
+            },
+        }
+
+
+@pytest.mark.asyncio
+async def test_simulated_stage4_prints_redacted_fake_rejection() -> None:
+    assert SIMULATED is True
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    rejecting = _RejectingVenue(venue)
+    runtime = await _simulated_runtime(module, venue, clock)
+    runtime.adapter = HyperliquidAdapter(
+        HyperliquidNetwork.TESTNET,
+        _MASTER,
+        rejecting,
+        exchange_client=rejecting,
+        nonce_manager=NonceManager(clock=clock),
+        skew_guard=ClockSkewGuard(runtime.probe, clock),
+        ms_clock=clock,
+    )
+    runtime.info = rejecting
+    lines: list[object] = []
+    try:
+        code = await module.run_check(
+            [
+                "check_hyperliquid_adapter_live.py",
+                "--run",
+                "--allow-orders",
+                "--stage",
+                "4",
+            ],
+            output=lines.append,
+            runtime=runtime,
+        )
+    finally:
+        await runtime.close()
+    text = "\n".join(str(item) for item in lines)
+    assert "SIMULATED" in text
+    assert "ExchangeRejected" in text
+    assert "<redacted>" in text
+    assert "0x" + ("ab" * 20) not in text
+    assert "exchange_text" in text
+    assert "oid <redacted>" in text
+    assert code == 0, text

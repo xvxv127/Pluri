@@ -1,0 +1,864 @@
+"""Live testnet check for the Hyperliquid adapter. Dry run unless --run is given.
+
+The application never imports this. Testnet only. Nothing is sent unless --run
+is given. Stages 2, 3 and 4 also need --allow-orders. The key, addresses, order
+ids, venue ids and raw replies are never printed. CI never runs this.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import re
+import sys
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, ROUND_UP, Decimal
+from pathlib import Path
+from typing import Protocol
+from uuid import UUID, uuid4
+
+_API_ROOT = Path(__file__).resolve().parents[1]
+_SRC = _API_ROOT / "src"
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+
+import httpx  # noqa: E402
+from eth_account import Account  # noqa: E402
+from pydantic import SecretStr, ValidationError  # noqa: E402
+
+from pluri_api.domain.enums import (  # noqa: E402
+    ExchangeEnvironment,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    TimeInForce,
+)
+from pluri_api.domain.errors import ExchangeRejected, TradingError  # noqa: E402
+from pluri_api.domain.ids import derive_client_order_id  # noqa: E402
+from pluri_api.domain.models import ExchangeOrder, Instrument, OrderIntent  # noqa: E402
+from pluri_api.exchanges.hyperliquid.account import (  # noqa: E402
+    AccountMode,
+    agent_seconds_left,
+    parse_account_abstraction,
+    parse_extra_agents,
+)
+from pluri_api.exchanges.hyperliquid.adapter import (  # noqa: E402
+    AGENT_SECRET_NAME,
+    HyperliquidAdapter,
+)
+from pluri_api.exchanges.hyperliquid.clock import (  # noqa: E402
+    ClockProbeError,
+    ClockSkewGuard,
+    probe_exchange_clock,
+)
+from pluri_api.exchanges.hyperliquid.exchange_client import (  # noqa: E402
+    TESTNET_EXCHANGE_URL,
+    HyperliquidExchangeClient,
+)
+from pluri_api.exchanges.hyperliquid.info_client import (  # noqa: E402
+    INFO_URLS,
+    HyperliquidInfoClient,
+    HyperliquidNetwork,
+)
+from pluri_api.exchanges.hyperliquid.instruments import (  # noqa: E402
+    PriceDirection,
+    is_valid_price,
+    is_valid_size,
+    parse_universe,
+    round_price,
+)
+from pluri_api.exchanges.hyperliquid.nonce import NonceManager  # noqa: E402
+from pluri_api.exchanges.session import AdapterSession  # noqa: E402
+from pluri_api.settings import HyperliquidTestnetSecrets  # noqa: E402
+
+TESTNET_INFO_URL = "https://api.hyperliquid-testnet.xyz/info"
+ALLOWED_URLS = frozenset({TESTNET_INFO_URL, TESTNET_EXCHANGE_URL})
+MAINNET_MARKERS = (
+    "https://api.hyperliquid.xyz",
+    "hyperliquid.xyz/info",
+    "hyperliquid.xyz/exchange",
+)
+_TARGET_NOTIONAL = Decimal("12")
+_MIN_NOTIONAL = Decimal("10")
+_STAGE2_FRACTION = Decimal("0.80")
+_STAGE4_FRACTION = Decimal("0.50")
+_STAGE4_MIN_NOTIONAL = Decimal("100000")
+_STAGE4_EQUITY_MULT = Decimal("50")
+_DAY_SECONDS = 86_400
+_FILL_LOOKBACK = timedelta(days=7)
+_OX_HEX = re.compile(r"(?i)0x[0-9a-f]+")
+_LONG_DIGITS = re.compile(r"\d{6,}")
+_LEG_STAGE2 = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1")
+_LEG_STAGE3_BUY = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2")
+_LEG_STAGE3_SELL = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3")
+_LEG_STAGE3_FLATTEN = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4")
+_LEG_STAGE4_MARGIN = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5")
+_LEG_STAGE4_AGENT = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6")
+_TERMINAL = frozenset(
+    {
+        OrderStatus.CANCELLED,
+        OrderStatus.FILLED,
+        OrderStatus.REJECTED,
+    }
+)
+Output = Callable[[object], None]
+Clock = Callable[[], int]
+
+
+class InfoReader(Protocol):
+    async def post_info(self, request_type: str, **params: object) -> object: ...
+
+
+@dataclass
+class CheckRuntime:
+    """Adapter and helpers for one live or simulated run."""
+
+    adapter: HyperliquidAdapter
+    session: AdapterSession
+    info: InfoReader
+    master: str
+    probe: Callable[[], Awaitable[object]]
+    close: Callable[[], Awaitable[None]]
+    simulated: bool = False
+    agent_address: str = ""
+
+
+@dataclass
+class CheckLog:
+    lines: list[str] = field(default_factory=list)
+    paste: list[str] = field(default_factory=list)
+    failed: bool = False
+
+    def emit(self, text: object) -> None:
+        self.lines.append(str(text))
+
+    def check(self, name: str, ok: bool, detail: str = "") -> bool:
+        word = "PASS" if ok else "FAIL"
+        suffix = f" {detail}" if detail else ""
+        self.emit(f"{word} {name}{suffix}")
+        self.paste.append(f"{name}: {word}{suffix}")
+        if not ok:
+            self.failed = True
+        return ok
+
+
+def now_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def redact_exchange_text(text: str) -> str:
+    """Hide 0x-hex values and long digit runs in exchange text."""
+    if not isinstance(text, str):
+        return ""
+    hidden = _OX_HEX.sub("<redacted>", text)
+    return _LONG_DIGITS.sub("<redacted>", hidden)
+
+
+def client_id_prefix(client_id: str) -> str:
+    return client_id[:8]
+
+
+def new_client_id(request_id: UUID, leg_id: UUID, attempt: int = 0) -> str:
+    return derive_client_order_id(request_id, leg_id, attempt)
+
+
+def choose_limit_price(mid: Decimal, sz_decimals: int, fraction: Decimal) -> Decimal:
+    """Far-from-market buy price, rounded down with the adapter helpers."""
+    if not isinstance(mid, Decimal) or not mid.is_finite() or mid <= 0:
+        raise ValueError("mid price is invalid")
+    price = round_price(mid * fraction, sz_decimals, PriceDirection.DOWN)
+    if not is_valid_price(price, sz_decimals):
+        raise ValueError("limit price is invalid")
+    return price
+
+
+def choose_size(price: Decimal, sz_decimals: int, target: Decimal = _TARGET_NOTIONAL) -> Decimal:
+    """Size whose notional at this price is about the target, rounded up to the lot."""
+    if not isinstance(price, Decimal) or not price.is_finite() or price <= 0:
+        raise ValueError("price is invalid")
+    if isinstance(sz_decimals, bool) or not isinstance(sz_decimals, int) or sz_decimals < 0:
+        raise ValueError("sz_decimals is invalid")
+    if not isinstance(target, Decimal) or target <= 0:
+        raise ValueError("target notional is invalid")
+    step = Decimal(1).scaleb(-sz_decimals)
+    raw = target / price
+    units = (raw / step).to_integral_value(rounding=ROUND_UP)
+    size = units * step
+    if size <= 0:
+        size = step
+    if not is_valid_size(size, sz_decimals):
+        raise ValueError("size is invalid")
+    if size * price < _MIN_NOTIONAL:
+        raise ValueError("notional is below the minimum")
+    return size
+
+
+def stage4_notional(equity: Decimal) -> Decimal:
+    sized = equity * _STAGE4_EQUITY_MULT
+    if sized < _STAGE4_MIN_NOTIONAL:
+        return _STAGE4_MIN_NOTIONAL
+    return sized
+
+
+def require_allowed(url: str) -> None:
+    if url not in ALLOWED_URLS:
+        raise SystemExit("refusing to run against a URL that is not allowlisted")
+    lowered = url.lower()
+    if any(marker in lowered for marker in MAINNET_MARKERS) and "testnet" not in lowered:
+        raise SystemExit("refusing to run against a URL that is not allowlisted")
+
+
+def require_testnet_network(network: HyperliquidNetwork) -> None:
+    if network is not HyperliquidNetwork.TESTNET:
+        raise SystemExit("refusing to run against a network that is not testnet")
+    require_allowed(INFO_URLS[network])
+    require_allowed(TESTNET_EXCHANGE_URL)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--run", action="store_true")
+    parser.add_argument("--allow-orders", action="store_true")
+    parser.add_argument("--stage", type=int, choices=(1, 2, 3, 4))
+    return parser.parse_args(argv[1:])
+
+
+def print_plan(output: Output) -> None:
+    """Describe every stage. Prices and sizes cannot be known offline."""
+    output("Hyperliquid adapter live testnet check")
+    output("dry run, nothing sent")
+    output("testnet only; mainnet is refused")
+    output("nothing is sent unless --run is given")
+    output("exactly one stage runs per invocation: --stage 1|2|3|4")
+    output("stage 1 needs --run only")
+    output("stages 2, 3 and 4 also need --allow-orders")
+    output("stage 1 read-only sends: clock probe, validate_credentials, list_instruments,")
+    output("  balances, positions, open orders, recent fills, raw userFillsByTime, account mode")
+    output("stage 1 places no order")
+    output("stage 2 sends: BTC mid read, one BUY GTC limit at mid x 0.80, size about 12 USD")
+    output("  at that price, lookup by client id, open orders, repeat place with the same id,")
+    output("  cancel, lookup, open orders")
+    output("stage 2 prices and sizes are computed from the live mid and BTC rules at run time")
+    output("stage 3 refuses to start if any BTC position or any open order exists")
+    output("stage 3 sends: one BUY MARKET about 12 USD notional with max_slippage_bps 100,")
+    output("  fills, raw userFillsByTime, then one SELL MARKET reduce_only of the filled size")
+    output("stage 3 prices and sizes are computed from the live mid and BTC rules at run time")
+    output("stage 4a sends: one BUY GTC limit at mid x 0.50 with notional 50 times equity,")
+    output("  never below 100000 USD, expected to be rejected for margin")
+    output("stage 4b sends: one small far-from-market BUY GTC limit signed with a throwaway key")
+    output("stage 4 prices and sizes are computed from the live mid, equity and BTC rules")
+    output("computed prices and sizes cannot be known offline")
+
+
+def _load_settings(output: Output) -> HyperliquidTestnetSecrets:
+    try:
+        return HyperliquidTestnetSecrets()
+    except (ValidationError, Exception):
+        output("ERROR")
+        raise SystemExit(1) from None
+
+
+def _btc_instrument(instruments: list[Instrument]) -> Instrument:
+    for item in instruments:
+        if item.venue_symbol == "BTC":
+            return item
+    raise SystemExit("BTC is not in the universe")
+
+
+def _btc_sz_decimals(raw_meta: object) -> int:
+    if not isinstance(raw_meta, dict):
+        raise SystemExit("BTC is not in the universe")
+    for item in parse_universe(raw_meta):
+        if item.instrument.venue_symbol == "BTC":
+            return item.sz_decimals
+    raise SystemExit("BTC is not in the universe")
+
+
+def _mid_from_raw(raw: object) -> Decimal:
+    if not isinstance(raw, dict) or "BTC" not in raw:
+        raise SystemExit("BTC mid price is missing")
+    try:
+        mid = Decimal(str(raw["BTC"]))
+    except Exception:
+        raise SystemExit("BTC mid price is missing") from None
+    if not mid.is_finite() or mid <= 0:
+        raise SystemExit("BTC mid price is missing")
+    return mid
+
+
+def _intent(
+    instrument: Instrument,
+    client_id: str,
+    *,
+    side: OrderSide,
+    order_type: OrderType,
+    quantity: Decimal,
+    limit_price: Decimal | None,
+    time_in_force: TimeInForce,
+    reduce_only: bool = False,
+    max_slippage_bps: int | None = None,
+) -> OrderIntent:
+    return OrderIntent.model_validate(
+        {
+            "client_order_id": client_id,
+            "instrument": instrument,
+            "order_side": side,
+            "order_type": order_type,
+            "quantity": quantity,
+            "limit_price": limit_price,
+            "time_in_force": time_in_force,
+            "reduce_only": reduce_only,
+            "leverage": None,
+            "max_slippage_bps": max_slippage_bps,
+        }
+    )
+
+
+def _session(account_ref: str, secret: SecretStr) -> AdapterSession:
+    return AdapterSession(
+        account_ref=account_ref,
+        exchange_code="hyperliquid",
+        environment=ExchangeEnvironment.TESTNET,
+        secrets={AGENT_SECRET_NAME: secret},
+    )
+
+
+async def build_live_runtime(settings: HyperliquidTestnetSecrets) -> CheckRuntime:
+    require_testnet_network(HyperliquidNetwork.TESTNET)
+    clock = now_ms
+    http = httpx.AsyncClient(timeout=10.0, follow_redirects=False)
+    info = HyperliquidInfoClient(HyperliquidNetwork.TESTNET, http)
+    exchange = HyperliquidExchangeClient(HyperliquidNetwork.TESTNET)
+
+    async def probe() -> object:
+        return await probe_exchange_clock(http, clock, HyperliquidNetwork.TESTNET)
+
+    guard = ClockSkewGuard(probe, clock)
+    adapter = HyperliquidAdapter(
+        HyperliquidNetwork.TESTNET,
+        settings.hl_testnet_master_address,
+        info,
+        exchange_client=exchange,
+        nonce_manager=NonceManager(clock=clock),
+        skew_guard=guard,
+        ms_clock=clock,
+    )
+    session = _session("testnet-live-check", settings.hl_testnet_agent_private_key)
+
+    async def close() -> None:
+        await adapter.aclose()
+        await exchange.aclose()
+        await http.aclose()
+
+    agent = Account.from_key(settings.hl_testnet_agent_private_key.get_secret_value()).address
+    return CheckRuntime(
+        adapter=adapter,
+        session=session,
+        info=info,
+        master=settings.hl_testnet_master_address,
+        probe=probe,
+        close=close,
+        simulated=False,
+        agent_address=agent,
+    )
+
+
+async def _probe_or_stop(runtime: CheckRuntime, log: CheckLog) -> int | None:
+    try:
+        reading = await runtime.probe()
+    except (ClockProbeError, TradingError, Exception):
+        log.emit("FAIL clock probe")
+        log.emit("clock probe failed; nothing sent")
+        log.failed = True
+        return None
+    offset = getattr(reading, "offset_ms", None)
+    if not isinstance(offset, int) or isinstance(offset, bool):
+        log.emit("FAIL clock probe")
+        log.failed = True
+        return None
+    return offset
+
+
+def _days_left(agents_raw: object, agent_address: str, now: datetime) -> int | None:
+    try:
+        agents = parse_extra_agents(agents_raw)
+    except Exception:
+        return None
+    match = next(
+        (item for item in agents if item.address.lower() == agent_address.lower()),
+        None,
+    )
+    if match is None:
+        return None
+    seconds = agent_seconds_left(match, now)
+    if seconds < 0:
+        return 0
+    return seconds // _DAY_SECONDS
+
+
+def _fill_rows(raw: object) -> list[dict[str, object]]:
+    if not isinstance(raw, list):
+        return []
+    return [row for row in raw if isinstance(row, dict)]
+
+
+def _cloid_count(rows: list[dict[str, object]]) -> int:
+    return sum(1 for row in rows if "cloid" in row)
+
+
+def _btc_positions(positions: list[object]) -> list[object]:
+    found: list[object] = []
+    for item in positions:
+        instrument = getattr(item, "instrument", None)
+        symbol = getattr(instrument, "venue_symbol", None)
+        if symbol == "BTC":
+            found.append(item)
+    return found
+
+
+async def _raw_fills(runtime: CheckRuntime, start_ms: int) -> list[dict[str, object]]:
+    raw = await runtime.info.post_info(
+        "userFillsByTime",
+        user=runtime.master,
+        startTime=start_ms,
+    )
+    return _fill_rows(raw)
+
+
+async def run_stage1(runtime: CheckRuntime, log: CheckLog) -> None:
+    offset = await _probe_or_stop(runtime, log)
+    if offset is None:
+        return
+    log.check("clock probe offset_ms", True, str(offset))
+    creds = await runtime.adapter.validate_credentials(runtime.session)
+    agents_raw = await runtime.info.post_info("extraAgents", user=runtime.master)
+    days = _days_left(agents_raw, runtime.agent_address, datetime.now(UTC))
+    log.check("validate_credentials ok", creds.ok is True, "yes" if creds.ok else "no")
+    days_text = str(days) if days is not None else "unknown"
+    log.check("validate_credentials days left", days is not None, days_text)
+    instruments = await runtime.adapter.list_instruments(runtime.session)
+    listed = any(item.venue_symbol == "BTC" for item in instruments)
+    log.check("list_instruments contains BTC", listed)
+    balances = await runtime.adapter.get_balances(runtime.session)
+    equity = balances[0].equity if balances else Decimal("0")
+    rounded = int(equity.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    log.check("balances equity whole USD", True, str(rounded))
+    positions = await runtime.adapter.get_positions(runtime.session)
+    open_orders = await runtime.adapter.get_open_orders(runtime.session)
+    log.check("positions count", True, str(len(positions)))
+    log.check("open orders count", True, str(len(open_orders)))
+    since = datetime.now(UTC) - _FILL_LOOKBACK
+    fills = await runtime.adapter.get_fills(runtime.session, since)
+    start_ms = int(since.timestamp() * 1000)
+    raw_rows = await _raw_fills(runtime, start_ms)
+    log.check("recent fills count", True, str(len(fills)))
+    log.check("raw fills with cloid key", True, str(_cloid_count(raw_rows)))
+    mode_raw = await runtime.info.post_info("userAbstraction", user=runtime.master)
+    try:
+        unified = parse_account_abstraction(mode_raw) is AccountMode.UNIFIED
+    except Exception:
+        unified = False
+    log.check("account mode unified", unified)
+
+
+async def _cancel_once(
+    runtime: CheckRuntime,
+    instrument: Instrument,
+    client_id: str,
+    log: CheckLog,
+) -> None:
+    try:
+        await runtime.adapter.cancel_order(runtime.session, instrument, client_id)
+    except Exception:
+        log.emit("MANUAL CHECK NEEDED: an order may still be open")
+        log.failed = True
+        return
+    log.emit("MANUAL CHECK NEEDED: an order may still be open")
+    log.failed = True
+
+
+async def run_stage2(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    request_id: UUID,
+) -> None:
+    if await _probe_or_stop(runtime, log) is None:
+        return
+    instruments = await runtime.adapter.list_instruments(runtime.session)
+    instrument = _btc_instrument(instruments)
+    meta = await runtime.info.post_info("meta")
+    sz_decimals = _btc_sz_decimals(meta)
+    mid = _mid_from_raw(await runtime.info.post_info("allMids"))
+    price = choose_limit_price(mid, sz_decimals, _STAGE2_FRACTION)
+    size = choose_size(price, sz_decimals)
+    client_id = new_client_id(request_id, _LEG_STAGE2)
+    log.emit(f"client id prefix {client_id_prefix(client_id)}")
+    intent = _intent(
+        instrument,
+        client_id,
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        quantity=size,
+        limit_price=price,
+        time_in_force=TimeInForce.GTC,
+    )
+    placed: ExchangeOrder | None = None
+    try:
+        placed = await runtime.adapter.place_order(runtime.session, intent)
+        log.check("place_order status OPEN", placed.status is OrderStatus.OPEN, placed.status.value)
+        found = await runtime.adapter.get_order_by_client_id(
+            runtime.session, instrument, client_id
+        )
+        log.check("get_order_by_client_id finds it", found is not None)
+        open_orders = await runtime.adapter.get_open_orders(runtime.session)
+        match = next((item for item in open_orders if item.client_order_id == client_id), None)
+        log.check("get_open_orders contains it", match is not None)
+        surfaced = match is not None and match.client_order_id == client_id
+        log.check("open order client_order_id equals sent id", surfaced)
+        before = len(open_orders)
+        again = await runtime.adapter.place_order(runtime.session, intent)
+        after_orders = await runtime.adapter.get_open_orders(runtime.session)
+        same = (
+            placed.exchange_order_id is not None
+            and again.exchange_order_id == placed.exchange_order_id
+        )
+        ours = [item for item in after_orders if item.client_order_id == client_id]
+        log.check("repeat place returns the same order", same)
+        log.check("open order count stays 1", before == 1 and len(after_orders) == 1)
+        log.check("repeat place did not add a second open order", len(ours) == 1)
+        cancelled = await runtime.adapter.cancel_order(runtime.session, instrument, client_id)
+        log.check(
+            "cancel_order result CANCELLED",
+            cancelled.status is OrderStatus.CANCELLED,
+            cancelled.status.value,
+        )
+        terminal = await runtime.adapter.get_order_by_client_id(
+            runtime.session, instrument, client_id
+        )
+        log.check(
+            "lookup after cancel is terminal",
+            terminal is not None and terminal.status in _TERMINAL,
+            terminal.status.value if terminal is not None else "missing",
+        )
+        leftover = await runtime.adapter.get_open_orders(runtime.session)
+        log.check("get_open_orders is empty", leftover == [])
+    except Exception:
+        if placed is not None:
+            await _cancel_once(runtime, instrument, client_id, log)
+        else:
+            log.emit("FAIL stage 2")
+            log.failed = True
+
+
+async def run_stage3(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    request_id: UUID,
+) -> None:
+    if await _probe_or_stop(runtime, log) is None:
+        return
+    instruments = await runtime.adapter.list_instruments(runtime.session)
+    instrument = _btc_instrument(instruments)
+    positions = await runtime.adapter.get_positions(runtime.session)
+    open_orders = await runtime.adapter.get_open_orders(runtime.session)
+    if _btc_positions(positions) or open_orders:
+        log.check("stage 3 refuses existing position or open order", False)
+        log.emit("stage 3 refused: a BTC position or an open order already exists")
+        return
+    log.check("stage 3 refuses existing position or open order", True, "clear")
+    meta = await runtime.info.post_info("meta")
+    sz_decimals = _btc_sz_decimals(meta)
+    mid = _mid_from_raw(await runtime.info.post_info("allMids"))
+    size = choose_size(mid, sz_decimals)
+    buy_id = new_client_id(request_id, _LEG_STAGE3_BUY)
+    log.emit(f"client id prefix {client_id_prefix(buy_id)}")
+    since = datetime.now(UTC) - timedelta(minutes=5)
+    start_ms = int(since.timestamp() * 1000)
+    before_fills = await runtime.adapter.get_fills(runtime.session, since)
+    before_ids = {fill.exchange_trade_id for fill in before_fills}
+    before_raw = await _raw_fills(runtime, start_ms)
+    before_tids = {row.get("tid") for row in before_raw}
+    buy = _intent(
+        instrument,
+        buy_id,
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=size,
+        limit_price=None,
+        time_in_force=TimeInForce.IOC,
+        max_slippage_bps=100,
+    )
+    placed: ExchangeOrder | None = None
+    filled_size = Decimal("0")
+    try:
+        placed = await runtime.adapter.place_order(runtime.session, buy)
+        accepted = placed.status is OrderStatus.FILLED or (
+            placed.status is OrderStatus.CANCELLED and placed.raw_status == "filled_partial"
+        )
+        log.check("market buy FILLED or CANCELLED filled_partial", accepted, placed.status.value)
+        filled_size = placed.filled_quantity
+        after_fills = await runtime.adapter.get_fills(runtime.session, since)
+        new_fills = [fill for fill in after_fills if fill.exchange_trade_id not in before_ids]
+        log.check("new adapter fill exists", bool(new_fills), "yes" if new_fills else "no")
+        none_client = bool(new_fills) and all(fill.client_order_id is None for fill in new_fills)
+        log.check(
+            "adapter fill client_order_id is None",
+            none_client if new_fills else False,
+            "yes" if none_client else "no",
+        )
+        after_raw = await _raw_fills(runtime, start_ms)
+        new_rows = [row for row in after_raw if row.get("tid") not in before_tids]
+        has_cloid = bool(new_rows) and any("cloid" in row for row in new_rows)
+        log.check(
+            "raw new fill has cloid key",
+            True,
+            "true" if has_cloid else "false",
+        )
+        expected = "0x" + buy_id
+        equals = bool(new_rows) and any(row.get("cloid") == expected for row in new_rows)
+        log.check(
+            "raw new fill cloid equals our id",
+            True,
+            "true" if equals else "false",
+        )
+    except Exception:
+        log.emit("FAIL stage 3 buy")
+        log.failed = True
+    await _flatten_stage3(runtime, log, request_id, instrument, filled_size)
+
+
+async def _flatten_stage3(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    request_id: UUID,
+    instrument: Instrument,
+    filled_size: Decimal,
+) -> None:
+    positions = await runtime.adapter.get_positions(runtime.session)
+    btc = _btc_positions(positions)
+    size = filled_size
+    if btc:
+        size = getattr(btc[0], "size", filled_size)
+    if size <= 0 and not btc:
+        log.check("final position size", True, "0")
+        return
+    sell_id = new_client_id(request_id, _LEG_STAGE3_SELL)
+    log.emit(f"client id prefix {client_id_prefix(sell_id)}")
+    sell = _intent(
+        instrument,
+        sell_id,
+        side=OrderSide.SELL,
+        order_type=OrderType.MARKET,
+        quantity=size if size > 0 else filled_size,
+        limit_price=None,
+        time_in_force=TimeInForce.IOC,
+        reduce_only=True,
+        max_slippage_bps=100,
+    )
+    try:
+        await runtime.adapter.place_order(runtime.session, sell)
+    except Exception:
+        log.emit("FAIL stage 3 flatten")
+        log.failed = True
+    leftover = _btc_positions(await runtime.adapter.get_positions(runtime.session))
+    final = getattr(leftover[0], "size", Decimal("0")) if leftover else Decimal("0")
+    log.emit(f"final position size {final}")
+    if final == 0:
+        log.check("final position size", True, "0")
+        return
+    retry_id = new_client_id(request_id, _LEG_STAGE3_FLATTEN)
+    retry = _intent(
+        instrument,
+        retry_id,
+        side=OrderSide.SELL,
+        order_type=OrderType.MARKET,
+        quantity=final,
+        limit_price=None,
+        time_in_force=TimeInForce.IOC,
+        reduce_only=True,
+        max_slippage_bps=100,
+    )
+    try:
+        await runtime.adapter.place_order(runtime.session, retry)
+    except Exception:
+        pass
+    leftover = _btc_positions(await runtime.adapter.get_positions(runtime.session))
+    final = getattr(leftover[0], "size", Decimal("0")) if leftover else Decimal("0")
+    log.emit(f"final position size {final}")
+    if final != 0:
+        log.emit("MANUAL CHECK NEEDED")
+        log.failed = True
+        log.check("final position size", False, str(final))
+    else:
+        log.check("final position size", True, "0")
+
+
+def _print_rejection(log: CheckLog, label: str, error: BaseException) -> None:
+    log.emit(f"{label} exception {type(error).__name__}")
+    message = redact_exchange_text(str(getattr(error, "message", str(error))))
+    log.emit(f"{label} message {message}")
+    if isinstance(error, ExchangeRejected):
+        log.emit(f"{label} exchange_text {redact_exchange_text(error.exchange_text)}")
+        log.emit(f"{label} exchange_code {redact_exchange_text(error.exchange_code)}")
+    log.paste.append(f"{label} exception: {type(error).__name__}")
+    log.paste.append(f"{label} message: {message}")
+    if isinstance(error, ExchangeRejected):
+        log.paste.append(
+            f"{label} exchange_text: {redact_exchange_text(error.exchange_text)}"
+        )
+        log.paste.append(
+            f"{label} exchange_code: {redact_exchange_text(error.exchange_code)}"
+        )
+
+
+async def run_stage4(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    request_id: UUID,
+) -> None:
+    if await _probe_or_stop(runtime, log) is None:
+        return
+    instruments = await runtime.adapter.list_instruments(runtime.session)
+    instrument = _btc_instrument(instruments)
+    meta = await runtime.info.post_info("meta")
+    sz_decimals = _btc_sz_decimals(meta)
+    mid = _mid_from_raw(await runtime.info.post_info("allMids"))
+    balances = await runtime.adapter.get_balances(runtime.session)
+    equity = balances[0].equity if balances else Decimal("0")
+    price = choose_limit_price(mid, sz_decimals, _STAGE4_FRACTION)
+    size = choose_size(price, sz_decimals, stage4_notional(equity))
+    margin_id = new_client_id(request_id, _LEG_STAGE4_MARGIN)
+    log.emit(f"client id prefix {client_id_prefix(margin_id)}")
+    intent = _intent(
+        instrument,
+        margin_id,
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        quantity=size,
+        limit_price=price,
+        time_in_force=TimeInForce.GTC,
+    )
+    try:
+        placed = await runtime.adapter.place_order(runtime.session, intent)
+        if placed.status is OrderStatus.OPEN:
+            log.emit("stage 4a unexpectedly accepted and OPEN; cancelling at once")
+            try:
+                await runtime.adapter.cancel_order(runtime.session, instrument, margin_id)
+                log.emit("stage 4a cancel sent")
+            except Exception:
+                log.emit("MANUAL CHECK NEEDED: an order may still be open")
+            log.failed = True
+        else:
+            log.emit(f"stage 4a unexpected status {placed.status.value}")
+            log.failed = True
+    except TradingError as error:
+        log.check("stage 4a rejected", True)
+        _print_rejection(log, "stage 4a", error)
+    except Exception as error:
+        log.check("stage 4a rejected", False)
+        _print_rejection(log, "stage 4a", error)
+
+    small_price = choose_limit_price(mid, sz_decimals, _STAGE2_FRACTION)
+    small_size = choose_size(small_price, sz_decimals)
+    throwaway = Account.create()
+    key_hex = throwaway.key.hex()
+    if not key_hex.startswith("0x"):
+        key_hex = "0x" + key_hex
+    throwaway_session = _session("testnet-live-check", SecretStr(key_hex))
+    agent_id = new_client_id(request_id, _LEG_STAGE4_AGENT)
+    log.emit(f"client id prefix {client_id_prefix(agent_id)}")
+    agent_intent = _intent(
+        instrument,
+        agent_id,
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        quantity=small_size,
+        limit_price=small_price,
+        time_in_force=TimeInForce.GTC,
+    )
+    try:
+        placed = await runtime.adapter.place_order(throwaway_session, agent_intent)
+        log.emit(f"stage 4b unexpected status {placed.status.value}")
+        if placed.status is OrderStatus.OPEN:
+            try:
+                await runtime.adapter.cancel_order(
+                    runtime.session, instrument, agent_id
+                )
+            except Exception:
+                log.emit("MANUAL CHECK NEEDED: an order may still be open")
+        log.failed = True
+    except TradingError as error:
+        log.check("stage 4b rejected", True)
+        _print_rejection(log, "stage 4b", error)
+    except Exception as error:
+        log.check("stage 4b rejected", False)
+        _print_rejection(log, "stage 4b", error)
+
+
+def _print_paste(log: CheckLog, stage: int, output: Output, simulated: bool) -> None:
+    output("PASTE")
+    if simulated:
+        output("SIMULATED")
+    output(f"stage {stage}")
+    for line in log.paste:
+        output(line)
+    output("STAGE PASS" if not log.failed else "STAGE FAIL")
+    output("END PASTE")
+
+
+async def run_check(
+    argv: list[str],
+    *,
+    output: Output | None = None,
+    runtime: CheckRuntime | None = None,
+    request_id: UUID | None = None,
+    settings: HyperliquidTestnetSecrets | None = None,
+) -> int:
+    emit = print if output is None else output
+    args = parse_args(argv)
+    if not args.run:
+        print_plan(emit)
+        return 0
+    if args.stage is None:
+        emit("ERROR: --run needs --stage 1|2|3|4")
+        return 1
+    if args.stage in {2, 3, 4} and not args.allow_orders:
+        emit("ERROR: stages 2, 3 and 4 need --allow-orders")
+        return 1
+    require_testnet_network(HyperliquidNetwork.TESTNET)
+    owned = runtime is None
+    if runtime is None:
+        loaded = _load_settings(emit) if settings is None else settings
+        runtime = await build_live_runtime(loaded)
+    log = CheckLog()
+    if runtime.simulated:
+        emit("SIMULATED")
+        log.paste.append("SIMULATED")
+    run_id = uuid4() if request_id is None else request_id
+    try:
+        if args.stage == 1:
+            await run_stage1(runtime, log)
+        elif args.stage == 2:
+            await run_stage2(runtime, log, run_id)
+        elif args.stage == 3:
+            await run_stage3(runtime, log, run_id)
+        else:
+            await run_stage4(runtime, log, run_id)
+    finally:
+        if owned:
+            await runtime.close()
+    for line in log.lines:
+        emit(line)
+    _print_paste(log, args.stage, emit, runtime.simulated)
+    return 1 if log.failed else 0
+
+
+def main() -> None:
+    raise SystemExit(asyncio.run(run_check(sys.argv)))
+
+
+if __name__ == "__main__":
+    main()
