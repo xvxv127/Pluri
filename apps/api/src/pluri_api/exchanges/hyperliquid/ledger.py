@@ -27,7 +27,7 @@ class LedgerState(StrEnum):
     UNRESOLVED = "UNRESOLVED"
 
 
-Fingerprint = tuple[str, str, str, str, str, str, bool]
+Fingerprint = tuple[str, str, str, str, str, str, bool, str]
 
 
 @dataclass

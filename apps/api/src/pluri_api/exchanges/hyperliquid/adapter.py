@@ -175,6 +175,8 @@ _CANCEL_ORDER_WEIGHT = (
     1 + info_weight("meta") + info_weight("userAbstraction") + info_weight("orderStatus")
 )
 _VALIDATE_WEIGHT = info_weight("userAbstraction") + info_weight("extraAgents")
+# Cold-cache set_leverage: meta 20 + action 1 + activeAssetData 20.
+_SET_LEVERAGE_WEIGHT = info_weight("meta") + 1 + info_weight("activeAssetData")
 _TERMINAL = frozenset(
     {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
 )
@@ -930,8 +932,6 @@ class HyperliquidAdapter(ExchangeAdapter):
             raise UnknownOutcome(_UNKNOWN, conclusive) from None
         try:
             parse_update_leverage_response(raw)
-        except UnknownOutcome:
-            raise UnknownOutcome(_UNKNOWN, conclusive) from None
         except Exception:
             raise UnknownOutcome(_UNKNOWN, conclusive) from None
         await self._confirm_leverage(instrument, leverage, conclusive)
@@ -1617,6 +1617,7 @@ def _fingerprint(intent: OrderIntent) -> Fingerprint:
         price,
         intent.time_in_force.value,
         intent.reduce_only,
+        "" if intent.leverage is None else str(intent.leverage),
     )
 
 
@@ -1718,6 +1719,8 @@ def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
     cancel_order weight 43 is the cold-cache worst case: meta 20, action 1,
     then lookup userAbstraction 20 and orderStatus 2.
     validate_credentials weight 40 is userAbstraction 20 plus extraAgents 20.
+    set_leverage weight 41 is meta 20, the exchange action 1, and
+    activeAssetData 20.
     """
     weights = {
         "ping": info_weight("allMids"),
@@ -1737,6 +1740,7 @@ def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
         )
         weights["place_order"] = _PLACE_ORDER_WEIGHT
         weights["cancel_order"] = _CANCEL_ORDER_WEIGHT
+        weights["set_leverage"] = _SET_LEVERAGE_WEIGHT
         weights["validate_credentials"] = _VALIDATE_WEIGHT
     return RateLimitConfig(
         policies=[

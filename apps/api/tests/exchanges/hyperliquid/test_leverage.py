@@ -226,6 +226,39 @@ async def test_repeat_placed_id_answers_from_ledger_with_no_leverage_read() -> N
     assert venue.action_calls == 1
 
 
+async def test_same_id_different_leverage_is_refused() -> None:
+    adapter, venue, _clock = _trading()
+    await adapter.place_order(_session(), _intent(leverage=20))
+    with pytest.raises(ValidationFailed, match="different parameters"):
+        await adapter.place_order(_session(), _intent(leverage=10))
+    assert venue.action_calls == 1
+
+
+async def test_same_id_same_leverage_returns_the_recorded_order() -> None:
+    adapter, venue, _clock = _trading()
+    first = await adapter.place_order(_session(), _intent(leverage=20))
+    second = await adapter.place_order(_session(), _intent(leverage=20))
+    assert second.exchange_order_id == first.exchange_order_id
+    assert second.client_order_id == first.client_order_id
+    assert venue.action_calls == 1
+
+
+async def test_same_id_none_leverage_on_both_sides_returns_the_order() -> None:
+    adapter, venue, _clock = _trading()
+    first = await adapter.place_order(_session(), _intent())
+    second = await adapter.place_order(_session(), _intent())
+    assert second.exchange_order_id == first.exchange_order_id
+    assert venue.action_calls == 1
+    assert "activeAssetData" not in venue.info_calls
+
+
+def test_set_leverage_weight_is_meta_action_and_active_asset_data() -> None:
+    adapter, _venue, _clock = _trading()
+    expected = info_weight("meta") + 1 + info_weight("activeAssetData")
+    assert expected == 41
+    assert adapter.rate_limits.default_request_weights["set_leverage"] == expected
+
+
 def test_place_order_weight_adds_twenty_when_leverage_is_declared() -> None:
     adapter, _venue, _clock = _trading()
     without_leverage = (
