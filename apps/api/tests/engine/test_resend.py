@@ -153,6 +153,35 @@ async def _folded(repo, leg: Leg) -> None:
     assert fold(initial, events) == leg
 
 
+_SECOND_RESEND_CODES = {
+    ResendCode.ALREADY_IN_PROGRESS,
+    ResendCode.CONFLICT,
+    ResendCode.NOT_RESENDABLE,
+    ResendCode.RESENT_CLAIMED_BY_OTHER,
+}
+
+
+async def _assert_one_concurrent_resend(repo, adapter, first, second, calls_before: int) -> None:
+    codes = [first.code, second.code]
+    assert codes.count(ResendCode.RESENT_SENT) == 1
+    other = first.code if second.code == ResendCode.RESENT_SENT else second.code
+    assert other in _SECOND_RESEND_CODES
+    assert calls_before == 0
+    assert len(adapter.calls) == 1
+    stored = await repo.get_leg(USER, LEG)
+    events = await repo.list_events(USER, LEG)
+    new_attempt = stored.attempts[-1].attempt_no
+    started = [
+        row
+        for row in events
+        if row.event_type == "AttemptStarted" and row.payload["attempt_no"] == new_attempt
+    ]
+    assert len(started) == 1
+    sequences = [row.sequence for row in events]
+    assert sequences == list(range(1, len(sequences) + 1))
+    await _folded(repo, stored)
+
+
 async def _first_send(repo, adapter: ResendAdapter) -> Leg:
     await store_action(repo, REQUEST, (pending_exec_leg(request_id=REQUEST, leg_id=LEG),))
     executor = make_executor(repo, FakeProvider(default=adapter))
@@ -456,20 +485,10 @@ async def test_two_simultaneous_resends_place_once(engine_store) -> None:
     adapter.placer.error = None
     adapter.placer.status = OrderStatus.FILLED
     adapter.placer.calls.clear()
+    calls_before = len(adapter.calls)
     service = _service(repo, adapter)
     first, second = await asyncio.gather(service.resend(USER, LEG), service.resend(USER, LEG))
-    codes = {first.code, second.code}
-    assert ResendCode.RESENT_SENT in codes
-    assert codes <= {
-        ResendCode.RESENT_SENT,
-        ResendCode.ALREADY_IN_PROGRESS,
-        ResendCode.CONFLICT,
-        ResendCode.NOT_RESENDABLE,
-    }
-    assert len(adapter.calls) == 1
-    events = await repo.list_events(USER, LEG)
-    sequences = [row.sequence for row in events]
-    assert sequences == list(range(1, len(sequences) + 1))
+    await _assert_one_concurrent_resend(repo, adapter, first, second, calls_before)
 
 
 async def test_storage_busy_then_success_resends(engine_store) -> None:
@@ -680,21 +699,12 @@ async def test_frozen_clock_simultaneous_resends_place_once(engine_store) -> Non
     adapter.placer.error = None
     adapter.placer.status = OrderStatus.FILLED
     adapter.placer.calls.clear()
+    calls_before = len(adapter.calls)
     clock = FakeClock(NOW)
     service = _service(repo, adapter, clock=clock)
     first, second = await asyncio.gather(service.resend(USER, LEG), service.resend(USER, LEG))
-    codes = {first.code, second.code}
-    assert len(adapter.calls) == 1
-    assert ResendCode.RESENT_SENT in codes
-    others = codes - {ResendCode.RESENT_SENT}
-    assert others <= {
-        ResendCode.ALREADY_IN_PROGRESS,
-        ResendCode.RESENT_CLAIMED_BY_OTHER,
-    }
-    assert len(others) == 1
+    await _assert_one_concurrent_resend(repo, adapter, first, second, calls_before)
     events = await repo.list_events(USER, LEG)
-    sequences = [row.sequence for row in events]
-    assert sequences == list(range(1, len(sequences) + 1))
     assert [row.event_type for row in events].count("ResendRequested") == 1
 
 
