@@ -19,7 +19,8 @@ E5/scheduler must provide a retry path that does both, or an operator must
 review. Not built yet.
 
 Only OPEN actions may be re-sent. A failed CLOSE is never re-sent. The user
-sends a new close action with a fresh position snapshot (to be built).
+sends a new close action with a fresh position snapshot. ResendService keeps
+refusing CLOSE with KIND_NOT_SUPPORTED.
 """
 
 from __future__ import annotations

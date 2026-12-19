@@ -337,6 +337,7 @@ def _spec_for_kind(kind: RequestType, leg: Leg) -> LegSpec:
                 "time_in_force": TimeInForce.IOC,
                 "reduce_only": True,
                 "max_slippage_bps": 50,
+                "position_side": "LONG",
             }
         )
     if kind is RequestType.CANCEL:
@@ -364,6 +365,7 @@ def make_executor(
     clock: FakeClock | None = None,
     sleeper: FakeSleeper | None = None,
     config: ExecutorConfig | None = None,
+    presend_checker: object | None = None,
 ) -> Executor:
     return Executor(
         repo,
@@ -371,4 +373,5 @@ def make_executor(
         clock or FakeClock(),
         sleeper or FakeSleeper(),
         config,
+        presend_checker,  # type: ignore[arg-type]
     )

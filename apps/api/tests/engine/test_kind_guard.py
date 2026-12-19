@@ -248,6 +248,7 @@ async def test_failing_action_read_blocks_send_leg(engine_store) -> None:
 
 
 async def test_resend_refuses_a_rejected_close_leg(engine_store) -> None:
+    """A failed CLOSE is never re-sent. The retry is a new close action."""
     repo = engine_store.repo
     await _seed_close_rejected(repo)
     adapter = ResendAdapter()
@@ -273,7 +274,7 @@ async def test_resend_refuses_a_rejected_close_leg(engine_store) -> None:
     assert stored.status is LegStatus.REJECTED
 
 
-async def test_recovery_skips_close_and_still_recovers_open(engine_store) -> None:
+async def test_recovery_looks_up_close_and_open(engine_store) -> None:
     repo = engine_store.repo
     await _seed_close_unclear(repo)
     await _seed_open_unclear(repo)
@@ -281,48 +282,49 @@ async def test_recovery_skips_close_and_still_recovers_open(engine_store) -> Non
     provider = LookupProvider(adapter)
     report = await make_job(repo, provider, clock=FakeClock(READY)).run_once()
     by_id = {item.leg_id: item.result for item in report.legs}
-    assert by_id[CLOSE_LEG] is RecoveryResult.KIND_NOT_SUPPORTED
+    assert by_id[CLOSE_LEG] is RecoveryResult.RESOLVED_NOT_PLACED
     assert by_id[OPEN_LEG] is RecoveryResult.RESOLVED_NOT_PLACED
     close = await repo.get_leg(USER, CLOSE_LEG)
-    assert close.status is LegStatus.UNCLEAR
+    assert close.status is LegStatus.NOT_PLACED
     opened = await repo.get_leg(USER, OPEN_LEG)
     assert opened.status is LegStatus.NOT_PLACED
     close_id = close.attempts[-1].client_order_id
-    assert close_id not in adapter.lookups
-    assert adapter.lookups
-    close_events = await repo.list_events(USER, CLOSE_LEG)
-    assert [row.event_type for row in close_events] == ["AttemptStarted", "AdapterUnclear"]
-    assert len(provider.opened) == 1
+    assert close_id in adapter.lookups
+    assert len(provider.opened) == 2
 
 
-async def test_tracking_skips_close_and_still_tracks_open(engine_store) -> None:
+async def test_tracking_tracks_close_and_open(engine_store) -> None:
     repo = engine_store.repo
     await _seed_close_open(repo)
     await _seed_open_resting(repo)
-    open_leg = await repo.get_leg(USER, OPEN_LEG)
-    adapter = ScriptedLookup(
-        result=make_lookup_order(
-            client_order_id=open_leg.attempts[-1].client_order_id,
-            status=OrderStatus.PARTIALLY_FILLED,
-            filled=Decimal("0.4"),
-            exchange_order_id="oid-open",
-        )
-    )
+    close_leg = await repo.get_leg(USER, CLOSE_LEG)
+
+    class MappedLookup(ScriptedLookup):
+        async def get_order_by_client_id(self, session, instrument, client_order_id):
+            del session, instrument
+            self.lookups.append(client_order_id)
+            close_id = close_leg.attempts[-1].client_order_id
+            oid = "oid-close" if client_order_id == close_id else "oid-open"
+            return make_lookup_order(
+                client_order_id=client_order_id,
+                status=OrderStatus.PARTIALLY_FILLED,
+                filled=Decimal("0.4"),
+                exchange_order_id=oid,
+            )
+
+    adapter = MappedLookup()
     provider = LookupProvider(adapter)
     report = await make_tracker(repo, provider).run_once()
     by_id = {item.leg_id: item.result for item in report.legs}
-    assert by_id[CLOSE_LEG] is TrackingResult.KIND_NOT_SUPPORTED
+    assert by_id[CLOSE_LEG] is TrackingResult.FILL_RECORDED
     assert by_id[OPEN_LEG] is TrackingResult.FILL_RECORDED
     close = await repo.get_leg(USER, CLOSE_LEG)
-    assert close.status is LegStatus.OPEN
-    assert close.filled_quantity == Decimal("0")
+    assert close.status is LegStatus.PARTIALLY_FILLED
     tracked = await repo.get_leg(USER, OPEN_LEG)
     assert tracked.status is LegStatus.PARTIALLY_FILLED
-    assert close.attempts[-1].client_order_id not in adapter.lookups
-    assert len(adapter.lookups) == 1
-    assert len(provider.opened) == 1
-    close_events = await repo.list_events(USER, CLOSE_LEG)
-    assert [row.event_type for row in close_events] == ["AttemptStarted", "AdapterPlaced"]
+    assert close_leg.attempts[-1].client_order_id in adapter.lookups
+    assert len(adapter.lookups) == 2
+    assert len(provider.opened) == 2
 
 
 @pytest.mark.parametrize(
@@ -349,6 +351,86 @@ async def test_execute_action_refuses_a_new_operation_kind(engine_store, kind) -
     assert _started_count(await repo.list_events(USER, CLOSE_LEG)) == 0
     assert provider.opened == []
     assert adapter.calls == []
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [RequestType.CANCEL, RequestType.CANCEL_ALL, RequestType.SET_LEVERAGE],
+)
+async def test_recovery_still_skips_non_order_kinds(engine_store, kind) -> None:
+    repo = engine_store.repo
+    await store_action(
+        repo,
+        CLOSE_REQUEST,
+        (pending_exec_leg(request_id=CLOSE_REQUEST, leg_id=CLOSE_LEG),),
+        kind=kind,
+    )
+    await repo.apply_event(
+        CLOSE_LEG,
+        AttemptStarted(
+            sequence=1,
+            attempt_no=1,
+            not_before_lookup_ms=NOW + 1_000,
+            claim_id="claim1",
+        ),
+        NOW,
+    )
+    await repo.apply_event(
+        CLOSE_LEG,
+        AdapterUnclear(sequence=2, attempt_no=1, conclusive_after_ms=NOW + 2_000),
+        NOW,
+    )
+    adapter = ScriptedLookup(result=None)
+    provider = LookupProvider(adapter)
+    report = await make_job(repo, provider, clock=FakeClock(READY)).run_once()
+    assert report.legs[0].result is RecoveryResult.KIND_NOT_SUPPORTED
+    stored = await repo.get_leg(USER, CLOSE_LEG)
+    assert stored.status is LegStatus.UNCLEAR
+    assert adapter.lookups == []
+    assert provider.opened == []
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [RequestType.CANCEL, RequestType.CANCEL_ALL, RequestType.SET_LEVERAGE],
+)
+async def test_tracking_still_skips_non_order_kinds(engine_store, kind) -> None:
+    repo = engine_store.repo
+    await store_action(
+        repo,
+        CLOSE_REQUEST,
+        (pending_exec_leg(request_id=CLOSE_REQUEST, leg_id=CLOSE_LEG),),
+        kind=kind,
+    )
+    await repo.apply_event(
+        CLOSE_LEG,
+        AttemptStarted(
+            sequence=1,
+            attempt_no=1,
+            not_before_lookup_ms=NOW + 1_000,
+            claim_id="claim1",
+        ),
+        NOW,
+    )
+    await repo.apply_event(
+        CLOSE_LEG,
+        AdapterPlaced(
+            sequence=2,
+            attempt_no=1,
+            order_status=OrderStatus.OPEN,
+            filled_quantity=Decimal("0"),
+            exchange_order_id="oid-op",
+        ),
+        NOW,
+    )
+    adapter = ScriptedLookup(result=None)
+    provider = LookupProvider(adapter)
+    report = await make_tracker(repo, provider).run_once()
+    assert report.legs[0].result is TrackingResult.KIND_NOT_SUPPORTED
+    stored = await repo.get_leg(USER, CLOSE_LEG)
+    assert stored.status is LegStatus.OPEN
+    assert adapter.lookups == []
+    assert provider.opened == []
 
 
 async def test_open_execute_still_sends(engine_store) -> None:

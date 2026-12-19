@@ -62,9 +62,9 @@ class ExchangeAdapter(ABC):
     id is still a real order. get_order_by_venue_id looks it up by the venue's
     own id. None from either lookup is not proof that an order was not placed.
 
-    For place_order, ExchangeDown and ValidationFailed MUST mean the request
-    provably never reached the exchange; an adapter that cannot prove that
-    must raise UnknownOutcome instead.
+    For place_order and close_position, ExchangeDown and ValidationFailed MUST
+    mean the request provably never reached the exchange; an adapter that cannot
+    prove that must raise UnknownOutcome instead.
 
     A read-only adapter declares capabilities.read_only and raises NotSupported
     from every write method and from subscribe_private. The trading engine must
@@ -246,6 +246,11 @@ class ExchangeAdapter(ABC):
         Venues that close with an IOC limit, such as Hyperliquid, require it and
         raise ValidationFailed with zero sends when it is None. No venue may
         invent a default cap.
+
+        ExchangeDown and ValidationFailed MUST mean the close provably never
+        reached the exchange. An adapter that cannot prove that must raise
+        UnknownOutcome instead. A timeout or any other unclear result is
+        UnknownOutcome.
         """
 
     @abstractmethod

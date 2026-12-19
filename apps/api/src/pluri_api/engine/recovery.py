@@ -127,6 +127,8 @@ class _WriteOutcome:
 class RecoveryJob:
     """Resolve stuck attempts by client-order-id lookup. Never edits a leg except
     through apply_event and the machine. Never imports or calls place_order.
+    OPEN and CLOSE attempts are recovered the same way. Other kinds stay
+    KIND_NOT_SUPPORTED.
     """
 
     def __init__(
@@ -163,7 +165,7 @@ class RecoveryJob:
                     type(kind_or_error).__name__,
                 )
                 continue
-            if kind_or_error is not RequestType.OPEN:
+            if kind_or_error not in {RequestType.OPEN, RequestType.CLOSE}:
                 blocked[item.leg.leg_id] = self._done(
                     item.leg,
                     item.leg.attempts[-1].attempt_no,
