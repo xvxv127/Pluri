@@ -1009,7 +1009,8 @@ class HyperliquidAdapter(ExchangeAdapter):
             if instrument is not None and order.instrument_symbol != instrument.canonical_symbol:
                 continue
             perpetual = await self._perpetual_for_symbol(order.instrument_symbol)
-            if order.exchange_order_id is None:
+            venue_id = order.exchange_order_id
+            if not isinstance(venue_id, str) or venue_id == "":
                 raise ValidationFailed("hyperliquid open order is missing a venue id")
             chosen.append((order, perpetual.asset_index, perpetual.instrument))
         return chosen
@@ -1044,7 +1045,7 @@ class HyperliquidAdapter(ExchangeAdapter):
             [
                 {
                     "asset_index": asset_index,
-                    "oid": _oid_param(order.exchange_order_id or ""),
+                    "oid": _oid_param(order.exchange_order_id),
                 }
                 for order, asset_index, _instrument in batch
             ]
@@ -1109,27 +1110,17 @@ class HyperliquidAdapter(ExchangeAdapter):
         conclusive_after_ms: int | None = None,
         reason: str | None = None,
     ) -> CancelAllItem:
-        oid = order.exchange_order_id if isinstance(order.exchange_order_id, str) else "0"
-        if oid == "":
-            oid = "0"
-        safe_reason = reason if isinstance(reason, str) and reason != "" else None
         conclusive = conclusive_after_ms if outcome is CancelOutcome.UNKNOWN else None
-        if conclusive is not None and (
-            isinstance(conclusive, bool) or not isinstance(conclusive, int) or conclusive < 0
-        ):
-            conclusive = 0
-        payload = {
-            "exchange_order_id": oid,
-            "client_order_id": order.client_order_id,
-            "instrument": instrument,
-            "outcome": outcome,
-            "conclusive_after_ms": conclusive,
-            "reason": safe_reason,
-        }
-        try:
-            return CancelAllItem.model_validate(payload)
-        except Exception:
-            return CancelAllItem.model_construct(**payload)
+        return CancelAllItem.model_validate(
+            {
+                "exchange_order_id": order.exchange_order_id,
+                "client_order_id": order.client_order_id,
+                "instrument": instrument,
+                "outcome": outcome,
+                "conclusive_after_ms": conclusive,
+                "reason": _cancel_all_item_reason(reason),
+            }
+        )
 
     def _cancel_all_unknown(
         self,
@@ -1814,6 +1805,12 @@ def _client_id_from_cloid(cloid: str | None) -> str | None:
     if not isinstance(cloid, str) or _VENUE_CLOID.fullmatch(cloid) is None:
         return None
     return cloid[2:]
+
+
+def _cancel_all_item_reason(reason: str | None) -> str | None:
+    if not isinstance(reason, str) or reason == "":
+        return None
+    return reason
 
 
 def _cancel_all_reason(error: ExchangeRejected) -> str | None:

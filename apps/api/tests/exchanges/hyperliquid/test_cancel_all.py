@@ -470,6 +470,25 @@ async def test_get_open_orders_never_returns_a_spot_or_unknown_coin() -> None:
     assert venue.action_calls == before
 
 
+async def test_cancel_all_non_string_venue_id_sends_nothing() -> None:
+    adapter, venue, _clock = _trading()
+    await _place(adapter, _btc(), 1, "30000")
+    before = venue.action_calls
+    opened = await adapter.get_open_orders(_session())
+    dumped = opened[0].model_dump()
+    dumped["exchange_order_id"] = 12345
+    bad = opened[0].model_construct(**dumped)
+
+    async def _fake(_session: AdapterSession) -> list:
+        return [bad]
+
+    adapter.get_open_orders = _fake  # type: ignore[method-assign]
+    with pytest.raises(ValidationFailed):
+        await adapter.cancel_all(_session(), None)
+    assert venue.action_calls == before
+    assert len(venue.live_orders()) == 1
+
+
 async def test_get_open_orders_never_returns_an_order_without_a_venue_id() -> None:
     venue_clock = _MsClock()
     venue = SimVenue(venue_clock, agent_address=_AGENT)
