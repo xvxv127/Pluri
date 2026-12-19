@@ -82,7 +82,7 @@ class HyperliquidTradingFaultInjector:
         if operation in _WRITE_OPS:
             if operation == "cancel_order":
                 return _WRITE_KINDS - {"PARTIAL_FILL"}
-            return _WRITE_KINDS
+            return _WRITE_KINDS | {"AUTH_FAILED"}
         if operation == "get_order_by_client_id":
             return _LOOKUP_KINDS
         if operation in _READ_OPS:
@@ -122,7 +122,12 @@ class HyperliquidTradingFaultInjector:
         self._harness.venue.arm_stale_lookup(count)
 
     def arm_auth_failure(self, operation: str, account_ref: str | None = None) -> None:
-        del operation, account_ref
+        del account_ref
+        if operation == "place_order":
+            self._harness.venue.arm("auth_fail")
+            return
+        if operation == "ping":
+            self._harness.venue.arm_auth_fail_info()
 
     def arm_exchange_down(self, operation: str, account_ref: str | None = None) -> None:
         del account_ref

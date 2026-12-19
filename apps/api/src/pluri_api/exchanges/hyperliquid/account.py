@@ -187,6 +187,7 @@ class Fill(DomainModel):
     fee_token: str
     tid: int
     twap_id: int | None
+    cloid: str | None = None
 
 
 class FundingPayment(DomainModel):
@@ -767,7 +768,14 @@ def _fill(raw: object, path: str) -> Fill:
         fee_token=_text(_required(entry, "feeToken", path), f"{path}.feeToken"),
         tid=_whole(_required(entry, "tid", path), f"{path}.tid", minimum=0),
         twap_id=None if twap is None else _whole(twap, f"{path}.twapId", minimum=0),
+        cloid=_fill_cloid(entry.get("cloid")),
     )
+
+
+def _fill_cloid(value: object) -> str | None:
+    if isinstance(value, str) and value != "":
+        return value
+    return None
 
 
 def _funding(raw: object, path: str) -> FundingPayment:

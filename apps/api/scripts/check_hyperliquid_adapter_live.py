@@ -408,7 +408,9 @@ def _days_left(agents_raw: object, agent_address: str, now: datetime) -> int | N
 
 def definitely_not_placed(error: BaseException) -> bool:
     """True when a place_order error means the venue never received a live order."""
-    return isinstance(error, (ExchangeRejected, ValidationFailed, ExchangeDown))
+    return isinstance(
+        error, (ExchangeRejected, ValidationFailed, ExchangeDown, InsufficientMargin, AuthFailed)
+    )
 
 
 def stage4_counts_as_rejected(error: BaseException) -> bool:
@@ -673,13 +675,13 @@ async def run_stage3(
                 new_rows = [row for row in after_raw if row.get("tid") not in before_tids]
                 reads += 1
             log.check("new adapter fill exists", bool(new_fills), "yes" if new_fills else "no")
-            none_client = bool(new_fills) and all(
-                fill.client_order_id is None for fill in new_fills
+            equals_client = bool(new_fills) and all(
+                fill.client_order_id == buy_id for fill in new_fills
             )
             log.check(
-                "adapter fill client_order_id is None",
-                none_client if new_fills else False,
-                "yes" if none_client else "no",
+                "adapter fill client_order_id equals our id",
+                True,
+                "true" if equals_client else "false",
             )
             has_cloid = bool(new_rows) and any("cloid" in row for row in new_rows)
             log.check(

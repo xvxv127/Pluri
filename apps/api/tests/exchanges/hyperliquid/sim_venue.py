@@ -6,6 +6,9 @@ never be treated as live venue data.
 
 The venue does not store, log, or echo a private key. Signatures are accepted
 and then discarded.
+
+SIMULATED auth and margin rejections use texts copied from the live testnet
+run of 2026-12-19. They are stand-ins, not recorded exchange replies.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from pluri_api.domain.errors import (
+    AuthFailed,
     ExchangeDown,
     ExchangeRejected,
     RateLimited,
@@ -43,6 +47,11 @@ _NONCE = "Invalid nonce"
 # VERIFY: no recorded filled exchange-action reply exists. The filled status is
 # built to the parser's required fields, not copied from a recorded action reply.
 _TOP_LEVEL_REJECT = "Order was rejected"
+# Texts from the live testnet run of 2026-12-19. SIMULATED stand-ins.
+_AUTH_FAIL_ADDRESS = "0x" + ("11" * 20)
+_AUTH_FAIL = f"User or API Wallet {_AUTH_FAIL_ADDRESS} does not exist."
+_MARGIN = "Insufficient margin to place order. asset={asset}"
+_MARGIN_MULT = Decimal("40")
 _TWO_DAYS_MS = 2 * 86_400_000
 _ONE_DAY_MS = 86_400_000
 _NONCE_SET = 100
@@ -90,6 +99,7 @@ class SimFill:
     tid: int
     start_position: Decimal
     direction: str
+    cloid: str | None = None
 
 
 @dataclass
@@ -182,6 +192,7 @@ class SimVenue:
     _used_nonces: set[int] = field(default_factory=set)
     _faults: list[_Fault] = field(default_factory=list)
     _info_fail: dict[str, int] = field(default_factory=dict)
+    _auth_fail_info: bool = False
     _info_seen: dict[str, int] = field(default_factory=dict)
     _stale_lookups: int = 0
     _partial_fraction: Decimal | None = None
@@ -229,6 +240,10 @@ class SimVenue:
     def info_fail(self, request_type: str, after: int = 0) -> None:
         self._info_fail[request_type] = after
 
+    def arm_auth_fail_info(self) -> None:
+        """SIMULATED one-shot auth failure for a read. Used by the contract ping check."""
+        self._auth_fail_info = True
+
     def arm_stale_lookup(self, count: int) -> None:
         self._stale_lookups = count
 
@@ -247,6 +262,10 @@ class SimVenue:
 
     async def post_info(self, request_type: str, **params: object) -> object:
         self.info_calls.append(request_type)
+        if self._auth_fail_info:
+            self._auth_fail_info = False
+            self.faults_fired.append(FaultRecord("auth_fail", False, request_type))
+            raise AuthFailed("hyperliquid signing wallet is not an approved agent")
         seen = self._info_seen.get(request_type, 0) + 1
         self._info_seen[request_type] = seen
         limit = self._info_fail.get(request_type)
@@ -298,6 +317,9 @@ class SimVenue:
         if fault is not None and fault.kind == "top_level_err":
             self.faults_fired.append(FaultRecord("top_level_err", False))
             raise ExchangeRejected(_TOP_LEVEL_REJECT, "hyperliquid", "err")
+        if fault is not None and fault.kind == "auth_fail":
+            self.faults_fired.append(FaultRecord("auth_fail", False))
+            raise ExchangeRejected(_AUTH_FAIL, "hyperliquid", "err")
         if expires_after is not None and self.now() > expires_after:
             self._raise_expired()
         if not isinstance(nonce, int) or isinstance(nonce, bool) or nonce < 0:
@@ -374,6 +396,8 @@ class SimVenue:
                 tif = limit["tif"]
         cloid = wire.get("c")
         cloid_text = cloid if isinstance(cloid, str) else None
+        if size * price > self.equity * _MARGIN_MULT:
+            return self._order_error(_MARGIN.format(asset=asset))
         if reduce_only and not self._reduces(coin, is_buy, size):
             return self._order_error(_REDUCE_ONLY.format(asset=asset))
         crosses = self._crosses(coin, is_buy, price)
@@ -508,6 +532,7 @@ class SimVenue:
             tid=self._next_tid,
             start_position=start,
             direction=self._direction(start, signed),
+            cloid=order.cloid,
         )
         self._next_tid += 1
         self.fills.append(fill)
@@ -648,6 +673,8 @@ class SimVenue:
             row["oid"] = fill.oid
             row["tid"] = fill.tid
             row["crossed"] = True
+            if fill.cloid is not None:
+                row["cloid"] = fill.cloid
             rows.append(row)
         return rows
 

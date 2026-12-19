@@ -42,8 +42,10 @@ from pluri_api.domain.enums import (
     TpSlStyle,
 )
 from pluri_api.domain.errors import (
+    AuthFailed,
     ExchangeDown,
     ExchangeRejected,
+    InsufficientMargin,
     NotSupported,
     RateLimited,
     TradingError,
@@ -148,6 +150,9 @@ _EXPIRES_AFTER_MS = 8000
 _CONCLUSIVE_AFTER_MS = 10_000
 _WIRE_TIF = {TimeInForce.GTC: "Gtc", TimeInForce.IOC: "Ioc", TimeInForce.ALO: "Alo"}
 _UNKNOWN = "hyperliquid exchange outcome is unknown"
+_MARGIN = "hyperliquid margin is not enough"
+_AUTH = "hyperliquid signing wallet is not an approved agent"
+_OX_HEX = re.compile(r"(?i)0x[0-9a-f]+")
 _ID_USED = "client order id was already used"
 _ID_ABSENT = "client order id was already used and the order was never found"
 # Cold-cache placement: meta 20 + userAbstraction 20 + allMids 2 + action 1.
@@ -515,7 +520,7 @@ class HyperliquidAdapter(ExchangeAdapter):
                     {
                         "exchange_trade_id": str(item.tid),
                         "exchange_order_id": str(item.oid),
-                        "client_order_id": None,
+                        "client_order_id": _client_id_from_cloid(item.cloid),
                         "instrument_symbol": instruments[item.coin].canonical_symbol,
                         "order_side": side,
                         "price": item.px,
@@ -1046,7 +1051,11 @@ class HyperliquidAdapter(ExchangeAdapter):
                 conclusive_after_ms=self._conclusive(entry),
             )
             raise
-        except ExchangeRejected:
+        except ExchangeRejected as error:
+            mapped = _map_placement_rejection(error)
+            self._mark(entry, LedgerState.REJECTED)
+            raise mapped from None
+        except (InsufficientMargin, AuthFailed):
             self._mark(entry, LedgerState.REJECTED)
             raise
         except ExchangeDown:
@@ -1088,12 +1097,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         if isinstance(outcome, Waiting):
             raise UnknownOutcome(_UNKNOWN)
         if isinstance(outcome, Error):
-            text = safe_exchange_text(outcome.message)
-            raise ExchangeRejected(
-                text or "hyperliquid exchange request was rejected",
-                "hyperliquid",
-                text,
-            )
+            raise _placement_error_from_text(outcome.message)
         if isinstance(outcome, Resting):
             if outcome.cloid is not None and outcome.cloid != _cloid_of(intent.client_order_id):
                 raise UnknownOutcome(_UNKNOWN)
@@ -1391,6 +1395,32 @@ def _client_id_from_cloid(cloid: str | None) -> str | None:
     if not isinstance(cloid, str) or _VENUE_CLOID.fullmatch(cloid) is None:
         return None
     return cloid[2:]
+
+
+def _placement_venue_text(value: object) -> str:
+    """Keep a short venue reason and hide every 0x hex run."""
+    text = safe_exchange_text(value)
+    text = text.replace("0x...", "0x<redacted>")
+    return _OX_HEX.sub("0x<redacted>", text)
+
+
+def _placement_error_from_text(text: object) -> TradingError:
+    raw = text if isinstance(text, str) else ""
+    lowered = raw.lower()
+    if "insufficient margin" in lowered:
+        return InsufficientMargin(_MARGIN)
+    if "api wallet" in lowered and "does not exist" in lowered:
+        return AuthFailed(_AUTH)
+    kept = _placement_venue_text(raw)
+    return ExchangeRejected(
+        kept or "hyperliquid exchange request was rejected",
+        "hyperliquid",
+        kept,
+    )
+
+
+def _map_placement_rejection(error: ExchangeRejected) -> TradingError:
+    return _placement_error_from_text(error.message)
 
 
 def _agent_secret(session: AdapterSession) -> SecretStr:
