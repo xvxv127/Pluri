@@ -109,6 +109,7 @@ async def _simulated_runtime(module: object, venue: SimVenue, clock: _Clock):
         pause=pause,
         ms_clock=clock,
         sleep=sleep,
+        send_count=lambda: venue.action_calls,
     )
 
 
@@ -973,3 +974,261 @@ async def test_stage5_failed_restore_send_prints_manual_check() -> None:
     assert "MANUAL CHECK NEEDED (BTC leverage may still be at the test value)" in block
     assert "STAGE FAIL" in block
     assert calls["n"] == 2
+
+
+async def _run_stage6(
+    module: object,
+    runtime: object,
+    *,
+    include_website_order: bool = False,
+) -> tuple[int, str]:
+    lines: list[object] = []
+    argv = [
+        "check_hyperliquid_adapter_live.py",
+        "--run",
+        "--allow-orders",
+        "--stage",
+        "6",
+    ]
+    if include_website_order:
+        argv.append("--include-website-order")
+    code = await module.run_check(argv, output=lines.append, runtime=runtime)
+    return code, "\n".join(str(item) for item in lines)
+
+
+@pytest.mark.asyncio
+async def test_dry_run_lists_stage_6_and_the_website_order_flag() -> None:
+    module = _script()
+    lines: list[object] = []
+    code = await module.run_check(["check_hyperliquid_adapter_live.py"], output=lines.append)
+    text = "\n".join(str(item) for item in lines)
+    assert code == 0
+    assert "stage 6" in text
+    assert "--include-website-order" in text
+    assert "cancel_all cancels EVERY open order on the account" in text
+    assert "exactly one open website order" in text
+
+
+@pytest.mark.asyncio
+async def test_stage6_without_allow_orders_refuses() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    lines: list[object] = []
+    try:
+        code = await module.run_check(
+            ["check_hyperliquid_adapter_live.py", "--run", "--stage", "6"],
+            output=lines.append,
+            runtime=runtime,
+        )
+    finally:
+        await runtime.close()
+    assert code == 1
+    assert any("allow-orders" in str(item) for item in lines)
+    assert venue.action_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_simulated_stage6_happy_path_ends_pass_and_empty_cancel_sends_nothing() -> None:
+    assert SIMULATED is True
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_stage6(module, runtime)
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 0, text
+    assert "SIMULATED" in block
+    assert "cancel by order id reply ok" in block
+    assert "PASS empty cancel_all returns zero items" in block
+    assert "PASS empty cancel_all sent nothing" in block
+    assert "STAGE PASS" in block
+    assert venue.action_calls == 3
+    assert venue.live_orders() == []
+
+
+@pytest.mark.asyncio
+async def test_simulated_stage6_with_website_order_cancels_three() -> None:
+    assert SIMULATED is True
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.seed_open_order("BTC", cloid=None, price=Decimal("100"), size=Decimal("0.001"))
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_stage6(module, runtime, include_website_order=True)
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 0, text
+    assert "PASS cancel_all item count 3" in block
+    assert "PASS exactly one item has client_order_id None 1" in block
+    assert "STAGE PASS" in block
+    assert venue.action_calls == 3
+    assert venue.live_orders() == []
+
+
+@pytest.mark.parametrize("count", [0, 2])
+@pytest.mark.asyncio
+async def test_stage6_with_flag_refuses_unless_exactly_one_website_order(count: int) -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    for _ in range(count):
+        venue.seed_open_order("BTC", cloid=None, price=Decimal("100"), size=Decimal("0.001"))
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_stage6(module, runtime, include_website_order=True)
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "FAIL stage 6: expected exactly one website order" in block
+    assert venue.action_calls == 0
+    assert len(venue.live_orders()) == count
+
+
+@pytest.mark.asyncio
+async def test_stage6_with_flag_refuses_when_the_one_order_has_a_pluri_client_id() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.seed_open_order(
+        "BTC",
+        cloid="0x" + ("ab" * 16),
+        price=Decimal("100"),
+        size=Decimal("0.001"),
+    )
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_stage6(module, runtime, include_website_order=True)
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "FAIL stage 6: the open order has a Pluri client id" in block
+    assert venue.action_calls == 0
+    assert len(venue.live_orders()) == 1
+
+
+@pytest.mark.asyncio
+async def test_stage6_without_flag_refuses_when_any_order_exists() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.seed_open_order("BTC", cloid=None, price=Decimal("100"), size=Decimal("0.001"))
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_stage6(module, runtime)
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "FAIL stage 6: an open order already exists" in block
+    assert venue.action_calls == 0
+    assert len(venue.live_orders()) == 1
+
+
+@pytest.mark.asyncio
+async def test_stage6_unclear_placement_prints_manual_check_and_still_cancels() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.arm("drop_reply")
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_stage6(module, runtime)
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "MANUAL CHECK NEEDED" in block
+    assert "cancel_all CANCELLED" in block
+    assert "STAGE FAIL" in block
+    assert venue.live_orders() == []
+    assert venue.action_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_stage6_cancel_all_unknown_waits_and_rereads() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.arm("drop_reply", after=2)
+    runtime = await _simulated_runtime(module, venue, clock)
+    slept: list[float] = []
+    inner = runtime.sleep
+
+    async def tracking(seconds: float) -> None:
+        slept.append(seconds)
+        assert inner is not None
+        await inner(seconds)
+
+    runtime.sleep = tracking
+    started = clock.now
+    try:
+        code, text = await _run_stage6(module, runtime)
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "MANUAL CHECK NEEDED (open orders may remain)" in block
+    assert "waiting for the unclear send to become conclusive" in block
+    assert slept
+    assert clock.now >= started + 18_000
+    assert "STAGE FAIL" in block
+    assert venue.action_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_stage6_one_rejected_cancel_prints_redacted_reason_and_fails() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.arm("cancel_one_fails", after=2)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_stage6(module, runtime)
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "cancel_all REJECTED 1" in block
+    assert "cancel_all item REJECTED" in block
+    assert "Order was never placed, already canceled, or filled." in block
+    assert "STAGE FAIL" in block
+    assert len(venue.live_orders()) == 1
+
+
+@pytest.mark.asyncio
+async def test_simulated_stage6_output_contains_no_secrets_prices_or_sizes() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue._next_oid = 88001122
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_stage6(module, runtime)
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 0, text
+    assert _KEY not in text
+    assert _MASTER not in text
+    assert _AGENT not in text
+    assert "88001122" not in text
+    for oid in venue.orders:
+        assert str(oid) not in text
+    btc = next(item for item in parse_universe(_META) if item.instrument.venue_symbol == "BTC")
+    mid = venue.mid("BTC")
+    near = module.choose_limit_price(mid, btc.sz_decimals, Decimal("0.80"))
+    far = module.choose_limit_price(mid, btc.sz_decimals, Decimal("0.79"))
+    near_size = module.choose_size(near, btc.sz_decimals)
+    far_size = module.choose_size(far, btc.sz_decimals)
+    for value in (mid, near, far, near_size, far_size):
+        assert str(value) not in text
+    assert "STAGE PASS" in block
