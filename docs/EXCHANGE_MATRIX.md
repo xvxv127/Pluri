@@ -20,6 +20,7 @@ Official docs: https://hyperliquid.gitbook.io/hyperliquid-docs
 | Cancel by client order ID | cancelByCloid cancelled our resting order and the lookup afterwards showed CANCELLED. | OBSERVED LIVE ON TESTNET 2026-12-19. VERIFY on mainnet |
 | Order features | ALO, IOC and GTC limit orders; trigger orders for TP/SL (market or limit); reduce-only; optional builder fee argument. | CONFIRMED |
 | Market orders | An IOC limit with a slippage cap filled on testnet, and the position was flattened by a reduce-only market order. | OBSERVED LIVE ON TESTNET 2026-12-19. VERIFY on mainnet |
+| Leverage and margin read (activeAssetData) | Read-only info request for leverage and available size. Not confirmed on the official docs yet. Weight assumed 20. | THIRD-PARTY (not confirmed on the official docs yet), VERIFY |
 | Builder fee terms | Fee mechanics and terms for revenue sharing. | VERIFY |
 | Testnet | REST https://api.hyperliquid-testnet.xyz, WebSocket wss://api.hyperliquid-testnet.xyz/ws | THIRD-PARTY (community docs), VERIFY |
 | Mainnet endpoints | REST https://api.hyperliquid.xyz, WebSocket wss://api.hyperliquid.xyz/ws | CONFIRMED |

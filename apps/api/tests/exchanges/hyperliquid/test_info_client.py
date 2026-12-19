@@ -224,6 +224,68 @@ async def test_other_client_error_keeps_only_the_status_code(
     assert _ADDRESS not in caplog.text
 
 
+async def test_active_asset_data_sends_the_expected_body() -> None:
+    seen: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.content)
+        return httpx.Response(200, json={"ok": True})
+
+    http, info = _client(handler)
+    async with http:
+        assert await info.post_info("activeAssetData", user=_ADDRESS, coin="BTC") == {"ok": True}
+    assert len(seen) == 1
+    assert seen[0] == (
+        b'{"type":"activeAssetData","user":"' + _ADDRESS.encode() + b'","coin":"BTC"}'
+    )
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"user": "0x1234", "coin": "BTC"},
+        {"user": _ADDRESS, "coin": ""},
+        {"user": _ADDRESS, "coin": "BT C"},
+        {"user": _ADDRESS},
+        {"coin": "BTC"},
+        {"user": _ADDRESS, "coin": "BTC", "extra": "no"},
+    ],
+)
+async def test_active_asset_data_refuses_bad_params_before_sending(
+    params: dict[str, str],
+) -> None:
+    sent: list[int] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        return httpx.Response(200, json={})
+
+    http, info = _client(handler)
+    async with http:
+        with pytest.raises(ValidationFailed):
+            await info.post_info("activeAssetData", **params)
+    assert sent == []
+
+
+def test_active_asset_data_weight_is_20() -> None:
+    assert info_weight("activeAssetData") == 20
+
+
+async def test_unknown_request_type_is_still_refused_before_sending() -> None:
+    sent: list[int] = []
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        return httpx.Response(200, json={})
+
+    http, info = _client(handler)
+    async with http:
+        with pytest.raises(ValidationFailed) as caught:
+            await info.post_info("notARealInfoType", user=_ADDRESS)
+    assert sent == []
+    assert str(caught.value) == "info request type is not allowed"
+
+
 async def test_unknown_request_type_is_refused_before_sending() -> None:
     sent: list[int] = []
 
