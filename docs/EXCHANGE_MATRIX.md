@@ -14,7 +14,7 @@ Official docs: https://hyperliquid.gitbook.io/hyperliquid-docs
 | Sub-accounts | One agent wallet signing for several sub-accounts shares one nonce set. Use one agent wallet per account or sub-account. | CONFIRMED |
 | Agent lifecycle | Agent wallets can be deregistered, can expire, and are pruned if the registering account has no funds. Never reuse an agent address. We need an agent_expired state and a renewal flow. | CONFIRMED |
 | Agent cannot withdraw | Required for our no-withdrawal promise. | VERIFY |
-| Client order ID | Optional 128-bit hex string on orders. | CONFIRMED |
+| Client order ID | Optional 128-bit hex string on orders. Live testnet 2026-12-19: userFillsByTime rows carry `cloid` equal to `0x` plus the 32 hex client id when the order was placed with one. Older website fills have no cloid. | OBSERVED LIVE ON TESTNET 2026-12-19. VERIFY on mainnet |
 | Order lookup by client order ID | Info endpoint orderStatus accepts an order ID or a client order ID; an unknown order returns unknownOid. Observed live on testnet 2026-12-18: the client id may be sent in the oid field, and the reply returns that client id on the order. | OBSERVED LIVE ON TESTNET 2026-12-18 |
 | Order features | ALO, IOC and GTC limit orders; trigger orders for TP/SL (market or limit); reduce-only; optional builder fee argument. | CONFIRMED |
 | Market orders | Expression of a market order (likely an IOC limit with slippage price). | VERIFY |
@@ -139,6 +139,8 @@ OBSERVED LIVE ON TESTNET 2026-12-18, from `apps/api/tests/fixtures/hyperliquid/e
 - A resting order reply is `{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":...,"cloid":...}}]}}}`. The resting object echoes the client id that was sent.
 - A cancel success reply is `{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}`.
 - A per-order error is a status entry `{"error": "<text>"}`. The recorded minimum-value text is `Order must have minimum value of $10. asset=3`. Recorded errors end with `asset=<index>`.
+- Live testnet 2026-12-19: a too-small margin rejection used `Insufficient margin to place order. asset=3`. Placement maps a case-insensitive `insufficient margin` hint to InsufficientMargin. This is a hint, not a full-text match. VERIFY on mainnet.
+- Live testnet 2026-12-19: an action signed by a wallet that is not an approved agent returned a top-level error `User or API Wallet 0x<40 hex address> does not exist.` Placement maps a hint containing both `api wallet` and `does not exist` to AuthFailed, with a fixed Pluri message and no venue address. VERIFY on mainnet.
 - A post-only buy priced through the book was rejected with `Post only order would have immediately matched, bbo was 44655@44700. asset=3`. The text includes the best bid and ask.
 - Cancel of an already cancelled order returned the same error as a never-placed order: `Order was never placed, already canceled, or filled. asset=3`. The engine must confirm state with a status lookup and never assume the cancel result from that text alone.
 - `orderStatus` accepted the client id in the `oid` field and returned that client id on the order.

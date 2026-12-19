@@ -6,6 +6,7 @@ import copy
 from datetime import UTC, datetime
 from decimal import Decimal
 
+import pytest
 from eth_account import Account
 from pydantic import SecretStr
 from tests.exchanges.hyperliquid.fixture_info import FixtureInfo, load_json
@@ -163,11 +164,8 @@ async def test_malformed_or_missing_cloid_gives_no_client_id() -> None:
         assert found.client_order_id is None
 
 
-async def test_fills_keep_client_order_id_none_because_recorded_fills_have_no_cloid() -> None:
-    """Recorded userFillsByTime rows have no cloid field.
-
-    VERIFY: does the live userFillsByTime reply carry cloid?
-    """
+async def test_recorded_fills_without_cloid_keep_client_order_id_none() -> None:
+    """Recorded userFillsByTime rows have no cloid field, so the id stays None."""
     recorded = load_json("testnet_account/userFillsByTime.json")
     assert isinstance(recorded, list)
     assert recorded
@@ -175,6 +173,58 @@ async def test_fills_keep_client_order_id_none_because_recorded_fills_have_no_cl
         assert isinstance(row, dict)
         assert "cloid" not in row
 
+    adapter, _info = _fixture_adapter()
+    fills = await adapter.get_fills(_session(), _SINCE)
+    assert fills
+    assert all(fill.client_order_id is None for fill in fills)
+    assert all(fill.exchange_order_id for fill in fills)
+
+
+async def test_fill_with_a_valid_cloid_gives_the_client_id() -> None:
+    info = FixtureInfo()
+    recorded = copy.deepcopy(info.fills)
+    assert isinstance(recorded, list)
+    assert recorded
+    row = recorded[0]
+    assert isinstance(row, dict)
+    row["cloid"] = "0x" + _CLIENT_ID
+    info.fills = recorded
+    adapter, _info = _fixture_adapter(info)
+    fills = await adapter.get_fills(_session(), _SINCE)
+    matched = [fill for fill in fills if fill.exchange_trade_id == str(row["tid"])]
+    assert matched
+    assert matched[0].client_order_id == _CLIENT_ID
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "0x69582900FC6A094D9552F0A70876C722",
+        "69582900fc6a094d9552f0a70876c722",
+        "0x69582900fc6a094d9552f0a70876c72",
+        "0x69582900fc6a094d9552f0a70876c722aa",
+        "0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        "",
+        None,
+        12,
+    ],
+)
+async def test_malformed_fill_cloid_gives_no_client_id(bad: object) -> None:
+    info = FixtureInfo()
+    recorded = copy.deepcopy(info.fills)
+    assert isinstance(recorded, list)
+    row = recorded[0]
+    assert isinstance(row, dict)
+    row["cloid"] = bad
+    info.fills = recorded
+    adapter, _info = _fixture_adapter(info)
+    fills = await adapter.get_fills(_session(), _SINCE)
+    matched = [fill for fill in fills if fill.exchange_trade_id == str(row["tid"])]
+    assert matched
+    assert matched[0].client_order_id is None
+
+
+async def test_simulated_fills_carry_the_order_cloid() -> None:
     adapter, _venue = _sim()
     session = _session()
     await adapter.place_order(
@@ -193,5 +243,5 @@ async def test_fills_keep_client_order_id_none_because_recorded_fills_have_no_cl
     )
     fills = await adapter.get_fills(session, _SINCE)
     assert fills
-    assert all(fill.client_order_id is None for fill in fills)
+    assert all(fill.client_order_id == _CLIENT_ID for fill in fills)
     assert all(fill.exchange_order_id for fill in fills)

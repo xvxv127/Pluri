@@ -345,12 +345,8 @@ async def test_simulated_stage4_prints_redacted_fake_rejection() -> None:
     text = "\n".join(str(item) for item in lines)
     block = _paste_block(text)
     assert "SIMULATED" in block
-    assert "ExchangeRejected" in block
-    assert "stage 4a exchange_text" in block
-    assert "stage 4a exchange_code" in block
-    assert "<redacted>" in block
+    assert "InsufficientMargin" in block
     assert "0x" + ("ab" * 20) not in text
-    assert "oid <redacted>" in block
     assert code == 0, text
 
 
