@@ -10,6 +10,7 @@ dependencies = [
     "httpx",
     "eth-account",
     "msgpack==1.2.4",
+    "psycopg[binary]==3.3.10",
 ]
 
 [project.optional-dependencies]
