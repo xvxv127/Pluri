@@ -82,3 +82,20 @@ class OpenAttempt(DomainModel):
         if isinstance(value, str):
             return UUID(value)
         raise ValueError("request_id must be a UUID")
+
+
+class TrackedLeg(DomainModel):
+    """One resting OPEN or PARTIALLY_FILLED leg, with the owner tracking must use."""
+
+    user_id: Text
+    request_id: UUID
+    leg: Leg
+
+    @field_validator("request_id", mode="before")
+    @classmethod
+    def request_id_is_uuid(cls, value: object) -> object:
+        if isinstance(value, UUID):
+            return value
+        if isinstance(value, str):
+            return UUID(value)
+        raise ValueError("request_id must be a UUID")

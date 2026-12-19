@@ -368,6 +368,163 @@ async def check_concurrent_identical_events(repo: EngineRepository) -> None:
     assert len(await repo.list_events(USER, LEG_ID)) == 1
 
 
+async def _store_leg(
+    repo: EngineRepository,
+    *,
+    user: str,
+    request_id,
+    leg_id,
+) -> None:
+    leg = pending_leg(request_id=request_id, leg_id=leg_id)
+    action = Action(request_id=request_id, legs=(leg,))
+    await repo.create_action(
+        user,
+        action,
+        RequestType.OPEN,
+        FINGERPRINT,
+        NOW,
+        specs_for_action(action),
+    )
+
+
+async def _drive_leg(repo: EngineRepository, leg_id, status: LegStatus) -> None:
+    if status is LegStatus.PENDING:
+        return
+    if status is LegStatus.SKIPPED_INVALID:
+        await repo.apply_event(
+            leg_id, PreflightFailed(sequence=1, reason="too small"), NOW
+        )
+        return
+    await repo.apply_event(
+        leg_id,
+        AttemptStarted(
+            sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"
+        ),
+        NOW,
+    )
+    if status is LegStatus.SENDING:
+        return
+    if status is LegStatus.REJECTED:
+        await repo.apply_event(
+            leg_id, AdapterRejected(sequence=2, attempt_no=1, reason="no"), NOW
+        )
+        return
+    if status is LegStatus.FAILED_NOT_SENT:
+        await repo.apply_event(
+            leg_id, AdapterNotSent(sequence=2, attempt_no=1, reason="connect"), NOW
+        )
+        return
+    if status is LegStatus.UNCLEAR:
+        await repo.apply_event(
+            leg_id,
+            AdapterUnclear(sequence=2, attempt_no=1, conclusive_after_ms=CONCLUSIVE),
+            NOW,
+        )
+        return
+    if status is LegStatus.NOT_PLACED:
+        await repo.apply_event(
+            leg_id,
+            AdapterUnclear(sequence=2, attempt_no=1, conclusive_after_ms=CONCLUSIVE),
+            NOW,
+        )
+        await repo.apply_event(
+            leg_id, LookupNotFound(sequence=3, attempt_no=1, now_ms=NOW_LATE), NOW
+        )
+        return
+    placed = {
+        LegStatus.OPEN: (OrderStatus.OPEN, Decimal("0")),
+        LegStatus.PARTIALLY_FILLED: (OrderStatus.PARTIALLY_FILLED, Decimal("0.4")),
+        LegStatus.FILLED: (OrderStatus.FILLED, Decimal("1")),
+        LegStatus.CANCELLED: (OrderStatus.OPEN, Decimal("0")),
+        LegStatus.NEEDS_REVIEW: (OrderStatus.OPEN, Decimal("0")),
+    }[status]
+    await repo.apply_event(
+        leg_id,
+        AdapterPlaced(
+            sequence=2,
+            attempt_no=1,
+            order_status=placed[0],
+            filled_quantity=placed[1],
+            exchange_order_id=ORDER_ID,
+        ),
+        NOW,
+    )
+    if status is LegStatus.CANCELLED:
+        await repo.apply_event(
+            leg_id, CancelConfirmed(sequence=3, attempt_no=1), NOW
+        )
+    if status is LegStatus.NEEDS_REVIEW:
+        await repo.apply_event(
+            leg_id,
+            FillUpdate(
+                sequence=3,
+                attempt_no=1,
+                order_status=OrderStatus.FILLED,
+                filled_quantity=Decimal("2"),
+                exchange_order_id=ORDER_ID,
+            ),
+            NOW,
+        )
+
+
+async def check_tracking_empty_store(repo: EngineRepository) -> None:
+    assert await repo.list_open_legs_for_tracking() == []
+
+
+async def check_tracking_lists_only_resting_placed(repo: EngineRepository) -> None:
+    listed_statuses = {LegStatus.OPEN, LegStatus.PARTIALLY_FILLED}
+    expected_ids = []
+    for index, status in enumerate(LegStatus):
+        request_id = REQUEST_ID.__class__(int=1000 + index)
+        leg_id = REQUEST_ID.__class__(int=2000 + index)
+        await _store_leg(repo, user=USER, request_id=request_id, leg_id=leg_id)
+        await _drive_leg(repo, leg_id, status)
+        stored = await repo.get_leg(USER, leg_id)
+        assert stored.status is status
+        if status in listed_statuses:
+            expected_ids.append(leg_id)
+    found = await repo.list_open_legs_for_tracking()
+    assert [item.leg.leg_id for item in found] == sorted(expected_ids)
+    assert {item.leg.status for item in found} == listed_statuses
+    for item in found:
+        assert item.user_id == USER
+        assert item.leg.attempts[-1].state is AttemptState.PLACED
+
+
+async def check_tracking_returns_owner_and_follows_events(
+    repo: EngineRepository,
+) -> None:
+    await _store_leg(repo, user=USER, request_id=REQUEST_ID, leg_id=LEG_ID)
+    await _drive_leg(repo, LEG_ID, LegStatus.OPEN)
+    other_request = OTHER_REQUEST_ID
+    await _store_leg(
+        repo, user=OTHER_USER, request_id=other_request, leg_id=OTHER_LEG_ID
+    )
+    await _drive_leg(repo, OTHER_LEG_ID, LegStatus.PARTIALLY_FILLED)
+    found = {
+        item.leg.leg_id: item for item in await repo.list_open_legs_for_tracking()
+    }
+    assert found[LEG_ID].user_id == USER
+    assert found[LEG_ID].request_id == REQUEST_ID
+    assert found[OTHER_LEG_ID].user_id == OTHER_USER
+    assert found[OTHER_LEG_ID].request_id == other_request
+    await repo.apply_event(
+        LEG_ID,
+        FillUpdate(
+            sequence=3,
+            attempt_no=1,
+            order_status=OrderStatus.FILLED,
+            filled_quantity=Decimal("1"),
+            exchange_order_id=ORDER_ID,
+        ),
+        NOW,
+    )
+    await repo.apply_event(
+        OTHER_LEG_ID, CancelConfirmed(sequence=3, attempt_no=1), NOW
+    )
+    assert await repo.list_open_legs_for_tracking() == []
+
+
 async def check_open_attempts_for_recovery(repo: EngineRepository) -> None:
     await _create(repo)
     await repo.apply_event(
@@ -764,6 +921,9 @@ CONTRACT_CHECKS = (
     check_concurrent_different_events_same_sequence,
     check_concurrent_identical_events,
     check_open_attempts_for_recovery,
+    check_tracking_empty_store,
+    check_tracking_lists_only_resting_placed,
+    check_tracking_returns_owner_and_follows_events,
     check_read_user_scoping,
     check_create_refuses_non_fresh_legs,
     check_create_refuses_reused_leg_id,
