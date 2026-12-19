@@ -63,6 +63,7 @@ from pluri_api.domain.models import (
     Fill,
     FundingPayment,
     Instrument,
+    LeverageSetting,
     OrderIntent,
     Position,
 )
@@ -72,6 +73,7 @@ from pluri_api.exchanges.capabilities import ExchangeCapabilities
 from pluri_api.exchanges.events import AccountEvent
 from pluri_api.exchanges.hyperliquid.account import (
     AccountMode,
+    ActiveAssetLeverage,
     BookSide,
     LeverageType,
     PositionDirection,
@@ -182,6 +184,8 @@ _CANCEL_ORDER_WEIGHT = (
 _VALIDATE_WEIGHT = info_weight("userAbstraction") + info_weight("extraAgents")
 # Cold-cache set_leverage: meta 20 + action 1 + activeAssetData 20.
 _SET_LEVERAGE_WEIGHT = info_weight("meta") + 1 + info_weight("activeAssetData")
+# get_leverage is the same activeAssetData read. Weight 20 is assumed. VERIFY.
+_GET_LEVERAGE_WEIGHT = info_weight("activeAssetData")
 # close_position reads positions, then places one reduce-only MARKET order.
 # Declared weight is the positions read plus the place_order worst case. VERIFY.
 _GET_POSITIONS_WEIGHT = info_weight("userAbstraction") + info_weight("clearinghouseState")
@@ -814,6 +818,28 @@ class HyperliquidAdapter(ExchangeAdapter):
         task.add_done_callback(self._forget_leverage)
         await asyncio.shield(task)
 
+    async def get_leverage(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+    ) -> LeverageSetting:
+        """Read live leverage from activeAssetData. Never signs.
+
+        Uses the same read set_leverage uses to confirm. Weight 20 is assumed.
+        VERIFY. An unparsable or mismatching reply raises ValidationFailed.
+        """
+        self._session(session)
+        if instrument.exchange_code != self.exchange_code:
+            raise ValidationFailed("instrument is not a hyperliquid instrument")
+        parsed = await self._read_active_asset_leverage(instrument)
+        if parsed.leverage_mode is LeverageType.CROSS:
+            mode = MarginMode.CROSS
+        elif parsed.leverage_mode is LeverageType.ISOLATED:
+            mode = MarginMode.ISOLATED
+        else:
+            raise ValidationFailed("hyperliquid activeAssetData leverage mode could not be read")
+        return LeverageSetting(leverage=parsed.leverage_value, margin_mode=mode)
+
     async def set_tp_sl(
         self,
         session: AdapterSession,
@@ -961,12 +987,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         """
         if intent.leverage is None:
             return
-        coin = intent.instrument.venue_symbol
-        parsed = self._parse(
-            "activeAssetData",
-            lambda raw: parse_active_asset_data(raw, coin),
-            await self._post("activeAssetData", user=self._master_address, coin=coin),
-        )
+        parsed = await self._read_active_asset_leverage(intent.instrument)
         if (
             parsed.leverage_mode is not LeverageType.CROSS
             or parsed.leverage_value != intent.leverage
@@ -1517,18 +1538,22 @@ class HyperliquidAdapter(ExchangeAdapter):
         conclusive: int,
     ) -> None:
         try:
-            raw = await self._info.post_info(
-                "activeAssetData",
-                user=self._master_address,
-                coin=instrument.venue_symbol,
-            )
-            parsed = parse_active_asset_data(raw, instrument.venue_symbol)
+            parsed = await self._read_active_asset_leverage(instrument)
         except asyncio.CancelledError:
             raise
         except Exception:
             raise UnknownOutcome(_UNKNOWN, conclusive) from None
         if parsed.leverage_mode is not LeverageType.CROSS or parsed.leverage_value != leverage:
             raise UnknownOutcome(_UNKNOWN, conclusive)
+
+    async def _read_active_asset_leverage(self, instrument: Instrument) -> ActiveAssetLeverage:
+        """Fetch and parse activeAssetData. Shared by get_leverage and confirm."""
+        coin = instrument.venue_symbol
+        return self._parse(
+            "activeAssetData",
+            lambda raw: parse_active_asset_data(raw, coin),
+            await self._post("activeAssetData", user=self._master_address, coin=coin),
+        )
 
     def _credential_result(self, ok: bool, message: str) -> CredentialCheck:
         return CredentialCheck(
@@ -2336,6 +2361,7 @@ def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
     validate_credentials weight 40 is userAbstraction 20 plus extraAgents 20.
     set_leverage weight 41 is meta 20, the exchange action 1, and
     activeAssetData 20.
+    get_leverage weight 20 is the activeAssetData read. VERIFY.
     cancel_all weight is the open-orders read, meta, and one action per
     batch of 50, each weighing 1 plus floor(batch length / 40). The declared
     worst case assumes the official 5,000 open-order cap. VERIFY.
@@ -2350,6 +2376,7 @@ def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
         + info_weight("clearinghouseState"),
         "get_positions": info_weight("userAbstraction") + info_weight("clearinghouseState"),
         "get_open_orders": info_weight("userAbstraction") + info_weight("frontendOpenOrders"),
+        "get_leverage": _GET_LEVERAGE_WEIGHT,
         "get_order_by_venue_id": info_weight("userAbstraction") + info_weight("orderStatus"),
         "get_fills": info_weight("userAbstraction") + info_weight("userFillsByTime"),
         "get_funding_payments": info_weight("userAbstraction") + info_weight("userFunding"),

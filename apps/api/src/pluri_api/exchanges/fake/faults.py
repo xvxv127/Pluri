@@ -3,7 +3,7 @@
 Supported kinds, also enforced by FaultPlan.arm:
 
 - validate_credentials, ping, list_instruments, get_balances, get_positions,
-  get_open_orders, get_fills, get_funding_payments: DELAY, REJECT,
+  get_open_orders, get_leverage, get_fills, get_funding_payments: DELAY, REJECT,
   RATE_LIMITED, EXCHANGE_DOWN, AUTH_FAILED, TIMEOUT_BEFORE_SEND.
 - get_order_by_client_id, get_order_by_venue_id: those, plus STALE_LOOKUP.
 - place_order, close_position: those, plus TIMEOUT_AFTER_SEND and PARTIAL_FILL.
@@ -126,6 +126,7 @@ SUPPORTED_KINDS: dict[str, frozenset[FaultKind]] = {
     "get_balances": _COMMON_KINDS,
     "get_positions": _COMMON_KINDS,
     "get_open_orders": _COMMON_KINDS,
+    "get_leverage": _COMMON_KINDS,
     "get_fills": _COMMON_KINDS,
     "get_funding_payments": _COMMON_KINDS,
     "get_order_by_client_id": _COMMON_KINDS | frozenset({FaultKind.STALE_LOOKUP}),

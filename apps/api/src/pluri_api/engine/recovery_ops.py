@@ -1,4 +1,4 @@
-"""Read-only recovery for stuck CANCEL and CANCEL_ALL legs. Never sends."""
+"""Read-only recovery for stuck CANCEL, CANCEL_ALL and SET_LEVERAGE legs. Never sends."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from uuid import UUID
 
 from pluri_api.domain.enums import OrderStatus, RequestType
 from pluri_api.domain.errors import RateLimited
-from pluri_api.domain.models import ExchangeOrder, Instrument
+from pluri_api.domain.models import ExchangeOrder, Instrument, LeverageSetting
 from pluri_api.engine.enums import LegStatus
 from pluri_api.engine.executor import Clock, Sleeper
 from pluri_api.engine.machine import IllegalTransition
@@ -32,7 +32,7 @@ from pluri_api.engine.repository import (
     StorageBusy,
     StorageIntegrityError,
 )
-from pluri_api.engine.specs import CancelAllSpec, CancelSpec, LegSpec
+from pluri_api.engine.specs import CancelAllSpec, CancelSpec, LegSpec, SetLeverageSpec
 from pluri_api.exchanges.session import AdapterSession
 
 logger = logging.getLogger(__name__)
@@ -61,6 +61,13 @@ class CancelLookup(Protocol):
 class OpenOrdersRead(Protocol):
     async def get_open_orders(self, session: AdapterSession) -> list[ExchangeOrder]:
         """Read open orders. This port cannot place or cancel."""
+
+
+class LeverageRead(Protocol):
+    async def get_leverage(
+        self, session: AdapterSession, instrument: Instrument
+    ) -> LeverageSetting:
+        """Read live leverage. This port cannot set leverage or place."""
 
 
 class OpsSessionProvider(Protocol):
@@ -112,9 +119,9 @@ class _WriteOutcome:
 
 
 class OperationRecoveryJob:
-    """Resolve stuck CANCEL and CANCEL_ALL attempts by reads only.
+    """Resolve stuck CANCEL, CANCEL_ALL and SET_LEVERAGE attempts by reads only.
 
-    Never places, cancels, or looks up the attempt's derived client order id.
+    Never places, cancels, sets leverage, or looks up the attempt's derived client order id.
     """
 
     def __init__(
@@ -151,7 +158,11 @@ class OperationRecoveryJob:
                     type(kind_or_error).__name__,
                 )
                 continue
-            if kind_or_error not in {RequestType.CANCEL, RequestType.CANCEL_ALL}:
+            if kind_or_error not in {
+                RequestType.CANCEL,
+                RequestType.CANCEL_ALL,
+                RequestType.SET_LEVERAGE,
+            }:
                 blocked[item.leg.leg_id] = self._done(
                     item.leg,
                     item.leg.attempts[-1].attempt_no,
@@ -314,7 +325,11 @@ class OperationRecoveryJob:
                 return await self._resolve_cancel(
                     item, current, spec, adapter, session, rate_limited
                 )
-            return await self._resolve_cancel_all(
+            if record.kind is RequestType.CANCEL_ALL:
+                return await self._resolve_cancel_all(
+                    item, current, spec, adapter, session, rate_limited
+                )
+            return await self._resolve_set_leverage(
                 item, current, spec, adapter, session, rate_limited
             )
         finally:
@@ -396,6 +411,56 @@ class OperationRecoveryJob:
         if not scoped:
             return await self._apply(current, OperationDone)
         return await self._apply_not_applied(current)
+
+    async def _resolve_set_leverage(
+        self,
+        item: OpenAttempt,
+        started: Leg,
+        spec: LegSpec,
+        adapter: object,
+        session: AdapterSession,
+        rate_limited: asyncio.Event,
+    ) -> OpsRecoveryItem:
+        last = started.attempts[-1]
+        if not isinstance(spec, SetLeverageSpec):
+            return self._done(started, last.attempt_no, OpsRecoveryResult.SKIPPED_NO_SPEC)
+        found = await self._read_leverage(started, spec, adapter, session)
+        if isinstance(found, OpsRecoveryItem):
+            if found.error_class == RateLimited.__name__:
+                rate_limited.set()
+            return found
+        current = await self._reread(item.user_id, started)
+        if isinstance(current, OpsRecoveryItem):
+            return current
+        if not isinstance(found, LeverageSetting):
+            return self._done(current, last.attempt_no, OpsRecoveryResult.STILL_UNCLEAR)
+        if found.leverage == spec.leverage and found.margin_mode is spec.margin_mode:
+            return await self._apply(current, OperationDone)
+        return await self._apply_not_applied(current)
+
+    async def _read_leverage(
+        self,
+        leg: Leg,
+        spec: SetLeverageSpec,
+        adapter: object,
+        session: AdapterSession,
+    ) -> LeverageSetting | OpsRecoveryItem:
+        last = leg.attempts[-1]
+        try:
+            return await asyncio.wait_for(
+                adapter.get_leverage(session, spec.instrument),  # type: ignore[attr-defined]
+                timeout=self._config.lookup_timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
+            return self._done(
+                leg,
+                last.attempt_no,
+                OpsRecoveryResult.LOOKUP_FAILED,
+                type(exc).__name__,
+            )
 
     async def _lookup_target(
         self,

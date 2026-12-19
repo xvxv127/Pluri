@@ -53,6 +53,7 @@ from pluri_api.domain.models import (
     Fill,
     FundingPayment,
     Instrument,
+    LeverageSetting,
     OrderIntent,
     Position,
 )
@@ -492,6 +493,22 @@ class FakeExchangeAdapter(ExchangeAdapter):
             }
         )
         return await self._submit(session, intent, "close_position")
+
+    @_translate
+    async def get_leverage(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+    ) -> LeverageSetting:
+        """SIMULATED read of the leverage set_leverage stores. Not market data."""
+        self._require_session(session)
+        await self._immediate(self._plan.take("get_leverage", session.account_ref))
+        known = self._known(instrument)
+        stored = self._account(session).leverage.get(known.canonical_symbol)
+        if stored is None:
+            return LeverageSetting(leverage=1, margin_mode=MarginMode.CROSS)
+        leverage, margin_mode = stored
+        return LeverageSetting(leverage=leverage, margin_mode=margin_mode)
 
     @_translate
     async def set_leverage(

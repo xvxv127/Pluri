@@ -1,4 +1,4 @@
-"""Send phase for opening, closing and cancel. Persist the attempt, then call once."""
+"""Send phase for opening, closing, cancel and leverage. Persist, then call once."""
 
 from __future__ import annotations
 
@@ -12,7 +12,13 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID, uuid4
 
-from pluri_api.domain.enums import CancelOutcome, OrderStatus, PositionSide, RequestType
+from pluri_api.domain.enums import (
+    CancelOutcome,
+    MarginMode,
+    OrderStatus,
+    PositionSide,
+    RequestType,
+)
 from pluri_api.domain.errors import (
     AuthFailed,
     ExchangeDown,
@@ -62,6 +68,7 @@ from pluri_api.engine.specs import (
     CancelSpec,
     LegSpec,
     OrderSpec,
+    SetLeverageSpec,
     spec_exchange_code,
 )
 from pluri_api.exchanges.session import AdapterSession
@@ -126,6 +133,17 @@ class CancelAllAdapter(Protocol):
         instrument: Instrument | None,
     ) -> CancelAllResult:
         """Cancel open orders once. Never retry. This port cannot place or close."""
+
+
+class SetLeverageAdapter(Protocol):
+    async def set_leverage(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        leverage: int,
+        margin_mode: MarginMode,
+    ) -> None:
+        """Set leverage once. Never retry. This port cannot place, close or cancel."""
 
 
 class LegSessionProvider(Protocol):
@@ -245,6 +263,10 @@ def _operation_spec_matches_leg(spec: LegSpec, leg: Leg, kind: RequestType) -> b
         if not isinstance(spec, CancelAllSpec):
             return False
         return spec_exchange_code(spec) == leg.exchange_code
+    if kind is RequestType.SET_LEVERAGE:
+        if not isinstance(spec, SetLeverageSpec):
+            return False
+        return spec.instrument.exchange_code == leg.exchange_code
     return False
 
 
@@ -258,6 +280,21 @@ def classify_cancel_error(exc: BaseException) -> PlaceClass:
     """
     if isinstance(exc, ExchangeRejected):
         return PlaceClass.REJECTED
+    return PlaceClass.UNCLEAR
+
+
+def classify_set_leverage_error(exc: BaseException) -> PlaceClass:
+    """Classify a set_leverage error.
+
+    The adapter docstring does not mark ValidationFailed or ExchangeDown as
+    provably not sent. ExchangeRejected is a definite refusal. NotSupported
+    is raised before any send, including isolated on Hyperliquid, so it is
+    NOT_SENT. UnknownOutcome and every other error stay UNCLEAR.
+    """
+    if isinstance(exc, ExchangeRejected):
+        return PlaceClass.REJECTED
+    if isinstance(exc, NotSupported):
+        return PlaceClass.NOT_SENT
     return PlaceClass.UNCLEAR
 
 
@@ -290,7 +327,7 @@ def _session_matches_leg(session: AdapterSession, leg: Leg) -> bool:
 
 
 class Executor:
-    """Send PENDING opening, closing and cancel legs. Edits a leg only through apply_event."""
+    """Send PENDING opening, closing, cancel and leverage legs. Edits only through apply_event."""
 
     def __init__(
         self,
@@ -302,6 +339,7 @@ class Executor:
         presend_checker: PreSendChecker | None = None,
         cancel_checker: PreSendChecker | None = None,
         cancel_all_checker: PreSendChecker | None = None,
+        leverage_checker: PreSendChecker | None = None,
     ) -> None:
         self._repo = repo
         self._provider = provider
@@ -311,6 +349,7 @@ class Executor:
         self._presend_checker = presend_checker
         self._cancel_checker = cancel_checker
         self._cancel_all_checker = cancel_all_checker
+        self._leverage_checker = leverage_checker
 
     async def execute_stored_action(
         self, user_id: str, request_id: UUID
@@ -334,6 +373,13 @@ class Executor:
             specs = await self._repo.get_leg_specs(user_id, request_id)
             return await self._execute_operation_action(
                 user_id, action, specs, RequestType.CANCEL_ALL
+            )
+        if record.kind is RequestType.SET_LEVERAGE:
+            if self._leverage_checker is None:
+                return self._kind_blocked_report(action)
+            specs = await self._repo.get_leg_specs(user_id, request_id)
+            return await self._execute_operation_action(
+                user_id, action, specs, RequestType.SET_LEVERAGE
             )
         if record.kind is not RequestType.OPEN:
             return self._kind_blocked_report(action)
@@ -498,7 +544,7 @@ class Executor:
         return None
 
     async def _maybe_send_stored(self, user_id: str, leg: Leg) -> LegReport:
-        """CLOSE, CANCEL and CANCEL_ALL need a checker. SET_LEVERAGE stays refused."""
+        """CLOSE, CANCEL, CANCEL_ALL and SET_LEVERAGE need a checker."""
         try:
             record, _action = await self._repo.get_action(user_id, leg.request_id)
         except (NotFound, StorageBusy, StorageIntegrityError) as exc:
@@ -532,6 +578,14 @@ class Executor:
             except NotFound:
                 return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
             return await self.send_cancel_all_leg(user_id, leg.leg_id, spec)
+        if record.kind is RequestType.SET_LEVERAGE:
+            if self._leverage_checker is None:
+                return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
+            try:
+                spec = await self._repo.get_leg_spec(user_id, leg.leg_id)
+            except NotFound:
+                return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
+            return await self.send_set_leverage_leg(user_id, leg.leg_id, spec)
         return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
 
     async def send_close_leg(
@@ -600,8 +654,12 @@ class Executor:
                     reports[leg.leg_id] = await self.send_cancel_leg(
                         user_id, leg.leg_id, spec
                     )
-                else:
+                elif kind is RequestType.CANCEL_ALL:
                     reports[leg.leg_id] = await self.send_cancel_all_leg(
+                        user_id, leg.leg_id, spec
+                    )
+                else:
+                    reports[leg.leg_id] = await self.send_set_leverage_leg(
                         user_id, leg.leg_id, spec
                     )
             except asyncio.CancelledError:
@@ -639,6 +697,14 @@ class Executor:
         """Send one CANCEL_ALL leg. The scope is the stored spec."""
         return await self._send_operation_leg(
             user_id, leg_id, spec, RequestType.CANCEL_ALL, self._cancel_all_checker
+        )
+
+    async def send_set_leverage_leg(
+        self, user_id: str, leg_id: UUID, spec: LegSpec | None
+    ) -> LegReport:
+        """Send one SET_LEVERAGE leg. The stored spec is the requested setting."""
+        return await self._send_operation_leg(
+            user_id, leg_id, spec, RequestType.SET_LEVERAGE, self._leverage_checker
         )
 
     async def _send_operation_leg(
@@ -885,9 +951,12 @@ class Executor:
         if kind is RequestType.CANCEL:
             outcome = await self._cancel_once(adapter, session, spec)
             event = self._event_for_cancel(claimed, last.attempt_no, outcome)
-        else:
+        elif kind is RequestType.CANCEL_ALL:
             outcome = await self._cancel_all_once(adapter, session, spec)
             event = self._event_for_cancel_all(claimed, last.attempt_no, outcome)
+        else:
+            outcome = await self._set_leverage_once(adapter, session, spec)
+            event = self._event_for_set_leverage(claimed, last.attempt_no, outcome)
         recorded = await self._commit_outcome(claimed, event)
         if recorded is None:
             stored = await self._safe_leg(user_id, claimed.leg_id, claimed)
@@ -917,6 +986,60 @@ class Executor:
             if isinstance(exc, UnknownOutcome):
                 return exc
             return exc
+
+    async def _set_leverage_once(
+        self,
+        adapter: object,
+        session: AdapterSession,
+        spec: LegSpec,
+    ) -> None | BaseException:
+        if not isinstance(spec, SetLeverageSpec):
+            return ValidationFailed("leverage spec is required")
+        try:
+            await asyncio.wait_for(
+                adapter.set_leverage(  # type: ignore[attr-defined]
+                    session, spec.instrument, spec.leverage, spec.margin_mode
+                ),
+                timeout=self._config.send_timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info("set_leverage error %s", type(exc).__name__)
+            if isinstance(exc, UnknownOutcome):
+                return exc
+            return exc
+        return None
+
+    def _event_for_set_leverage(
+        self,
+        leg: Leg,
+        attempt_no: int,
+        outcome: None | BaseException,
+    ) -> EngineEvent:
+        sequence = leg.last_sequence + 1
+        not_before = leg.attempts[-1].not_before_lookup_ms
+        if outcome is None:
+            return OperationDone(sequence=sequence, attempt_no=attempt_no)
+        if not isinstance(outcome, BaseException):
+            return AdapterUnclear(
+                sequence=sequence, attempt_no=attempt_no, conclusive_after_ms=not_before
+            )
+        kind = classify_set_leverage_error(outcome)
+        if kind is PlaceClass.REJECTED:
+            return AdapterRejected(
+                sequence=sequence, attempt_no=attempt_no, reason=_reason_for(outcome)
+            )
+        if kind is PlaceClass.NOT_SENT:
+            return AdapterNotSent(
+                sequence=sequence, attempt_no=attempt_no, reason=_reason_for(outcome)
+            )
+        conclusive = not_before
+        if isinstance(outcome, UnknownOutcome) and outcome.conclusive_after_ms is not None:
+            conclusive = outcome.conclusive_after_ms
+        return AdapterUnclear(
+            sequence=sequence, attempt_no=attempt_no, conclusive_after_ms=conclusive
+        )
 
     async def _cancel_all_once(
         self,

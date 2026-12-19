@@ -368,6 +368,7 @@ def make_executor(
     presend_checker: object | None = None,
     cancel_checker: object | None = None,
     cancel_all_checker: object | None = None,
+    leverage_checker: object | None = None,
 ) -> Executor:
     return Executor(
         repo,
@@ -378,4 +379,5 @@ def make_executor(
         presend_checker,  # type: ignore[arg-type]
         cancel_checker,  # type: ignore[arg-type]
         cancel_all_checker,  # type: ignore[arg-type]
+        leverage_checker,  # type: ignore[arg-type]
     )

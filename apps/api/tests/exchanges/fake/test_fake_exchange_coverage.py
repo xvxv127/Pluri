@@ -27,7 +27,7 @@ from pluri_api.domain.errors import (
     UnknownOutcome,
     ValidationFailed,
 )
-from pluri_api.domain.models import Instrument, OrderIntent
+from pluri_api.domain.models import Instrument, LeverageSetting, OrderIntent
 from pluri_api.exchanges.fake import FakeExchangeAdapter, FaultKind, FaultPlan, build_fake_exchange
 from pluri_api.exchanges.fake.adapter import _SimulatedTimeout
 from pluri_api.exchanges.session import AdapterSession
@@ -370,6 +370,27 @@ async def test_cancel_all_returns_every_open_order() -> None:
     assert await adapter.get_open_orders(session) == []
 
 
+async def test_get_leverage_defaults_then_follows_set_leverage() -> None:
+    adapter = _adapter()
+    session = _session()
+    instrument = await _symbol(adapter)
+    first = await adapter.get_leverage(session, instrument)
+    assert first == LeverageSetting(leverage=1, margin_mode=MarginMode.CROSS)
+    await adapter.set_leverage(session, instrument, 4, MarginMode.CROSS)
+    stored = await adapter.get_leverage(session, instrument)
+    assert stored == LeverageSetting(leverage=4, margin_mode=MarginMode.CROSS)
+
+
+async def test_get_leverage_fault_raises_the_armed_error() -> None:
+    plan = FaultPlan()
+    plan.arm("get_leverage", 1, FaultKind.EXCHANGE_DOWN)
+    adapter = _adapter(fault_plan=plan)
+    session = _session()
+    instrument = await _symbol(adapter)
+    with pytest.raises(ExchangeDown):
+        await adapter.get_leverage(session, instrument)
+
+
 async def test_set_leverage_updates_and_rejects_above_max() -> None:
     adapter = _adapter()
     session = _session()
@@ -496,6 +517,7 @@ _SESSION_METHODS = [
     "get_balances",
     "get_positions",
     "get_open_orders",
+    "get_leverage",
     "get_order_by_client_id",
     "get_order_by_venue_id",
     "get_fills",
@@ -529,6 +551,8 @@ async def _call_live(
         await adapter.get_positions(session)
     elif method == "get_open_orders":
         await adapter.get_open_orders(session)
+    elif method == "get_leverage":
+        await adapter.get_leverage(session, instrument)
     elif method == "get_order_by_client_id":
         await adapter.get_order_by_client_id(session, instrument, "missing")
     elif method == "get_order_by_venue_id":
