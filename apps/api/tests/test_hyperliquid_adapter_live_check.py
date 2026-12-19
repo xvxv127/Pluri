@@ -1232,3 +1232,202 @@ async def test_simulated_stage6_output_contains_no_secrets_prices_or_sizes() -> 
     for value in (mid, near, far, near_size, far_size):
         assert str(value) not in text
     assert "STAGE PASS" in block
+
+
+@pytest.mark.asyncio
+async def test_dry_run_lists_stage_7() -> None:
+    module = _script()
+    lines: list[object] = []
+    code = await module.run_check(["check_hyperliquid_adapter_live.py"], output=lines.append)
+    text = "\n".join(str(item) for item in lines)
+    assert code == 0
+    assert "stage 7" in text
+    assert "close_position" in text
+    assert "about 24 USD" in text
+    assert "never touches an existing ETH position" in text
+
+
+@pytest.mark.asyncio
+async def test_stage7_without_allow_orders_refuses() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    lines: list[object] = []
+    try:
+        code = await module.run_check(
+            ["check_hyperliquid_adapter_live.py", "--run", "--stage", "7"],
+            output=lines.append,
+            runtime=runtime,
+        )
+    finally:
+        await runtime.close()
+    assert code == 1
+    assert any("allow-orders" in str(item) for item in lines)
+    assert venue.action_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_simulated_stage7_happy_path_ends_flat() -> None:
+    assert SIMULATED is True
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue._positions["ETH"] = Decimal("0.01")
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "7")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 0, text
+    assert "SIMULATED" in block
+    assert "PASS BTC long exists" in block
+    assert "FILLED" in block
+    assert "PASS partial close FILLED" in block
+    assert "PASS remaining BTC position is the other half" in block
+    assert "PASS full close FILLED" in block
+    assert "PASS no BTC position remains" in block
+    assert "PASS replay close same exchange order id" in block
+    assert "PASS replay close sent nothing" in block
+    assert "PASS BTC fill count did not grow" in block
+    assert "PASS close_position with max_slippage_bps None refused" in block
+    assert "PASS close_position on a flat account refused" in block
+    assert "STAGE PASS" in block
+    assert venue.action_calls == 3
+    assert venue._positions.get("BTC", Decimal("0")) == 0
+    assert venue._positions.get("ETH") == Decimal("0.01")
+
+
+@pytest.mark.asyncio
+async def test_stage7_refuses_when_a_btc_position_exists() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue._positions["BTC"] = Decimal("0.001")
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "7")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "stage 7 refused" in block
+    assert venue.action_calls == 0
+    assert venue._positions.get("BTC") == Decimal("0.001")
+
+
+@pytest.mark.asyncio
+async def test_stage7_refuses_when_an_open_order_exists() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.seed_open_order("BTC", cloid=None, price=Decimal("100"), size=Decimal("0.001"))
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "7")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "stage 7 refused" in block
+    assert venue.action_calls == 0
+    assert len(venue.live_orders()) == 1
+
+
+@pytest.mark.asyncio
+async def test_stage7_clear_close_reject_runs_cleanup_once() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.arm("top_level_err", after=1)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "7")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "ExchangeRejected" in block
+    assert "cleanup close status" in block
+    assert "STAGE FAIL" in block
+    assert venue.action_calls == 3
+    assert venue._positions.get("BTC", Decimal("0")) == 0
+
+
+@pytest.mark.asyncio
+async def test_stage7_partial_close_drop_reply_manual_check_no_cleanup() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.arm("drop_reply", after=1)
+    runtime = await _simulated_runtime(module, venue, clock)
+    slept: list[float] = []
+    inner = runtime.sleep
+
+    async def tracking(seconds: float) -> None:
+        slept.append(seconds)
+        assert inner is not None
+        await inner(seconds)
+
+    runtime.sleep = tracking
+    started = clock.now
+    try:
+        code, text = await _run_simulated(module, runtime, "7")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "MANUAL CHECK NEEDED (a BTC position may remain)" in block
+    assert "waiting for the unclear send to become conclusive" in block
+    assert "BTC position exists" in block
+    assert "cleanup close" not in block
+    assert slept
+    assert clock.now >= started + 18_000
+    assert "STAGE FAIL" in block
+    assert venue.action_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_stage7_refusal_steps_pass() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "7")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 0, text
+    assert "PASS close_position with max_slippage_bps None refused" in block
+    assert "PASS close_position on a flat account refused" in block
+    assert venue.action_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_simulated_stage7_output_contains_no_secrets_prices_or_sizes() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue._next_oid = 88001122
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "7")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 0, text
+    assert _KEY not in text
+    assert _MASTER not in text
+    assert _AGENT not in text
+    assert "88001122" not in text
+    for oid in venue.orders:
+        assert str(oid) not in text
+    btc = next(item for item in parse_universe(_META) if item.instrument.venue_symbol == "BTC")
+    mid = venue.mid("BTC")
+    size = module.choose_stage7_size(mid, btc.sz_decimals)
+    half = size / 2
+    for value in (mid, size, half):
+        assert str(value) not in text
+    assert "STAGE PASS" in block

@@ -1,7 +1,7 @@
 """Live testnet check for the Hyperliquid adapter. Dry run unless --run is given.
 
 The application never imports this. Testnet only. Nothing is sent unless --run
-is given. Stages 2, 3, 4, 5 and 6 also need --allow-orders. The key, addresses, order
+is given. Stages 2, 3, 4, 5, 6 and 7 also need --allow-orders. The key, addresses, order
 ids, venue ids and raw replies are never printed. CI never runs this.
 """
 
@@ -36,6 +36,7 @@ from pluri_api.domain.enums import (  # noqa: E402
     OrderSide,
     OrderStatus,
     OrderType,
+    PositionSide,
     TimeInForce,
 )
 from pluri_api.domain.errors import (  # noqa: E402
@@ -108,6 +109,8 @@ _STAGE4_FRACTION = Decimal("0.50")
 _STAGE4_MIN_NOTIONAL = Decimal("100000")
 _STAGE4_EQUITY_MULT = Decimal("200")
 _STAGE5_TARGET = 5
+_STAGE7_NOTIONAL = Decimal("24")
+_STAGE7_HALF_NOTIONAL = Decimal("12")
 _DAY_SECONDS = 86_400
 _FILL_LOOKBACK = timedelta(days=7)
 _OX_HEX = re.compile(r"(?i)0x[0-9a-f]+")
@@ -120,6 +123,12 @@ _LEG_STAGE4_MARGIN = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5")
 _LEG_STAGE4_AGENT = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6")
 _LEG_STAGE6_NEAR = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa7")
 _LEG_STAGE6_FAR = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa8")
+_LEG_STAGE7_OPEN = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa9")
+_LEG_STAGE7_PARTIAL = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa10")
+_LEG_STAGE7_FULL = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa11")
+_LEG_STAGE7_NONE_SLIP = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa12")
+_LEG_STAGE7_FLAT = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa13")
+_LEG_STAGE7_CLEANUP = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa14")
 _TERMINAL = frozenset(
     {
         OrderStatus.CANCELLED,
@@ -221,6 +230,24 @@ def choose_size(price: Decimal, sz_decimals: int, target: Decimal = _TARGET_NOTI
     return size
 
 
+def choose_stage7_size(price: Decimal, sz_decimals: int) -> Decimal:
+    """Even step count near 24 USD, so half is on the step and still about 12 USD."""
+    size = choose_size(price, sz_decimals, _STAGE7_NOTIONAL)
+    step = Decimal(1).scaleb(-sz_decimals)
+    units = size / step
+    if units != units.to_integral_value():
+        raise ValueError("size is invalid")
+    if int(units) % 2 != 0:
+        size = size + step
+    half = size / 2
+    while half * price < _STAGE7_HALF_NOTIONAL:
+        size = size + (step * 2)
+        half = size / 2
+    if not is_valid_size(size, sz_decimals) or not is_valid_size(half, sz_decimals):
+        raise ValueError("size is invalid")
+    return size
+
+
 def stage4_notional(equity: Decimal) -> Decimal:
     sized = equity * _STAGE4_EQUITY_MULT
     if sized < _STAGE4_MIN_NOTIONAL:
@@ -247,7 +274,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument("--run", action="store_true")
     parser.add_argument("--allow-orders", action="store_true")
-    parser.add_argument("--stage", type=int, choices=(1, 2, 3, 4, 5, 6))
+    parser.add_argument("--stage", type=int, choices=(1, 2, 3, 4, 5, 6, 7))
     parser.add_argument("--include-website-order", action="store_true")
     return parser.parse_args(argv[1:])
 
@@ -258,9 +285,9 @@ def print_plan(output: Output) -> None:
     output("dry run, nothing sent")
     output("testnet only; mainnet is refused")
     output("nothing is sent unless --run is given")
-    output("exactly one stage runs per invocation: --stage 1|2|3|4|5|6")
+    output("exactly one stage runs per invocation: --stage 1|2|3|4|5|6|7")
     output("stage 1 needs --run only")
-    output("stages 2, 3, 4, 5 and 6 also need --allow-orders")
+    output("stages 2, 3, 4, 5, 6 and 7 also need --allow-orders")
     output("stage 1 read-only sends: clock probe, validate_credentials, list_instruments,")
     output("  balances, positions, open orders, recent fills, raw userFillsByTime, account mode")
     output("stage 1 places no order")
@@ -291,6 +318,14 @@ def print_plan(output: Output) -> None:
     output("stage 6 sends: two BTC BUY GTC limits at mid x 0.80 and mid x 0.79, size about 12 USD")
     output("  each, then cancel_all once, then a read-only cancel_all on the empty account")
     output("stage 6 prices and sizes are computed from the live mid and BTC rules at run time")
+    output("stage 7 refuses to start if any BTC position or any open order exists")
+    output("stage 7 sends: one BUY MARKET on BTC about 24 USD notional with max_slippage_bps 100,")
+    output("  size an even number of steps so half stays on the size step, then close_position")
+    output("  of half the venue size, then close_position of the rest, then a same-id replay")
+    output("stage 7 also calls close_position with max_slippage_bps None and on a flat account;")
+    output("  those two refusals must send nothing")
+    output("stage 7 never touches an existing ETH position")
+    output("stage 7 prices and sizes are computed from the live mid and BTC rules at run time")
     output("computed prices and sizes cannot be known offline")
 
 
@@ -1373,6 +1408,293 @@ async def run_stage6(
             await _stage6_cancel_all(runtime, log)
 
 
+def _single_btc(positions: list[object]) -> object | None:
+    found = _btc_positions(positions)
+    if len(found) != 1:
+        return None
+    return found[0]
+
+
+def _btc_size(position: object | None) -> Decimal | None:
+    if position is None:
+        return None
+    size = getattr(position, "size", None)
+    if not isinstance(size, Decimal):
+        return None
+    return size
+
+
+async def _btc_fill_count(runtime: CheckRuntime, instrument: Instrument) -> int:
+    since = datetime.now(UTC) - _FILL_LOOKBACK
+    fills = await runtime.adapter.get_fills(runtime.session, since)
+    return sum(1 for fill in fills if fill.instrument_symbol == instrument.canonical_symbol)
+
+
+def _print_stage7_close_reject(log: CheckLog, error: ExchangeRejected) -> None:
+    log.emit(type(error).__name__)
+    log.emit(f"exchange_code {redact_exchange_text(error.exchange_code)}")
+    log.emit(f"exchange_text {redact_exchange_text(error.exchange_text)}")
+
+
+async def _stage7_unclear(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    error: UnknownOutcome,
+) -> None:
+    log.emit("MANUAL CHECK NEEDED (a BTC position may remain)")
+    log.failed = True
+    await _wait_until_conclusive(runtime, log, error.conclusive_after_ms)
+    try:
+        positions = await runtime.adapter.get_positions(runtime.session)
+    except Exception as read_error:
+        log.emit(f"FAIL unexpected {type(read_error).__name__}")
+        log.failed = True
+        return
+    log.check("BTC position exists", bool(_btc_positions(positions)))
+
+
+async def _stage7_cleanup(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    request_id: UUID,
+    instrument: Instrument,
+) -> None:
+    try:
+        positions = await runtime.adapter.get_positions(runtime.session)
+    except Exception as error:
+        log.emit(f"FAIL unexpected {type(error).__name__}")
+        log.failed = True
+        return
+    if not _btc_positions(positions):
+        return
+    client_id = new_client_id(request_id, _LEG_STAGE7_CLEANUP)
+    try:
+        closed = await runtime.adapter.close_position(
+            runtime.session,
+            instrument,
+            None,
+            client_id,
+            None,
+            100,
+        )
+    except UnknownOutcome as error:
+        await _stage7_unclear(runtime, log, error)
+        return
+    except Exception as error:
+        log.emit(f"FAIL unexpected {type(error).__name__}")
+        log.failed = True
+        return
+    log.emit(f"cleanup close status {closed.status.value}")
+    try:
+        leftover = await runtime.adapter.get_positions(runtime.session)
+    except Exception as error:
+        log.emit(f"FAIL unexpected {type(error).__name__}")
+        log.failed = True
+        return
+    log.check(
+        "cleanup close left no BTC position",
+        closed.status is OrderStatus.FILLED and not _btc_positions(leftover),
+    )
+
+
+async def run_stage7(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    request_id: UUID,
+) -> None:
+    if await _probe_or_stop(runtime, log) is None:
+        return
+    instruments = await runtime.adapter.list_instruments(runtime.session)
+    instrument = _btc_instrument(instruments)
+    positions = await runtime.adapter.get_positions(runtime.session)
+    open_orders = await runtime.adapter.get_open_orders(runtime.session)
+    if _btc_positions(positions) or open_orders:
+        log.check("stage 7 refuses existing position or open order", False)
+        log.emit("stage 7 refused: a BTC position or an open order already exists")
+        return
+    log.check("stage 7 refuses existing position or open order", True, "clear")
+    meta = await runtime.info.post_info("meta")
+    sz_decimals = _btc_sz_decimals(meta)
+    mid = _mid_from_raw(await runtime.info.post_info("allMids"))
+    size = choose_stage7_size(mid, sz_decimals)
+    open_id = new_client_id(request_id, _LEG_STAGE7_OPEN)
+    buy = _intent(
+        instrument,
+        open_id,
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=size,
+        limit_price=None,
+        time_in_force=TimeInForce.IOC,
+        max_slippage_bps=100,
+    )
+    unclear = False
+    writes_started = False
+    try:
+        writes_started = True
+        try:
+            placed = await runtime.adapter.place_order(runtime.session, buy)
+        except UnknownOutcome as error:
+            unclear = True
+            await _stage7_unclear(runtime, log, error)
+            return
+        except Exception as error:
+            if definitely_not_placed(error):
+                log.emit("FAIL stage 7 open")
+                log.failed = True
+            else:
+                log.emit(f"FAIL unexpected {type(error).__name__}")
+                log.failed = True
+                unclear = True
+            return
+        if not log.check("open BUY MARKET FILLED", placed.status is OrderStatus.FILLED):
+            return
+        after_open = await runtime.adapter.get_positions(runtime.session)
+        opened = _single_btc(after_open)
+        opened_size = _btc_size(opened)
+        long_ok = (
+            opened is not None
+            and getattr(opened, "side", None) is PositionSide.LONG
+            and opened_size is not None
+        )
+        if not log.check("BTC long exists", long_ok):
+            return
+        assert opened_size is not None
+        half = opened_size / 2
+        partial_id = new_client_id(request_id, _LEG_STAGE7_PARTIAL)
+        try:
+            partial = await runtime.adapter.close_position(
+                runtime.session,
+                instrument,
+                half,
+                partial_id,
+                None,
+                100,
+            )
+        except ExchangeRejected as error:
+            _print_stage7_close_reject(log, error)
+            log.check("partial close FILLED", False)
+            return
+        except UnknownOutcome as error:
+            unclear = True
+            await _stage7_unclear(runtime, log, error)
+            return
+        except Exception as error:
+            if definitely_not_placed(error):
+                log.emit("FAIL stage 7 partial close")
+                log.failed = True
+            else:
+                log.emit(f"FAIL unexpected {type(error).__name__}")
+                log.failed = True
+                unclear = True
+            return
+        log.emit(partial.status.value)
+        if not log.check("partial close FILLED", partial.status is OrderStatus.FILLED):
+            return
+        after_partial = await runtime.adapter.get_positions(runtime.session)
+        remaining = _btc_size(_single_btc(after_partial))
+        if not log.check("remaining BTC position is the other half", remaining == half):
+            return
+        full_id = new_client_id(request_id, _LEG_STAGE7_FULL)
+        try:
+            full = await runtime.adapter.close_position(
+                runtime.session,
+                instrument,
+                None,
+                full_id,
+                None,
+                100,
+            )
+        except UnknownOutcome as error:
+            unclear = True
+            await _stage7_unclear(runtime, log, error)
+            return
+        except Exception as error:
+            if definitely_not_placed(error):
+                log.emit("FAIL stage 7 full close")
+                log.failed = True
+            else:
+                log.emit(f"FAIL unexpected {type(error).__name__}")
+                log.failed = True
+                unclear = True
+            return
+        if not log.check("full close FILLED", full.status is OrderStatus.FILLED):
+            return
+        after_full = await runtime.adapter.get_positions(runtime.session)
+        if not log.check("no BTC position remains", not _btc_positions(after_full)):
+            return
+        fills_before_replay = await _btc_fill_count(runtime, instrument)
+        sends_before = None if runtime.send_count is None else runtime.send_count()
+        try:
+            replayed = await runtime.adapter.close_position(
+                runtime.session,
+                instrument,
+                None,
+                full_id,
+                None,
+                100,
+            )
+        except UnknownOutcome as error:
+            unclear = True
+            await _stage7_unclear(runtime, log, error)
+            return
+        except Exception as error:
+            log.emit(f"FAIL unexpected {type(error).__name__}")
+            log.failed = True
+            return
+        same_id = (
+            full.exchange_order_id is not None
+            and replayed.exchange_order_id == full.exchange_order_id
+        )
+        log.check("replay close same exchange order id", same_id)
+        after_replay = await runtime.adapter.get_positions(runtime.session)
+        no_btc = not _btc_positions(after_replay)
+        log.check("no BTC position after replay", no_btc)
+        if runtime.send_count is None:
+            log.check("replay close sent nothing (inferred)", same_id and no_btc)
+        else:
+            sends_after = runtime.send_count()
+            log.check("replay close sent nothing", sends_after == sends_before)
+        fills_after_replay = await _btc_fill_count(runtime, instrument)
+        log.check("BTC fill count did not grow", fills_after_replay == fills_before_replay)
+        none_id = new_client_id(request_id, _LEG_STAGE7_NONE_SLIP)
+        try:
+            await runtime.adapter.close_position(
+                runtime.session,
+                instrument,
+                None,
+                none_id,
+                None,
+                None,
+            )
+            log.check("close_position with max_slippage_bps None refused", False)
+        except ValidationFailed:
+            log.check("close_position with max_slippage_bps None refused", True)
+        except Exception as error:
+            log.emit(f"FAIL unexpected {type(error).__name__}")
+            log.failed = True
+        flat_id = new_client_id(request_id, _LEG_STAGE7_FLAT)
+        try:
+            await runtime.adapter.close_position(
+                runtime.session,
+                instrument,
+                None,
+                flat_id,
+                None,
+                100,
+            )
+            log.check("close_position on a flat account refused", False)
+        except ValidationFailed as error:
+            refused = "no open position" in error.message
+            log.check("close_position on a flat account refused", refused)
+        except Exception as error:
+            log.emit(f"FAIL unexpected {type(error).__name__}")
+            log.failed = True
+    finally:
+        if writes_started and not unclear and log.failed:
+            await _stage7_cleanup(runtime, log, request_id, instrument)
+
+
 def _print_paste(log: CheckLog, stage: int, output: Output, simulated: bool) -> None:
     output("PASTE")
     if simulated:
@@ -1398,10 +1720,10 @@ async def run_check(
         print_plan(emit)
         return 0
     if args.stage is None:
-        emit("ERROR: --run needs --stage 1|2|3|4|5|6")
+        emit("ERROR: --run needs --stage 1|2|3|4|5|6|7")
         return 1
-    if args.stage in {2, 3, 4, 5, 6} and not args.allow_orders:
-        emit("ERROR: stages 2, 3, 4, 5 and 6 need --allow-orders")
+    if args.stage in {2, 3, 4, 5, 6, 7} and not args.allow_orders:
+        emit("ERROR: stages 2, 3, 4, 5, 6 and 7 need --allow-orders")
         return 1
     if args.include_website_order and args.stage != 6:
         emit("ERROR: --include-website-order is only for stage 6")
@@ -1425,8 +1747,10 @@ async def run_check(
                 await run_stage4(runtime, log, run_id)
             elif args.stage == 5:
                 await run_stage5(runtime, log)
-            else:
+            elif args.stage == 6:
                 await run_stage6(runtime, log, run_id, args.include_website_order)
+            else:
+                await run_stage7(runtime, log, run_id)
         except Exception as error:
             log.emit(f"FAIL unexpected {type(error).__name__}")
             if args.stage in {2, 3, 4, 6}:
