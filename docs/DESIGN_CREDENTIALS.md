@@ -21,18 +21,27 @@ the app and not in Fly.io secrets. The database stores only locked blobs
 and labels. A stolen database dump is not enough to trade.
 
 Only the trading workers may unlock a key, and only long enough to open
-one trading session for one account. The website, the public API, support
-tools, logs, and Sentry never receive the secret. After the user pastes a
-key, the form is write-only: the screen can show a short fingerprint, never
-the key again.
+one trading session for one account. The website, support tools, logs,
+and Sentry never receive the secret. The public API sees the pasted key
+only for the instant of shape-check and encryption, then discards it.
+The API never calls the exchange with the user's key. After the paste,
+the form is write-only: the screen can show a short fingerprint, never
+the key again. While the API holds that plaintext, a fully compromised
+API process could harvest keys pasted during the compromise.
+
+A stolen Pluri login can trade every connected account. Encryption does
+not help, because the system acts for the user. Mandatory 2FA, step-up
+for sensitive actions, and pause switches are required before real
+money. See "User authentication and step-up".
 
 If the key service is down, Pluri refuses to open a trading session. It
 does not fall back to a weaker store. Read-only market data keeps working.
 
 This design does not stop a stolen trade-capable key from trading until
 the user removes the API wallet on the exchange or it expires. Pluri-side
-revoke destroys only Pluri's copy. The design also does not stop a fully
-compromised trading worker, or a deploy of hostile code to that worker.
+revoke destroys only Pluri's live copy. The design also does not stop a
+fully compromised trading worker, a deploy of hostile code to that
+worker, or a stolen Pluri login that has already passed 2FA.
 Hyperliquid is the first exchange. Its adapter today cannot report
 withdrawal permission: it reports that fact as unknown. Pluri still
 refuses a main-wallet key by deriving the address and checking the
@@ -124,11 +133,15 @@ does not silently adapt.
 - Keep the master key in a managed key service.
 - Bind each ciphertext to user, account, exchange, record id, and version
   so a blob cannot be moved to another account.
-- Let only trading workers decrypt, and only to open a session.
-- Validate a new key against the exchange before storing it.
-- Let the user revoke Pluri's copy at any time by destroying the wrapped
-  data key, and tell the user that the exchange API wallet must also be
-  removed on the venue.
+- Let trading workers decrypt only to open a session or to finish
+  PENDING validation. Let the rotation job decrypt only to rotate a
+  data key.
+- Validate the paste shape in the API, store a PENDING ciphertext, then
+  let the trading worker validate the key against the exchange.
+- Let the user revoke Pluri's live copy at any time by destroying the
+  wrapped data key on the live row, and tell the user that the exchange
+  API wallet must also be removed on the venue. Backup copies remain
+  until backups expire.
 - Fail closed when the key service is unavailable.
 - Keep the existing rule: secrets never logged, never returned by an API,
   never sent to the frontend, never committed.
@@ -138,6 +151,10 @@ does not silently adapt.
 - A fully compromised trading worker that is allowed to decrypt. That
   process can trade while it holds a live session. Isolation limits the
   blast radius; it does not make a stolen worker harmless.
+- A stolen Pluri login that has already passed 2FA, until the session
+  is revoked or a pause switch is pressed. Encryption does not help.
+- A fully compromised API process during the instant it holds a pasted
+  key for encryption.
 - A stolen trade-capable key used to bleed the account by trading
   (off-market limits filled by an accomplice, wash trades, forced bad
   fills). Guardrails reduce this; they do not remove it. The loss can
@@ -197,13 +214,37 @@ The AEAD library itself becomes trusted code.
 
 ### Compromised app server or log pipeline
 
-**Stops:** The public API process has no decrypt permission. Logs and
+**Stops:** The public API process has wrap-only permission and never
+unwraps. It never calls the exchange with the user's key. Logs and
 Sentry must never contain secrets. Existing engine logs already record
 leg ids and error class names, not secrets.
 
-**Residual:** A compromised trading worker can decrypt. A log pipeline
-that is later changed to dump request bodies could leak a paste on the
-write-only endpoint. That endpoint must be excluded from body logging.
+**Residual:** A compromised trading worker can decrypt. While the API
+holds the plaintext for the instant of encryption, a fully compromised
+API process could harvest keys pasted during the compromise. A log
+pipeline that dumps request bodies could leak a paste. That endpoint
+must be excluded from body logging. A future option is browser-side
+encryption to a public key whose private half only the worker can use.
+VERIFY KMS asymmetric support and the browser crypto API.
+
+### Takeover of a user's Pluri login (phished password, stolen session)
+
+**Attack path:** The attacker signs in as the user, or steals a live
+session. They can trade, close, and change leverage on every connected
+account through the engine. Encryption does not help, because the
+system acts for the user.
+
+**Stops:** Mandatory 2FA before any account can be connected. Passkeys
+preferred. Fresh re-authentication to connect a key, revoke a key,
+disconnect an account, and to send any order above a per-user notional
+threshold. Short session lifetime and server-side session revocation.
+Alert and email on a new device or location. A per-user pause switch
+and a global pause switch. See "User authentication and step-up".
+
+**Residual:** An attacker who also defeats 2FA, or who holds a session
+that has just completed step-up, can still trade until the session is
+revoked or trading is paused. Supabase Auth capabilities for passkeys,
+TOTP and step-up are VERIFY.
 
 ### Malicious or curious operator / support person
 
@@ -230,13 +271,14 @@ are required before real money.
 ### Replay of old ciphertext
 
 **Stops:** Each record has a version. Associated data includes the
-version. Opening an old blob against the current row fails. Revoked rows
-have no wrapped data key, so old backups cannot be used after a shred
-unless the attacker also has an older wrapped key and the key service.
+version. Opening an old blob against the current row fails. The live
+row has no wrapped data key after revoke.
 
-**Residual:** A backup taken before revoke still holds the old wrapped
-key. Restore procedures must re-apply revocations, or backups must be
-unable to resurrect shredded keys. See section 10.
+**Residual:** Destroying the wrapped data key in the live database does
+not remove copies in backups or point-in-time recovery. The master key
+stays alive, so a restored backup could decrypt a revoked credential
+unless revocations are re-applied from the external record. See
+section 10.
 
 ### SSRF or injection reaching the key service
 
@@ -282,13 +324,15 @@ chat or a ticket. Tooling is not a vault.
 
 ### User mistakes
 
-**Stops:** The form asks for an API wallet or API key. The backend
-validates before encrypting. Error messages never echo the paste. If
-`withdrawal_permission_detected` is true, the key is refused. If the
-paste is a recovery phrase, it is refused. On Hyperliquid, Pluri derives
-the address from the pasted private key and REFUSES if it equals the
-declared master address. The derived address must appear in the master's
-approved agents. A main-wallet key fails that gate.
+**Stops:** The form asks for an API wallet or API key. The API checks
+the paste shape, then stores a PENDING ciphertext. The trading worker
+then validates against the exchange. Error messages never echo the
+paste. If `withdrawal_permission_detected` is true, the key is refused.
+If the paste is a recovery phrase, it is refused. On Hyperliquid, the
+worker derives the address from the decrypted private key and REFUSES
+if it equals the declared master address. The derived address must
+appear in the master's approved agents. A main-wallet key fails that
+gate.
 
 **Residual:** Hyperliquid still cannot report withdrawal permission.
 An approved agent can still trade and possibly move funds between the
@@ -315,7 +359,13 @@ slippage caps that already exist) limit how bad one order can be.
 Anomaly alerts flag unusual order patterns. An account-ledger watch
 reads non-trading ledger history with the master address only and
 alerts on any movement Pluri did not initiate. Users are told to fund
-the connected account with only what they will trade.
+the connected account with only what they will trade. The price-band
+reference must come from a source the exchange account holder cannot
+move cheaply, for example a mark or oracle price from the exchange
+info API cross-checked against a second independent source. VERIFY
+what Hyperliquid offers. If the reference is stale or the two sources
+disagree, refuse to send. A band is only as strong as its reference.
+The choice of sources is an open decision.
 
 **Residual:** This is the real worst case. A stolen trade-capable key
 can lose up to the whole account balance. Guardrails and the ledger
@@ -377,7 +427,7 @@ Whether an agent can be limited to one sub-account is VERIFY.
 | `last_used_at` | Yes, optional | Last successful session open. |
 | `revoked_at` | Yes, optional | Set when the wrapped DEK is destroyed. |
 | `fingerprint` | Yes | Non-reversible display value. Not the secret. |
-| `status` | Yes | `ACTIVE`, `ROTATING`, `REVOKED`, `INVALID`. |
+| `status` | Yes | `PENDING`, `ACTIVE`, `ROTATING`, `REVOKED`, `INVALID`. |
 
 Related account metadata, not inside the secret blob:
 
@@ -423,6 +473,11 @@ requires.
 `AdapterSession.secrets` is a dict of `SecretStr`. Dumps mask the values.
 That type is the in-memory hand-off, not a database row.
 
+Every credential state change (create, activate, rotate, revoke,
+invalidate) writes its audit row in the SAME database transaction as
+the change. A session open writes its audit row BEFORE the key is
+unwrapped. If the audit write fails, the session does not open.
+
 ---
 
 ## 4. Envelope encryption flow
@@ -456,39 +511,70 @@ Each data key encrypts exactly one message: one DEK per record version.
 A nonce therefore cannot repeat under a key. Store the nonce beside the
 ciphertext. VERIFY the library's required nonce length in the same docs.
 
-Decision: the public API may wrap only (encrypt / GenerateDataKey-style
-permission; VERIFY the exact IAM actions). The public API can never
-unwrap. Workers can unwrap only.
+Decision: three narrow key-service roles, one master key.
 
-### Create
+- Public API: wrap and generate-data-key only. Never unwrap.
+- Trading worker: unwrap only. Never wrap.
+- Rotation job: unwrap, wrap, and generate a data key. Used only by
+  that job. Never by the API. Never on the trading path.
 
-1. Authenticate the user. Check account ownership.
-2. Validate the exchange-specific schema. Reject unknown fields.
-3. Call the adapter `validate_credentials`. Refuse if not ok. Refuse if
-   withdrawal permission is true. If the result is unknown, apply the
-   venue rule in section 8.
-4. Ask the key service to generate or accept a new data key. Prefer the
+VERIFY the exact AWS KMS IAM actions for each role.
+
+### Create (two phases)
+
+The public API must not hold or use the plaintext key more than needed.
+The API never calls the exchange with the user's key.
+
+Phase 1, public API:
+
+1. Authenticate the user. Check account ownership. Require a fresh
+   step-up. See "User authentication and step-up".
+2. Validate the exchange-specific schema. Reject unknown fields, a
+   recovery phrase, and empty fields. Do not call the exchange.
+3. Ask the key service to generate or accept a new data key. Prefer the
    key service generating the data key if the chosen vendor supports
    that. VERIFY.
-5. Encrypt the validated secret with the data key and the associated
-   data.
-6. Store ciphertext, nonce, wrapped data key, key id, version, and
-   fingerprint. Status `ACTIVE`.
-7. Write an audit row: create, user, account, time. No secret.
-8. Return only metadata and the fingerprint.
+4. Encrypt the secret with the data key and the associated data.
+5. Store ciphertext, nonce, wrapped data key, key id, version, and
+   fingerprint. Status `PENDING`. Write the create audit row in the
+   same database transaction.
+6. Discard the plaintext. Return only metadata, the fingerprint, and
+   status `PENDING`.
 
-If any step fails, store nothing.
+If any phase-1 step fails, store nothing.
+
+Phase 2, trading worker (not the API):
+
+1. Load the `PENDING` record. Write a session-open audit row, then
+   unwrap and decrypt.
+2. Run `validate_credentials` and the Hyperliquid gate in section 8.
+3. If the check passes, flip the record to `ACTIVE` in the same
+   transaction as the activate audit row. If it fails, flip to
+   `INVALID` in the same transaction as the invalidate audit row.
+4. Discard the plaintext.
+
+While the API holds the plaintext for the instant of encryption, a
+fully compromised API process could harvest keys pasted during the
+compromise.
+
+Stronger future option: the browser encrypts to a public key whose
+private half only the worker's KMS role can use, so the API never
+sees plaintext. VERIFY KMS asymmetric key support and the browser
+crypto API.
 
 ### Read for a trading session
 
 1. Trading worker receives a leg with `user_id`, `account_ref`,
    `exchange_code`.
-2. Load the `ACTIVE` credential for that user and account.
-3. Ask the key service to unwrap the data key.
-4. Decrypt with the same associated data. Any mismatch fails closed.
-5. Build `AdapterSession` and yield it to the executor.
-6. When `open()` exits, drop the session. Update `last_used_at`. Audit
-   "session open" without the secret.
+2. Load credentials for that user and account. If there is zero or
+   more than one `ACTIVE` record, refuse to open a session, report
+   `PROVIDER_UNAVAILABLE`, and raise an alert.
+3. Write the session-open audit row BEFORE the key is unwrapped. If
+   that write fails, the session does not open.
+4. Ask the key service to unwrap the data key.
+5. Decrypt with the same associated data. Any mismatch fails closed.
+6. Build `AdapterSession` and yield it to the executor.
+7. When `open()` exits, drop the session. Update `last_used_at`.
 
 The executor already treats a provider failure as `PROVIDER_UNAVAILABLE`
 and does not send. A session that does not match the leg is also
@@ -496,11 +582,16 @@ and does not send. A session that does not match the leg is also
 
 ### Rotate the data key
 
-1. Decrypt with the current data key.
+Rotation is a separate narrow job. It is not the API and not the
+trading path. The job uses the rotation role: unwrap plus a new wrap
+plus generate a data key, on the one master key.
+
+1. The rotation job unwraps the current data key and decrypts.
 2. Create a new data key, encrypt again, store a new version.
-3. Keep the old version only until in-flight sessions end, then shred
-   the old wrapped key.
-4. Audit rotate.
+3. Keep the old version only until in-flight sessions end, then
+   destroy the old wrapped key on the live row.
+4. Write the rotate audit row in the same database transaction as the
+   change.
 
 ### Rotate the master key
 
@@ -513,20 +604,28 @@ and does not send. A session that does not match the leg is also
 
 ### Revoke / delete a key
 
-1. Set status `REVOKED`, set `revoked_at`, destroy `wrapped_dek` (crypto
-   shredding). Ciphertext may remain as a tombstone or be deleted.
+1. Set status `REVOKED`, set `revoked_at`, destroy `wrapped_dek` on the
+   live row. In that narrow live-row sense the wrapped key is gone.
+   Ciphertext may remain as a tombstone or be deleted. Write the
+   revoke audit row in the same database transaction.
 2. Drop any cached session for that account.
-3. Audit revoke.
-4. Pluri-side revoke destroys only Pluri's copy. An attacker who already
-   holds the key can keep trading until the user removes the API wallet
-   on the exchange or it expires.
+3. Destroying the wrapped data key in the live database does not
+   remove copies in backups or point-in-time recovery. The master key
+   stays alive, so a restored backup could decrypt a revoked
+   credential. Revocation after restore is enforced by re-applying
+   revocations from the external record. See section 10.
+4. The real protection after a revoke is removing the wallet on the
+   exchange. Pluri-side revoke destroys only Pluri's live copy. An
+   attacker who already holds the key can keep trading until the user
+   removes the API wallet on the exchange or it expires.
 5. Open positions stay on the exchange. Pluri can no longer sign. The
    user must manage those positions on the venue or reconnect a new key.
 
 ### User deletes the Pluri account
 
-1. Revoke every credential (shred wrapped keys).
+1. Revoke every credential (destroy wrapped keys on the live rows).
 2. Delete or anonymise account metadata as the lawyer directs.
+   Erasure completes only when backups expire. See section 14.
 3. Engine history retention is a separate legal question. See section 14.
 
 ### Key service down
@@ -621,20 +720,27 @@ VERIFY Fly.io secret scoping per process group in the official Fly docs.
 
 ### Who may decrypt
 
-Only trading workers. Never the public API process. Never the browser.
-Never a support tool.
+Trading workers, to open a session or to finish PENDING validation.
+The rotation job, only to rotate a data key. Never the public API
+process. Never the browser. Never a support tool.
 
 Preferred: separate Fly apps, one public API and one trading worker.
 The worker authenticates to AWS with Fly OIDC, not with a long-lived
 Fly secret. Minimum: separate process groups. VERIFY Fly process-group
 OIDC tokens.
 
-Decision: the API can call **wrap only**. Workers can call **unwrap
-only**. VERIFY the exact AWS KMS IAM actions for encrypt-only versus
-decrypt-only.
+Decision: three roles on the one master key.
+
+- Public API: wrap and generate-data-key only.
+- Trading worker: unwrap only.
+- Rotation job: unwrap, wrap, and generate a data key. Used only by
+  that job, never by the API or the trading path.
+
+VERIFY the exact AWS KMS IAM actions for each role.
 
 Least privilege: the specific action on the specific master key. No
-create-key, disable-key, or schedule-deletion rights on the worker.
+create-key, disable-key, or schedule-deletion rights on the worker or
+the rotation job.
 
 ### One trading process per account
 
@@ -647,8 +753,9 @@ signing with the same agent key will collide.
 
 | Process | Database role | May read ciphertext | May decrypt |
 |---|---|---|---|
-| Public API | Backend role, VERIFY which Supabase role bypasses RLS | Metadata and, for connect, insert of new ciphertext | No |
-| Trading worker | Backend role, same VERIFY | Yes, for session open | Yes |
+| Public API | Backend role, VERIFY which Supabase role bypasses RLS | Metadata and, for connect, insert of new ciphertext | No. Wrap only. |
+| Trading worker | Backend role, same VERIFY | Yes, for session open and PENDING validation | Yes. Unwrap only. |
+| Rotation job | Backend role, same VERIFY | Yes, for rotation | Yes. Unwrap and wrap. |
 | Browser / anon / authenticated Supabase roles | No access | No | No |
 | Support human | No standing access | No | No |
 
@@ -660,9 +767,10 @@ open item.
 ### Why the browser never receives a secret after submission
 
 The connect endpoint is write-only. The request body is accepted once,
-validated, encrypted, and discarded. The response contains status and
-fingerprint only. There is no GET that returns a key. The frontend never
-talks to exchanges and never holds secrets (`docs/ARCHITECTURE.md`).
+shape-checked, encrypted, and discarded. The response contains status
+and fingerprint only. There is no GET that returns a key. The frontend
+never talks to exchanges and never holds secrets
+(`docs/ARCHITECTURE.md`).
 
 ### Operator and support
 
@@ -716,47 +824,79 @@ required before real customers.
 
 ---
 
+## User authentication and step-up
+
+Required before real money. Build task A1. Security-critical. Must
+exist before C5 goes live.
+
+Encryption does not stop a stolen Pluri login. The system acts for the
+user, so the attacker can trade every connected account.
+
+Required controls:
+
+- Mandatory 2FA for every user before they can connect an account.
+  Passkeys preferred. TOTP is the fallback if passkeys are not
+  available.
+- Fresh re-authentication (step-up) to connect a key, revoke a key,
+  disconnect an account, and to send any order above a per-user
+  notional threshold.
+- Short session lifetime and server-side session revocation.
+- Alert and email on a new device or location.
+- A per-user pause switch the user can press, and a global pause
+  switch. See "Kill switch".
+
+Supabase Auth capabilities for passkeys, TOTP and step-up are VERIFY
+against official Supabase docs.
+
+An expired step-up is refused. A missing step-up is refused.
+
+---
+
+## Kill switch
+
+A global pause flag and a per-user pause flag live in the database.
+Pausing does not require a redeploy.
+
+The executor checks both flags before EVERY send, including resend
+and close. If a flag cannot be read, fail closed: do not send.
+
+Pausing does not cancel anything by itself. Open orders and positions
+stay. The UI says so.
+
+Interface only. This document does not change engine code. The later
+executor change is task K1.
+
+---
+
 ## 8. Onboarding and revoke
 
 ### User perspective
 
 1. On the exchange, create an API wallet or API key. Do not paste a
    main wallet key or a recovery phrase.
-2. In Pluri, open the connect form and paste the key once.
-3. Pluri checks the key, stores it locked, and shows a fingerprint and
-   the API-wallet expiry.
-4. The user can revoke Pluri's copy at any time. The first line of the
-   revoke UI says: this removes Pluri's copy only. An attacker who
-   already holds the key can keep trading until you remove the API
+2. In Pluri, complete step-up, open the connect form and paste the
+   key once.
+3. Pluri stores the key locked as `PENDING`. The trading worker then
+   checks the key. The screen shows a fingerprint. After the worker
+   accepts the key, it shows the API-wallet expiry.
+4. The user can revoke Pluri's live copy at any time. The first line
+   of the revoke UI says: this removes Pluri's copy only. An attacker
+   who already holds the key can keep trading until you remove the API
    wallet on the exchange or it expires.
 
 ### System
 
+The public API must not hold or use the plaintext key more than
+needed. The API never calls the exchange with the user's key.
+
+Phase 1, public API:
+
 1. Rate-limit the endpoint per user and per IP to slow stuffing and
-   brute force.
+   brute force. Authenticate the user. Require a fresh step-up.
 2. Validate schema. Reject a recovery phrase. Reject empty fields.
-3. Build a temporary `AdapterSession` and call `validate_credentials`.
-4. If `ok` is false, return a fixed error. Never echo the paste.
-5. If `withdrawal_permission_detected` is true, refuse.
-6. Hyperliquid gate, not a user checkbox:
-   - Derive the address from the pasted private key.
-   - REFUSE if that address equals the declared master address. That
-     paste is a main wallet key.
-   - Require the derived address to appear in the master account's
-     approved agents. The info request is `extraAgents`, which returns
-     name, address and validUntil. VERIFY against the official
-     Hyperliquid info docs.
-   - Record `validUntil`. Show the expiry in the UI. Warn before it
-     expires.
-   - If `validUntil` is absent: fail closed and refuse to store until
-     the official meaning of a missing value is confirmed. VERIFY.
-   - On a later check, "no longer listed or expired" becomes `INVALID`
-     / `AUTH_FAILED`.
-   - Keep the honest statement that Hyperliquid cannot report
-     withdrawal permission. What the agent key can sign is recorded in
-     "What a Hyperliquid agent key can sign (state of knowledge)".
-7. Check `external_account_ref` matches the declared account.
-8. A given `(exchange, external account)` can be connected by only ONE
+   Reject unknown fields. Do not call the exchange.
+3. Check `external_account_ref` matches the declared account.
+4. A given `(exchange, external account)` can be connected by only ONE
    Pluri user at a time. A user may connect several accounts. The limit
    per subscription tier is an open question.
    `docs/ARCHITECTURE.md` says: "A given exchange account can be
@@ -764,7 +904,37 @@ required before real customers.
    about one venue account and one Pluri user. It does not say a user
    may connect only one account. The product connects many accounts per
    user.
-9. Encrypt and store. Return fingerprint and expiry.
+5. Encrypt with wrap-only permission and store a record with status
+   `PENDING`. Write the create audit row in the same transaction.
+   Discard the plaintext. Return fingerprint and status `PENDING`.
+
+Phase 2, trading worker:
+
+1. Decrypt the `PENDING` record. Build a temporary `AdapterSession`
+   and call `validate_credentials`. The API never does this call.
+2. If `ok` is false, flip the record to `INVALID`. Never echo the
+   paste.
+3. If `withdrawal_permission_detected` is true, flip to `INVALID`.
+4. Hyperliquid gate, not a user checkbox:
+   - Derive the address from the decrypted private key.
+   - REFUSE if that address equals the declared master address. That
+     paste is a main wallet key. Flip to `INVALID`.
+   - Require the derived address to appear in the master account's
+     approved agents. The info request is `extraAgents`, which returns
+     name, address and validUntil. VERIFY against the official
+     Hyperliquid info docs.
+   - Record `validUntil`. Show the expiry in the UI. Warn before it
+     expires.
+   - If `validUntil` is absent: fail closed and refuse to activate
+     until the official meaning of a missing value is confirmed.
+     VERIFY. Flip to `INVALID`.
+   - On a later check, "no longer listed or expired" becomes `INVALID`
+     / `AUTH_FAILED`.
+   - Keep the honest statement that Hyperliquid cannot report
+     withdrawal permission. What the agent key can sign is recorded in
+     "What a Hyperliquid agent key can sign (state of knowledge)".
+5. If every check passes, flip the record to `ACTIVE` in the same
+   transaction as the activate audit row.
 
 ### What the UI says
 
@@ -790,14 +960,16 @@ include the agent address, the key, or a raw reply.
 
 ### Revoke
 
-The first UI line: Pluri-side revoke destroys only Pluri's copy. An
-attacker who already holds the key can keep trading until you remove
-the API wallet on the exchange or it expires.
+The first UI line: Pluri-side revoke destroys only Pluri's live copy.
+An attacker who already holds the key can keep trading until you
+remove the API wallet on the exchange or it expires. The real
+protection after a revoke is removing the wallet on the exchange.
 
 Then: open the exchange, remove that API wallet, confirm it is gone.
-Pluri shreds the wrapped data key. Status becomes `REVOKED`. The
-fingerprint may remain so the user can see that a key was removed.
-Remind the user to close positions after revoke.
+Pluri destroys the wrapped data key on the live row. Status becomes
+`REVOKED`. The fingerprint may remain so the user can see that a key
+was removed. Remind the user to close positions after revoke. Backup
+copies remain until backups expire.
 
 ### Open positions and engine legs
 
@@ -826,6 +998,8 @@ If the exchange invalidates an agent (expired or deregistered),
 Record who, what, when for:
 
 - create
+- activate
+- invalidate
 - validate failure (class only)
 - session open
 - rotate
@@ -836,6 +1010,11 @@ Never the secret, never the master address, never a raw venue reply.
 
 The table is append-only: no update, no delete, no cascade. Same idea as
 `engine_events`.
+
+Every credential state change (create, activate, rotate, revoke,
+invalidate) writes its audit row in the SAME database transaction as
+the change. A session open writes its audit row BEFORE the key is
+unwrapped. If the audit write fails, the session does not open.
 
 ### Alerts
 
@@ -861,10 +1040,16 @@ audit product and retention.
 
 ### Incident response outline
 
+Use the pause switch first. Press the global pause, or the per-user
+pause if the incident is one user. Pausing does not require a
+redeploy. It does not cancel open orders or positions. The UI says
+so.
+
 **Suspected database leak**
 
-1. Owner, within hours: disable public access, rotate the database
-   password / service key, snapshot evidence.
+1. Owner, immediately: press the global pause switch. Then disable
+   public access, rotate the database password / service key, snapshot
+   evidence.
 2. Ciphertext alone is not enough to trade. Still treat metadata as
    leaked personal data.
 3. If OIDC trust or fallback call credentials may also have leaked,
@@ -874,9 +1059,9 @@ audit product and retention.
 
 **Suspected key-service credential leak**
 
-1. Owner, immediately: if OIDC is in use, tighten or disable the IAM
-   trust policy. If fallback call credentials leaked, disable those.
-   Pause trading workers.
+1. Owner, immediately: press the global pause switch. If OIDC is in
+   use, tighten or disable the IAM trust policy. If fallback call
+   credentials leaked, disable those. Pause trading workers.
 2. Rotate master key version and re-wrap if unwrap may have happened.
 3. If unwrap is confirmed, treat every active key as stolen: revoke all
    Pluri copies, and tell each user to remove the API wallet on the
@@ -886,17 +1071,17 @@ audit product and retention.
 
 **User reports unauthorized trades**
 
-1. Owner, immediately: tell the user to remove the API wallet on the
-   exchange first. Then revoke that user's Pluri credential. Pluri-side
-   revoke destroys only Pluri's copy.
+1. Owner, immediately: press that user's pause switch. Tell the user
+   to remove the API wallet on the exchange. Then revoke that user's
+   Pluri credential. Pluri-side revoke destroys only Pluri's live copy.
 2. Read engine legs and venue history. Do not decrypt "to investigate"
    unless a written break-glass step is approved.
 3. Check audit log for session opens.
 
 **Dependency compromise**
 
-1. Owner: pause deploys, identify the package, rebuild from a known
-   lockfile.
+1. Owner: press the global pause switch. Pause deploys, identify the
+   package, rebuild from a known lockfile.
 2. If a trading worker ran the bad package, follow the key-service leak
    path.
 3. Rotate OIDC trust or fallback call credentials and re-wrap.
@@ -912,13 +1097,19 @@ involved before any public statement.
   encryption and region.
 - A restored backup exposes ciphertext and metadata, not usable keys,
   unless the key service is also available to the restorer.
+- Destroying the wrapped data key in the live database does not
+  remove copies in backups or point-in-time recovery. The master key
+  stays alive, so a restored backup could decrypt a revoked
+  credential.
 - Restore must not resurrect revoked keys. This is a requirement of C2
   and C6: after any restore, re-apply revocations from a record kept
   outside the restored database, for example the append-only audit
   shipped to a second store. A restore drill and a test are required.
-- If the master key is lost or the key-service account is locked, every
-  credential is crypto-shredded in practice. Users must reconnect. There
-  is no back door.
+- If the master key is lost or the key-service account is locked, no
+  credential can be opened. Users must reconnect. There is no back
+  door.
+- GDPR deletion: erasure completes only when backups expire. The
+  lawyer sets the acceptable backup retention window.
 - Avoid a single point of failure without weakening security: keep the
   master key in the KMS with the vendor's durability, VERIFY multi-region
   or replica options. Closed-beta break-glass is the owner alone, with a
@@ -939,10 +1130,15 @@ Names and responsibilities only. No code in this task.
 
 ### CredentialStore
 
-- `put`: validate ownership, store a new encrypted record.
+- `put`: validate ownership, store a new encrypted record as `PENDING`.
+  Write the create audit row in the same transaction.
+- `activate` / `invalidate`: worker-only status flips after exchange
+  validation. Audit row in the same transaction.
 - `get_for_session`: return ciphertext material for one user and account.
-  Never used by the public API for a read-back to the browser.
-- `revoke`: shred the wrapped data key.
+  Never used by the public API for a read-back to the browser. Refuse
+  if there is not exactly one `ACTIVE` record.
+- `revoke`: destroy the wrapped data key on the live row. Audit row in
+  the same transaction.
 - `list_metadata`: fingerprints and status only.
 
 ### KeyService port
@@ -971,29 +1167,56 @@ Tables:
 - `exchange_accounts`: owner, exchange, `account_ref`, external ref,
   environment, status.
 - `exchange_credentials`: the field table in section 3.
-- `credential_audit`: append-only who/what/when.
+- `credential_audit`: append-only who/what/when. No cascade.
+- Pause flags: one global row, and one row per user.
 
 Constraints:
 
 - RLS on, no policies, same default-deny as engine tables.
-- No `ON DELETE CASCADE`.
-- Ciphertext rows are immutable except status, timestamps, and shredding
-  the wrapped key.
-- Status transitions: `ACTIVE` -> `ROTATING` -> `ACTIVE`; `ACTIVE` ->
-  `REVOKED`; `ACTIVE` -> `INVALID`. No path back from `REVOKED`.
-- One `ACTIVE` credential per account.
+- No `ON DELETE CASCADE`. The audit table is append-only with no
+  cascade.
+- Ciphertext rows are immutable except status, timestamps, and
+  destroying the wrapped key on the live row.
+- Partial unique index: at most one credential per `account_id` may
+  have status `ACTIVE`.
+- Status `PENDING` is the stored paste waiting for the worker.
+  `ROTATING` is the old live row while a new version is written.
+- One `ACTIVE` credential per account. The worker refuses to open a
+  session, with `PROVIDER_UNAVAILABLE` and an alert, if it finds zero
+  or more than one `ACTIVE` record.
 - Unique `(exchange_code, external_account_ref)` among connected
   accounts, so one venue account belongs to only one Pluri user at a
   time. A user may have several account rows.
 - Audit rows cannot be updated or deleted.
+- Every state change writes its audit row in the same transaction.
+
+Allowed status transitions:
+
+| From | To | Who |
+|---|---|---|
+| (new) | `PENDING` | Public API, after wrap |
+| `PENDING` | `ACTIVE` | Trading worker, after exchange checks pass |
+| `PENDING` | `INVALID` | Trading worker, after exchange checks fail |
+| `PENDING` | `REVOKED` | User revoke before activation |
+| `ACTIVE` | `ROTATING` | Rotation job starts |
+| (new version) | `ACTIVE` | Rotation job, after wrap of the new data key |
+| `ROTATING` | `REVOKED` | Rotation job, after in-flight sessions end |
+| `ACTIVE` | `REVOKED` | User revoke |
+| `ACTIVE` | `INVALID` | Later exchange check fails |
+| `INVALID` | `REVOKED` | User revoke of a rejected paste |
+
+No path back from `REVOKED`. `PENDING` and `ROTATING` are not
+`ACTIVE`, so the partial unique index still allows at most one live
+trading credential.
 
 Sketch:
 
 | Table | Key | Notes |
 |---|---|---|
 | exchange_accounts | account_id | Unique `(user_id, account_ref)`; unique `(exchange_code, external_account_ref)` |
-| exchange_credentials | id | Unique active row per account_id |
-| credential_audit | id | Append-only |
+| exchange_credentials | id | Partial unique index: one `ACTIVE` row per account_id |
+| credential_audit | id | Append-only, no cascade |
+| pause_flags | id | Global flag and per-user flag |
 
 ---
 
@@ -1021,10 +1244,25 @@ Sketch:
   production key. Attempt withdraw, usdSend, spotSend, usdClassTransfer,
   vaultTransfer (deposit into a vault) and a staking deposit with the
   agent key, and record which are refused.
+- Step-up required for connect, revoke, disconnect, and for an order
+  above the per-user notional threshold. An expired step-up is refused.
+- Audit failure blocks session open. A crash between a credential
+  change and its audit write leaves neither or both.
+- Zero or more than one `ACTIVE` credential for an account: session
+  open refused with `PROVIDER_UNAVAILABLE` and an alert.
+- Kill switch: global pause and per-user pause each block send,
+  including resend and close. An unreadable flag fails closed. Pause
+  does not cancel open orders or positions.
 
 ---
 
 ## 13. Build plan
+
+An architect review of this document was done on 2026-12-20 and found
+the eight points recorded in this revision. Independent human review
+remains a required gate, now before C3 and before any real customer
+key is stored. C1 and C2 may start after this revision is merged,
+because they use only fake keys and a fake key service.
 
 Each item is security-critical. Trading-critical where it can open a
 session. Review before merge. No real money until the last gate.
@@ -1035,22 +1273,37 @@ with the smallest dependency footprint. VERIFY.
 
 | Task | What it proves | Review |
 |---|---|---|
-| C0.5 Independent review of this document | The brief is reviewed before C1 starts | Security-critical gate |
+| C0.5 Independent review of this document | The brief is reviewed before C3 and before any real customer key is stored | Security-critical gate |
 | C1 Pure crypto, fake key service, tests | AEAD, AAD binding, tamper, fake wrap/unwrap | Security-critical |
-| C2 Migration and store | Tables, RLS, shred, append-only audit, restore re-applies revocations | Security-critical |
+| C2 Migration and store | Tables, RLS, live-row wrapped-key destroy, append-only audit, restore re-applies revocations | Security-critical |
 | C3 Real key-service adapter behind a flag, hand-run check | Wrap/unwrap against AWS KMS with a throwaway key; OIDC trust policy | Security-critical |
 | C4 Session provider | Legs open a session without the executor seeing a secret; mismatch refused | Trading-critical and security-critical |
 | M1 Account-ledger watch | Alert on non-trading ledger movement Pluri did not initiate, and on the agent leaving extraAgents; master address only, no agent key | Security-critical |
 | G1 Order guardrails | Max notional and price band inside the OPEN PreflightChecker, before any send | Trading-critical |
-| C5 Write-only API endpoint with validation | Paste once, fingerprint only, rate limit, no echo; G1 must already exist before this endpoint goes live | Security-critical |
-| C6 Audit log and alerts | Who/what/when, no secrets, anomaly signals, restore drill | Security-critical |
+| A1 User authentication and step-up | Mandatory 2FA before connect; step-up for connect, revoke, disconnect, and large orders; short sessions; new-device alert | Security-critical |
+| K1 Kill switch | Global and per-user pause flags checked before every send, including resend and close; fail closed if unreadable; no redeploy | Trading-critical |
+| C5 Write-only API endpoint with two-phase store | Paste once, wrap, `PENDING`, fingerprint only; worker validates; G1 and A1 must already exist before this endpoint goes live | Security-critical |
+| C6 Audit log and alerts | Who/what/when, same-transaction audit, no secrets, anomaly signals, restore drill | Security-critical |
 
 G1 belongs with the real PreflightChecker for OPEN orders. It is
-required before real money. M1 is required before real money, after C4.
+required before real money. The price-band reference must come from a
+source the exchange account holder cannot move cheaply, for example a
+mark or oracle price from the exchange info API cross-checked against
+a second independent source. VERIFY what Hyperliquid offers. If the
+reference is stale or the two sources disagree, refuse to send. A
+band is only as strong as its reference. The choice of sources is an
+open decision. M1 is required before real money, after C4.
+A1 is required before C5 goes live. K1 is required before real money.
+
+C1 and C2 may start after this revision is merged. They use only fake
+keys and a fake key service.
 
 Before real money:
 
-- C0.5 review of this document, before C1.
+- C0.5 independent human review of this document, before C3 and before
+  any real customer key is stored.
+- A1 authentication and step-up, before C5 goes live.
+- K1 kill switch.
 - Independent security review using this document as the brief.
 - Penetration test of the credentials endpoint.
 - Key-compromise drill: leak simulation, venue wallet removal, user
@@ -1072,7 +1325,9 @@ Before real money:
 ### User decisions recorded
 
 1. AWS KMS in Frankfurt first. VERIFY region, IAM, and CloudTrail.
-2. The public API may wrap only. Workers may unwrap only.
+2. The public API may wrap and generate a data key only. Workers may
+   unwrap only. A separate rotation job may unwrap, wrap, and generate
+   a data key. VERIFY the exact AWS KMS IAM actions per role.
 3. Master address is plaintext account metadata, never logged, masked
    in the UI. The lawyer confirms.
 4. After revoke, remind the user to close positions on the exchange.
@@ -1087,13 +1342,17 @@ Before real money:
 1. What is the maximum number of connected accounts per subscription
    tier?
 2. Can a Hyperliquid agent be limited to one sub-account? VERIFY.
+3. Which two price sources feed the G1 band? The account holder must
+   not be able to move the reference cheaply. VERIFY what Hyperliquid
+   offers.
 
 ### Open questions for the lawyer
 
 1. Are encrypted exchange keys and master addresses personal data under
    GDPR in this product? (Expected yes; confirm.)
 2. What must be deleted when a user deletes an account, including
-   backups and audit rows?
+   backups and audit rows? Erasure of credential copies completes only
+   when backups expire. What backup retention window is acceptable?
 3. Which subprocessors and regions are allowed?
 4. What notice is required after a database leak of ciphertext only?
 5. May support staff see fingerprints and master-address masks?
@@ -1119,8 +1378,9 @@ Confirm each item in the official docs before treating it as fact.
 5. Pin and hash-lock `cryptography` in C1. The approval itself is
    recorded above.
 6. AWS KMS: Frankfurt region, CloudTrail, key policy, generate-data-key,
-   re-encrypt / re-wrap, cost, latency, and the exact IAM actions for
-   encrypt-only versus decrypt-only.
+   re-encrypt / re-wrap, cost, latency, and the exact IAM actions per
+   role: API wrap and generate only; worker unwrap only; rotation job
+   both.
    https://docs.aws.amazon.com/kms/
 7. Google Cloud KMS: EU regions, audit logs, IAM, data-key helpers,
    cost, latency.
@@ -1164,3 +1424,11 @@ Confirm each item in the official docs before treating it as fact.
 25. The hands-on testnet agent-permission test: which of withdraw,
     usdSend, spotSend, usdClassTransfer, vaultTransfer and staking
     deposit the agent key is refused.
+26. Supabase Auth: passkeys, TOTP, and step-up / re-authentication.
+    Official Supabase Auth docs.
+27. AWS KMS asymmetric key support, and the browser crypto API, for
+    the future option where the browser encrypts and the API never
+    sees plaintext.
+28. Hyperliquid mark or oracle price, and a second independent
+    reference, for the G1 price band.
+    https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint
