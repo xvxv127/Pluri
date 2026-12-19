@@ -16,6 +16,7 @@ from pluri_api.engine.models import (
     FillUpdate,
     LookupFound,
     LookupNotFound,
+    LookupRejected,
     PreflightFailed,
     ResendRequested,
 )
@@ -47,6 +48,7 @@ _EVENTS = (
         exchange_order_id=ORDER_ID,
     ),
     LookupNotFound(sequence=3, attempt_no=1, now_ms=2000),
+    LookupRejected(sequence=3, attempt_no=1, reason="RejectedOnLookup"),
     FillUpdate(
         sequence=3,
         attempt_no=1,

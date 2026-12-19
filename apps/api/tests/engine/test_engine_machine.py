@@ -30,6 +30,7 @@ from pluri_api.engine.models import (
     FillUpdate,
     LookupFound,
     LookupNotFound,
+    LookupRejected,
     PreflightFailed,
     ResendRequested,
 )
@@ -43,6 +44,7 @@ EVENT_TYPES = (
     AdapterUnclear,
     LookupFound,
     LookupNotFound,
+    LookupRejected,
     FillUpdate,
     CancelConfirmed,
     ResendRequested,
@@ -103,6 +105,7 @@ def _expected(status: LegStatus, event_type: type) -> LegStatus | str:
         (LegStatus.SENDING, AdapterUnclear): LegStatus.UNCLEAR,
         (LegStatus.UNCLEAR, LookupFound): LegStatus.OPEN,
         (LegStatus.UNCLEAR, LookupNotFound): LegStatus.NOT_PLACED,
+        (LegStatus.UNCLEAR, LookupRejected): LegStatus.REJECTED,
         (LegStatus.OPEN, FillUpdate): LegStatus.PARTIALLY_FILLED,
         (LegStatus.OPEN, CancelConfirmed): LegStatus.CANCELLED,
         (LegStatus.PARTIALLY_FILLED, FillUpdate): LegStatus.FILLED,
@@ -203,10 +206,59 @@ def test_unclear_lookup_at_conclusive_is_not_placed() -> None:
     assert result.attempts[0].state is AttemptState.NOT_PLACED
 
 
+def test_unclear_lookup_rejected_is_rejected_and_resendable() -> None:
+    unclear = leg_in(LegStatus.UNCLEAR)
+    result = apply(
+        unclear, LookupRejected(sequence=3, attempt_no=1, reason="RejectedOnLookup")
+    )
+    assert result.status is LegStatus.REJECTED
+    assert result.attempts[0].state is AttemptState.REJECTED
+    assert result.attempts[0].reason == "RejectedOnLookup"
+    assert can_resend(result)
+
+
+def test_lookup_rejected_is_illegal_unless_unclear_last_attempt() -> None:
+    started = leg_in(LegStatus.SENDING)
+    with pytest.raises(IllegalTransition):
+        apply(started, LookupRejected(sequence=2, attempt_no=1, reason="no"))
+    unclear = leg_in(LegStatus.UNCLEAR)
+    with pytest.raises(IllegalTransition):
+        apply(unclear, LookupRejected(sequence=3, attempt_no=2, reason="no"))
+
+
+def test_lookup_rejected_mirrors_lookup_not_found_on_absorbing_statuses() -> None:
+    for status in (
+        LegStatus.FILLED,
+        LegStatus.CANCELLED,
+        LegStatus.SKIPPED_INVALID,
+    ):
+        leg = leg_in(status)
+        with pytest.raises(IllegalTransition):
+            apply(leg, LookupRejected(sequence=next_seq(leg), attempt_no=1, reason="no"))
+        with pytest.raises(IllegalTransition):
+            apply(
+                leg,
+                LookupNotFound(
+                    sequence=next_seq(leg), attempt_no=1, now_ms=NOW_LATE
+                ),
+            )
+    review = leg_in(LegStatus.NEEDS_REVIEW)
+    absorbed = apply(
+        review, LookupRejected(sequence=next_seq(review), attempt_no=1, reason="no")
+    )
+    assert absorbed.status is LegStatus.NEEDS_REVIEW
+    assert absorbed.attempts == review.attempts
+    absorbed_missing = apply(
+        review,
+        LookupNotFound(sequence=next_seq(review), attempt_no=1, now_ms=NOW_LATE),
+    )
+    assert absorbed_missing.status is LegStatus.NEEDS_REVIEW
+
+
 def test_unclear_is_moved_only_by_lookup() -> None:
     unclear = leg_in(LegStatus.UNCLEAR)
     for event_type in EVENT_TYPES:
-        if event_type in {LookupFound, LookupNotFound}:
+        if event_type in {LookupFound, LookupNotFound, LookupRejected}:
             continue
         with pytest.raises(IllegalTransition):
             apply(unclear, sample_event(unclear, event_type))  # type: ignore[arg-type]

@@ -17,6 +17,7 @@ from pluri_api.engine.models import (
     FillUpdate,
     LookupFound,
     LookupNotFound,
+    LookupRejected,
     PreflightFailed,
     ResendRequested,
 )
@@ -36,6 +37,7 @@ _EVENT_KINDS = (
     "unclear",
     "found",
     "not_found",
+    "lookup_rejected",
     "fill",
     "cancel",
     "resend",
@@ -89,6 +91,10 @@ def _event(kind: str, sequence: int, attempt_no: int, filled: Decimal, now_ms: i
     if kind == "not_found":
         return LookupNotFound(
             sequence=sequence, attempt_no=max(attempt_no, 1), now_ms=now_ms
+        )
+    if kind == "lookup_rejected":
+        return LookupRejected(
+            sequence=sequence, attempt_no=max(attempt_no, 1), reason="no"
         )
     if kind == "fill":
         status = OrderStatus.OPEN if filled == 0 else OrderStatus.PARTIALLY_FILLED
@@ -163,7 +169,7 @@ def test_random_event_sequences_keep_invariants(
         except Exception as exc:  # noqa: BLE001
             raise AssertionError(f"only IllegalTransition may be raised, got {exc!r}") from exc
         if previous_status is LegStatus.UNCLEAR and nxt.status is not LegStatus.UNCLEAR:
-            assert kind in {"found", "not_found"}
+            assert kind in {"found", "not_found", "lookup_rejected"}
         if previous_status is LegStatus.NEEDS_REVIEW:
             assert nxt.status is LegStatus.NEEDS_REVIEW
         if previous_status in {

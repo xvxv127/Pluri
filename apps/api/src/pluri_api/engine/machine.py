@@ -19,6 +19,7 @@ from pluri_api.engine.models import (
     Leg,
     LookupFound,
     LookupNotFound,
+    LookupRejected,
     PreflightFailed,
     ResendRequested,
     fill_matches_status,
@@ -178,6 +179,8 @@ def apply(leg: Leg, event: EngineEvent) -> Leg:
         return _lookup_found(leg, event)
     if isinstance(event, LookupNotFound):
         return _lookup_not_found(leg, event)
+    if isinstance(event, LookupRejected):
+        return _lookup_rejected(leg, event)
     if isinstance(event, FillUpdate):
         return _fill_update(leg, event)
     if isinstance(event, CancelConfirmed):
@@ -297,6 +300,17 @@ def _lookup_not_found(leg: Leg, event: LookupNotFound) -> Leg:
         conclusive_after_ms=None,
     )
     return _commit(leg, event, status=LegStatus.NOT_PLACED, attempts=attempts)
+
+
+def _lookup_rejected(leg: Leg, event: LookupRejected) -> Leg:
+    _require_unclear(leg, event.attempt_no)
+    attempts = _update_last(
+        leg,
+        state=AttemptState.REJECTED,
+        reason=event.reason,
+        conclusive_after_ms=None,
+    )
+    return _commit(leg, event, status=LegStatus.REJECTED, attempts=attempts)
 
 
 def _fill_update(leg: Leg, event: FillUpdate) -> Leg:
