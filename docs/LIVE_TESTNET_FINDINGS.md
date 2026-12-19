@@ -1,8 +1,8 @@
 # Hyperliquid live testnet findings, 2026-12-19
 
-These notes summarise the four live testnet stages of the Hyperliquid adapter check on 2026-12-19. The stages were run by the project owner from the live check script. They contain no keys, no addresses, no order ids, and no raw replies. Everything observed here is testnet only. Mainnet stays VERIFY.
+These notes summarise the live testnet stages of the Hyperliquid adapter check on 2026-12-19. The stages were run by the project owner from the live check script. They contain no keys, no addresses, no order ids, and no raw replies. Everything observed here is testnet only. Mainnet stays VERIFY.
 
-The check talks only to Hyperliquid testnet. Stage 1 is read-only. Stages 2 to 4 place or attempt orders. Stages 3 and 4 were each run twice: once before PR #51, and once after PR #51.
+The check talks only to Hyperliquid testnet. Stage 1 is read-only. Stages 2 to 4 place or attempt orders. Stage 5 changes BTC leverage and then restores it. Stages 3 and 4 were each run twice: once before PR #51, and once after PR #51.
 
 ## Stage 1, read-only
 
@@ -46,11 +46,27 @@ Second run, after PR #51: 4a was `InsufficientMargin` with the fixed message `hy
 
 What stays VERIFY for mainnet: both rejection texts, and the adapter mapping of those texts.
 
+## Leverage (2026-12-19, testnet)
+
+These are real live testnet results from the same day. They are not simulated.
+
+Stage 1 probe: activeAssetData keys were exactly availableToTrade, coin, leverage, markPx, maxTradeSzs, user. BTC and ETH leverage were both `{type: cross, value: 20}`. No amounts from those replies are recorded here.
+
+Stage 5 round trip PASSED: BTC started at cross 20, was set to cross 5, was read back as cross 5, was restored to cross 20, and was read back as 20.
+
+The live updateLeverage reply was accepted by our strict parser: status ok, response type default.
+
+Still unknown (VERIFY):
+- The live rejection text for a bad updateLeverage.
+- The real rate-limit weight of activeAssetData. The adapter assumes 20.
+- Mainnet behaviour of the leverage read, the updateLeverage send, and the stage 5 round trip.
+
 ## Not confirmed by this run
 
 - Mainnet behaviour of any stage.
 - That an agent key cannot withdraw.
 - Partial immediate-fill reply shape.
 - Reuse of a client id after cancel.
-- updateLeverage was not sent.
-- Mainnet leverage reads.
+- The live rejection text for a bad updateLeverage.
+- The real rate-limit weight of activeAssetData (assumed 20).
+- Mainnet leverage reads and mainnet updateLeverage.

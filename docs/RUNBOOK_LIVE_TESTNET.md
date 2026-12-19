@@ -51,6 +51,30 @@ Stage 4, expected rejections:
 .\.venv\Scripts\python.exe scripts\check_hyperliquid_adapter_live.py --run --allow-orders --stage 4
 ```
 
+Stage 5, BTC leverage round trip:
+
+```
+.\.venv\Scripts\python.exe scripts\check_hyperliquid_adapter_live.py --run --allow-orders --stage 5
+```
+
+Stage 5 changes BTC leverage on the testnet account, then puts it back.
+It refuses to start unless BTC leverage is cross, there is no open order,
+and there is no BTC position. It sets BTC to cross 5, or to cross 4 if
+the starting value is already 5. It reads that value back, restores the
+starting leverage, and reads it back. If the first send is unclear, it
+waits until that send is conclusive (about 20 seconds) before deciding
+whether a restore send is needed. It places no order.
+
+PASS looks like `STAGE PASS`, with PASS lines for the test leverage and
+for the restored starting value. The PASTE block must not contain a key,
+an address, or an order id.
+
+If stage 5 prints `MANUAL CHECK NEEDED (BTC leverage may have changed)`
+or `MANUAL CHECK NEEDED (BTC leverage may still be at the test value)`,
+stop. Do not retry. BTC leverage on the testnet account may no longer be
+the starting value. Run stage 1 and paste its block. Tell me the line
+appeared. Do not change leverage by hand unless I ask.
+
 ## What to paste back
 
 The script prints one `PASTE` ... `END PASTE` block. Paste that whole block
@@ -70,8 +94,10 @@ script. Never trade on mainnet for this.
 
 ## Stage order
 
-1. Dry run
-2. Stage 1
-3. Stage 2
-4. Stage 3
-5. Stage 4
+Dry run
+
+1. Stage 1
+2. Stage 2
+3. Stage 3
+4. Stage 4
+5. Stage 5
