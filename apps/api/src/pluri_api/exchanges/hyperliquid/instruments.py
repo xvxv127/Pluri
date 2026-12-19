@@ -127,6 +127,48 @@ def round_price(price: object, sz_decimals: int, direction: PriceDirection) -> D
     return _move(number, step, rounding, sz_decimals)
 
 
+def slippage_limit_price(
+    mid: object,
+    max_slippage_bps: object,
+    is_buy: bool,
+    sz_decimals: int,
+) -> Decimal:
+    """Protective IOC limit from a mid and a slippage cap.
+
+    BUY is mid * (1 + bps/10000), rounded down. SELL is mid * (1 - bps/10000),
+    rounded up. Rounding never loosens the exact cap.
+    """
+    _check_sz_decimals(sz_decimals)
+    if not isinstance(is_buy, bool):
+        raise ValidationFailed("is_buy must be a boolean")
+    if isinstance(max_slippage_bps, bool) or not isinstance(max_slippage_bps, int):
+        raise ValidationFailed("max_slippage_bps must be a whole number")
+    if max_slippage_bps < 1 or max_slippage_bps > 1000:
+        raise ValidationFailed("max_slippage_bps must be from 1 to 1000")
+    mid_price = _finite(mid)
+    if mid_price <= 0:
+        raise ValidationFailed("hyperliquid mid price is not usable")
+    with localcontext() as ctx:
+        ctx.prec = 80
+        slip = Decimal(max_slippage_bps) / Decimal(10000)
+        if is_buy:
+            exact = mid_price * (Decimal(1) + slip)
+            direction = PriceDirection.DOWN
+        else:
+            exact = mid_price * (Decimal(1) - slip)
+            direction = PriceDirection.UP
+    if exact <= 0:
+        raise ValidationFailed("hyperliquid market cap price is not usable")
+    rounded = round_price(exact, sz_decimals, direction)
+    if rounded <= 0 or not is_valid_price(rounded, sz_decimals):
+        raise ValidationFailed("hyperliquid market cap price is not valid")
+    if is_buy and rounded > exact:
+        raise ValidationFailed("hyperliquid market cap price is looser than the slippage cap")
+    if not is_buy and rounded < exact:
+        raise ValidationFailed("hyperliquid market cap price is looser than the slippage cap")
+    return rounded
+
+
 def format_wire_decimal(value: Decimal) -> str:
     """Plain decimal text: no exponent and no trailing zeros.
 

@@ -299,12 +299,11 @@ async def test_unrecognised_cancel_reply_is_unknown_and_not_retried() -> None:
     assert len(venue.calls) == 1
 
 
-async def test_connect_failure_after_send_is_unknown() -> None:
-    adapter, _info, venue, _guard, clock = _trading()
+async def test_connect_failure_from_post_action_is_exchange_down() -> None:
+    adapter, _info, venue, *_rest = _trading()
     venue.error = ExchangeDown("hyperliquid exchange is unavailable")
-    with pytest.raises(UnknownOutcome) as caught:
+    with pytest.raises(ExchangeDown):
         await adapter.cancel_order(_session(), _btc(), _CLIENT_ID)
-    assert caught.value.conclusive_after_ms == clock.now + 8000 + 10000
     assert len(venue.calls) == 1
 
 

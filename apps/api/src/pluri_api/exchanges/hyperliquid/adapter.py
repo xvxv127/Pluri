@@ -6,10 +6,14 @@ intent.leverage is not applied by place_order; the engine calls set_leverage fir
 A restart loses the in-process ledger, so the engine must look up the latest
 attempt before creating a new client id.
 
-A filled reply whose total size is below the intent quantity is reported as
-UNKNOWN with raw_status filled_partial. The reply shape for a partial
-immediate fill is not recorded: VERIFY. The engine must reconcile by lookup
-and fills.
+A GTC or ALO filled reply whose total size is below the intent quantity is
+reported as UNKNOWN with raw_status filled_partial. An IOC remainder never
+rests, so a partial IOC fill is CANCELLED with raw_status filled_partial.
+The reply shape for a partial immediate fill is not recorded: VERIFY. The
+engine must reconcile by lookup and fills. A market order is sent as an IOC
+limit at the preflight mid plus or minus max_slippage_bps. The place_order
+result keeps order_type MARKET and limit_price None. A later lookup shows
+the venue LIMIT/Ioc order.
 """
 
 import asyncio
@@ -55,6 +59,7 @@ from pluri_api.domain.models import (
     OrderIntent,
     Position,
 )
+from pluri_api.domain.money import parse_decimal
 from pluri_api.exchanges.base import CredentialCheck, ExchangeAdapter
 from pluri_api.exchanges.capabilities import ExchangeCapabilities
 from pluri_api.exchanges.events import AccountEvent
@@ -92,6 +97,7 @@ from pluri_api.exchanges.hyperliquid.instruments import (
     is_valid_price,
     is_valid_size,
     parse_universe,
+    slippage_limit_price,
 )
 from pluri_api.exchanges.hyperliquid.ledger import (
     Fingerprint,
@@ -143,8 +149,11 @@ _WIRE_TIF = {TimeInForce.GTC: "Gtc", TimeInForce.IOC: "Ioc", TimeInForce.ALO: "A
 _UNKNOWN = "hyperliquid exchange outcome is unknown"
 _ID_USED = "client order id was already used"
 _ID_ABSENT = "client order id was already used and the order was never found"
-# Cold-cache placement: meta 20 + userAbstraction 20 + exchange action 1.
-_PLACE_ORDER_WEIGHT = 1 + info_weight("meta") + info_weight("userAbstraction")
+# Cold-cache placement: meta 20 + userAbstraction 20 + allMids 2 + action 1.
+# LIMIT skips allMids; MARKET uses it. The declared weight is the MARKET worst case.
+_PLACE_ORDER_WEIGHT = (
+    1 + info_weight("meta") + info_weight("userAbstraction") + info_weight("allMids")
+)
 # Cold-cache cancel: meta 20 + action 1 + lookup userAbstraction 20 + orderStatus 2.
 _CANCEL_ORDER_WEIGHT = (
     1 + info_weight("meta") + info_weight("userAbstraction") + info_weight("orderStatus")
@@ -545,25 +554,28 @@ class HyperliquidAdapter(ExchangeAdapter):
         ]
 
     async def place_order(self, session: AdapterSession, intent: OrderIntent) -> ExchangeOrder:
-        """Place one LIMIT order. Never retries. intent.leverage is not applied here.
+        """Place one LIMIT or MARKET order. Never retries. intent.leverage is not applied here.
 
         The engine calls set_leverage first. A restart loses the in-process ledger,
         so the engine must look up the latest attempt before creating a new id.
         Repeat calls for an existing id are answered from the ledger before any
-        info request. A filled reply with a smaller total size is UNKNOWN with
-        raw_status filled_partial: VERIFY, the engine reconciles by lookup and fills.
+        info request. A MARKET order is an IOC limit at the preflight mid plus or
+        minus max_slippage_bps. The returned order keeps order_type MARKET and
+        limit_price None. A later lookup shows the venue LIMIT/Ioc order.
+        A GTC or ALO partial fill is UNKNOWN with raw_status filled_partial.
+        An IOC partial fill is CANCELLED with raw_status filled_partial: VERIFY.
         """
         self._session(session)
         if not self._trading:
             raise NotSupported("place_order")
         if session.environment is ExchangeEnvironment.LIVE:
             raise ValidationFailed("hyperliquid placement is testnet only")
-        fingerprint = self._validate_limit_intent(intent)
+        fingerprint = self._validate_intent(intent)
         secret = _agent_secret(session)
         answered = await self._answer_from_ledger(session, intent, fingerprint, reserve=False)
         if answered is not None:
             return answered
-        perpetual = await self._placement_preflight(intent)
+        perpetual, price = await self._placement_preflight(intent)
         placed = await self._answer_from_ledger(
             session,
             intent,
@@ -571,6 +583,7 @@ class HyperliquidAdapter(ExchangeAdapter):
             reserve=True,
             perpetual=perpetual,
             secret=secret,
+            price=price,
         )
         if placed is None:
             raise ValidationFailed("hyperliquid placement could not be reserved")
@@ -667,7 +680,7 @@ class HyperliquidAdapter(ExchangeAdapter):
             raise ValidationFailed("hyperliquid placement clock is invalid")
         return now
 
-    def _validate_limit_intent(self, intent: OrderIntent) -> Fingerprint:
+    def _validate_intent(self, intent: OrderIntent) -> Fingerprint:
         if not isinstance(intent, OrderIntent):
             raise ValidationFailed("hyperliquid order intent is invalid")
         if intent.instrument.exchange_code != self.exchange_code:
@@ -676,21 +689,53 @@ class HyperliquidAdapter(ExchangeAdapter):
             raise ValidationFailed("hyperliquid order type is not supported")
         if intent.take_profit is not None or intent.stop_loss is not None:
             raise ValidationFailed("take_profit and stop_loss must be set with set_tp_sl")
-        if intent.limit_price is None:
-            raise ValidationFailed("a LIMIT order requires limit_price")
-        if intent.time_in_force not in self._capabilities.supported_time_in_force:
-            raise ValidationFailed("hyperliquid time in force is not supported")
+        if intent.order_type is OrderType.MARKET:
+            if intent.max_slippage_bps is None:
+                raise ValidationFailed("a MARKET order requires max_slippage_bps")
+            if intent.max_slippage_bps < 1:
+                raise ValidationFailed("max_slippage_bps must be from 1 to 1000")
+            if intent.limit_price is not None:
+                raise ValidationFailed("a MARKET order must not have limit_price")
+            if intent.time_in_force is not TimeInForce.IOC:
+                raise ValidationFailed("a MARKET order requires IOC")
+        else:
+            if intent.limit_price is None:
+                raise ValidationFailed("a LIMIT order requires limit_price")
+            if intent.time_in_force not in self._capabilities.supported_time_in_force:
+                raise ValidationFailed("hyperliquid time in force is not supported")
         _cloid_of(intent.client_order_id)
         return _fingerprint(intent)
 
-    async def _placement_preflight(self, intent: OrderIntent) -> HyperliquidPerpetual:
+    async def _placement_preflight(
+        self, intent: OrderIntent
+    ) -> tuple[HyperliquidPerpetual, Decimal]:
         perpetual = await self._tradable_perpetual(intent)
-        if not is_valid_price(intent.limit_price, perpetual.sz_decimals):
-            raise ValidationFailed("hyperliquid price is not valid for the instrument")
         if not is_valid_size(intent.quantity, perpetual.sz_decimals):
             raise ValidationFailed("hyperliquid size is not valid for the instrument")
         await self._require_unified_account()
-        return perpetual
+        if intent.order_type is OrderType.MARKET:
+            return perpetual, await self._market_cap(intent, perpetual)
+        if not is_valid_price(intent.limit_price, perpetual.sz_decimals):
+            raise ValidationFailed("hyperliquid price is not valid for the instrument")
+        if intent.limit_price is None:
+            raise ValidationFailed("a LIMIT order requires limit_price")
+        return perpetual, intent.limit_price
+
+    async def _market_cap(
+        self,
+        intent: OrderIntent,
+        perpetual: HyperliquidPerpetual,
+    ) -> Decimal:
+        if intent.max_slippage_bps is None:
+            raise ValidationFailed("a MARKET order requires max_slippage_bps")
+        raw = await self._post("allMids")
+        mid = _mid_price(raw, intent.instrument.venue_symbol)
+        return slippage_limit_price(
+            mid,
+            intent.max_slippage_bps,
+            intent.order_side is OrderSide.BUY,
+            perpetual.sz_decimals,
+        )
 
     async def _answer_from_ledger(
         self,
@@ -701,6 +746,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         reserve: bool,
         perpetual: HyperliquidPerpetual | None = None,
         secret: SecretStr | None = None,
+        price: Decimal | None = None,
     ) -> ExchangeOrder | None:
         key = (session.account_ref, intent.client_order_id)
         lookup_first = False
@@ -717,13 +763,13 @@ class HyperliquidAdapter(ExchangeAdapter):
             elif existing is None:
                 if not reserve:
                     return None
-                if perpetual is None or secret is None:
+                if perpetual is None or secret is None or price is None:
                     raise ValidationFailed("hyperliquid placement could not be reserved")
                 entry = self._ledger.reserve(
                     session.account_ref, intent.client_order_id, fingerprint
                 )
                 task = asyncio.create_task(
-                    self._send_limit(session, intent, perpetual, secret, entry)
+                    self._send_limit(session, intent, perpetual, secret, entry, price)
                 )
                 task.add_done_callback(lambda done, slot=key: self._forget_send(slot, done))
                 self._inflight[key] = task
@@ -811,7 +857,6 @@ class HyperliquidAdapter(ExchangeAdapter):
             self._network,
             expires_after=expires_after,
         )
-        sent = True
         try:
             raw = await self._exchange.post_action(action, nonce, signature, expires_after)
         except asyncio.CancelledError:
@@ -820,9 +865,9 @@ class HyperliquidAdapter(ExchangeAdapter):
             raise
         except RateLimited:
             raise
+        except ExchangeDown:
+            raise
         except Exception:
-            if not sent:
-                raise
             raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS) from None
         try:
             outcomes = parse_cancel_response(raw, 1)
@@ -952,6 +997,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         perpetual: HyperliquidPerpetual,
         secret: SecretStr,
         entry: LedgerEntry,
+        price: Decimal,
     ) -> ExchangeOrder:
         sent = False
         try:
@@ -961,13 +1007,18 @@ class HyperliquidAdapter(ExchangeAdapter):
             expires_after = self._ms_now() + _EXPIRES_AFTER_MS
             entry.expires_after_ms = expires_after
             nonce = self._nonces.next(_agent_address(secret))
+            tif = (
+                "Ioc"
+                if intent.order_type is OrderType.MARKET
+                else _WIRE_TIF[intent.time_in_force]
+            )
             wire = order_wire(
                 perpetual.asset_index,
                 intent.order_side is OrderSide.BUY,
-                intent.limit_price if intent.limit_price is not None else Decimal("0"),
+                price,
                 intent.quantity,
                 intent.reduce_only,
-                _WIRE_TIF[intent.time_in_force],
+                tif,
                 _cloid_of(intent.client_order_id),
             )
             action = order_action([wire])
@@ -1041,6 +1092,8 @@ class HyperliquidAdapter(ExchangeAdapter):
         if isinstance(outcome, Resting):
             if outcome.cloid is not None and outcome.cloid != _cloid_of(intent.client_order_id):
                 raise UnknownOutcome(_UNKNOWN)
+            if _is_ioc(intent):
+                raise UnknownOutcome(_UNKNOWN)
             return self._placed_order(
                 intent,
                 exchange_order_id=str(outcome.oid),
@@ -1058,6 +1111,9 @@ class HyperliquidAdapter(ExchangeAdapter):
             if outcome.total_size == intent.quantity:
                 status = OrderStatus.FILLED
                 raw_status = "filled"
+            elif _is_ioc(intent):
+                status = OrderStatus.CANCELLED
+                raw_status = "filled_partial"
             else:
                 status = OrderStatus.UNKNOWN
                 raw_status = "filled_partial"
@@ -1335,8 +1391,29 @@ def _agent_address(secret: SecretStr) -> str:
         raise ValidationFailed("signing key is invalid") from None
 
 
+def _is_ioc(intent: OrderIntent) -> bool:
+    return intent.order_type is OrderType.MARKET or intent.time_in_force is TimeInForce.IOC
+
+
+def _mid_price(raw: object, coin: str) -> Decimal:
+    if not isinstance(raw, dict):
+        raise ValidationFailed("hyperliquid allMids response could not be read")
+    if coin not in raw:
+        raise ValidationFailed("hyperliquid mid price is missing")
+    try:
+        mid = parse_decimal(raw[coin])
+    except (TypeError, ValueError, ValidationFailed):
+        raise ValidationFailed("hyperliquid mid price could not be read") from None
+    if mid <= 0:
+        raise ValidationFailed("hyperliquid mid price is not usable")
+    return mid
+
+
 def _fingerprint(intent: OrderIntent) -> Fingerprint:
-    price = "" if intent.limit_price is None else format(intent.limit_price, "f")
+    if intent.order_type is OrderType.MARKET:
+        price = "" if intent.max_slippage_bps is None else f"slip:{intent.max_slippage_bps}"
+    else:
+        price = "" if intent.limit_price is None else format(intent.limit_price, "f")
     return (
         intent.instrument.canonical_symbol,
         intent.order_side.value,
@@ -1402,7 +1479,7 @@ def _trading_capabilities() -> ExchangeCapabilities:
     return ExchangeCapabilities.model_validate(
         {
             "exchange_code": "hyperliquid",
-            "supported_order_types": [OrderType.LIMIT],
+            "supported_order_types": [OrderType.LIMIT, OrderType.MARKET],
             "supported_time_in_force": [TimeInForce.GTC, TimeInForce.IOC, TimeInForce.ALO],
             "supports_reduce_only": True,
             "supports_post_only": True,
@@ -1428,8 +1505,8 @@ def _trading_capabilities() -> ExchangeCapabilities:
             "max_open_orders_per_account": None,
             "matrix_reviewed_on": "2026-12-18",
             "notes": (
-                "Testnet limit placement and cancel by client id. "
-                "Market orders, leverage, TP/SL and close come later. "
+                "Testnet limit and market placement and cancel by client id. "
+                "Leverage, TP/SL, close and cancel_all come later. "
                 "The $10 minimum is left to the exchange."
             ),
         }
@@ -1439,8 +1516,9 @@ def _trading_capabilities() -> ExchangeCapabilities:
 def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
     """Declared budget from the matrix. The live bucket stays in the info client.
 
-    place_order weight 41 is the cold-cache worst case: meta 20, userAbstraction
-    20, and the exchange action 1. A warm cache skips the two info calls.
+    place_order weight 43 is the cold-cache MARKET worst case: meta 20,
+    userAbstraction 20, allMids 2, and the exchange action 1. LIMIT skips
+    allMids. A warm cache skips the cached info calls.
     cancel_order weight 43 is the cold-cache worst case: meta 20, action 1,
     then lookup userAbstraction 20 and orderStatus 2.
     validate_credentials weight 40 is userAbstraction 20 plus extraAgents 20.
