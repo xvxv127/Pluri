@@ -1,7 +1,7 @@
 """Live testnet check for the Hyperliquid adapter. Dry run unless --run is given.
 
 The application never imports this. Testnet only. Nothing is sent unless --run
-is given. Stages 2, 3, 4 and 5 also need --allow-orders. The key, addresses, order
+is given. Stages 2, 3, 4, 5 and 6 also need --allow-orders. The key, addresses, order
 ids, venue ids and raw replies are never printed. CI never runs this.
 """
 
@@ -30,6 +30,7 @@ from eth_account import Account  # noqa: E402
 from pydantic import SecretStr, ValidationError  # noqa: E402
 
 from pluri_api.domain.enums import (  # noqa: E402
+    CancelOutcome,
     ExchangeEnvironment,
     MarginMode,
     OrderSide,
@@ -47,7 +48,12 @@ from pluri_api.domain.errors import (  # noqa: E402
     ValidationFailed,
 )
 from pluri_api.domain.ids import derive_client_order_id  # noqa: E402
-from pluri_api.domain.models import ExchangeOrder, Instrument, OrderIntent  # noqa: E402
+from pluri_api.domain.models import (  # noqa: E402
+    CancelAllResult,
+    ExchangeOrder,
+    Instrument,
+    OrderIntent,
+)
 from pluri_api.exchanges.hyperliquid.account import (  # noqa: E402
     AccountMode,
     ActiveAssetLeverage,
@@ -96,6 +102,8 @@ MAINNET_MARKERS = (
 _TARGET_NOTIONAL = Decimal("12")
 _MIN_NOTIONAL = Decimal("10")
 _STAGE2_FRACTION = Decimal("0.80")
+_STAGE6_FRACTION_NEAR = Decimal("0.80")
+_STAGE6_FRACTION_FAR = Decimal("0.79")
 _STAGE4_FRACTION = Decimal("0.50")
 _STAGE4_MIN_NOTIONAL = Decimal("100000")
 _STAGE4_EQUITY_MULT = Decimal("200")
@@ -110,6 +118,8 @@ _LEG_STAGE3_SELL = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3")
 _LEG_STAGE3_FLATTEN = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4")
 _LEG_STAGE4_MARGIN = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5")
 _LEG_STAGE4_AGENT = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6")
+_LEG_STAGE6_NEAR = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa7")
+_LEG_STAGE6_FAR = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa8")
 _TERMINAL = frozenset(
     {
         OrderStatus.CANCELLED,
@@ -236,7 +246,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument("--run", action="store_true")
     parser.add_argument("--allow-orders", action="store_true")
-    parser.add_argument("--stage", type=int, choices=(1, 2, 3, 4, 5))
+    parser.add_argument("--stage", type=int, choices=(1, 2, 3, 4, 5, 6))
+    parser.add_argument("--include-website-order", action="store_true")
     return parser.parse_args(argv[1:])
 
 
@@ -246,9 +257,9 @@ def print_plan(output: Output) -> None:
     output("dry run, nothing sent")
     output("testnet only; mainnet is refused")
     output("nothing is sent unless --run is given")
-    output("exactly one stage runs per invocation: --stage 1|2|3|4|5")
+    output("exactly one stage runs per invocation: --stage 1|2|3|4|5|6")
     output("stage 1 needs --run only")
-    output("stages 2, 3, 4 and 5 also need --allow-orders")
+    output("stages 2, 3, 4, 5 and 6 also need --allow-orders")
     output("stage 1 read-only sends: clock probe, validate_credentials, list_instruments,")
     output("  balances, positions, open orders, recent fills, raw userFillsByTime, account mode")
     output("stage 1 places no order")
@@ -270,6 +281,15 @@ def print_plan(output: Output) -> None:
     output("stage 5 sends: set BTC cross leverage to 5, read it back, restore the starting")
     output("  leverage, and read it back")
     output("stage 5 restores the starting leverage even if the change or confirm failed")
+    output("stage 6 needs --run --allow-orders --stage 6")
+    output("stage 6 optional flag --include-website-order")
+    output("  without the flag, stage 6 refuses unless there are zero open orders")
+    output("  with the flag, stage 6 expects exactly one open website order with no Pluri client id")
+    output("  place that website order by hand on the testnet website just before the run")
+    output("stage 6 cancel_all cancels EVERY open order on the account")
+    output("stage 6 sends: two BTC BUY GTC limits at mid x 0.80 and mid x 0.79, size about 12 USD")
+    output("  each, then cancel_all once, then a read-only cancel_all on the empty account")
+    output("stage 6 prices and sizes are computed from the live mid and BTC rules at run time")
     output("computed prices and sizes cannot be known offline")
 
 
@@ -1162,6 +1182,185 @@ async def run_stage5(runtime: CheckRuntime, log: CheckLog) -> None:
         await _restore_btc_leverage(runtime, log, instrument, starting, unclear)
 
 
+def _stage6_expected_count(include_website_order: bool) -> int:
+    return 3 if include_website_order else 2
+
+
+def _stage6_precondition(
+    log: CheckLog,
+    open_orders: list[ExchangeOrder],
+    include_website_order: bool,
+) -> bool:
+    if include_website_order:
+        if len(open_orders) != 1:
+            log.emit("FAIL stage 6: expected exactly one website order")
+            log.failed = True
+            return False
+        if open_orders[0].client_order_id is not None:
+            log.emit("FAIL stage 6: the open order has a Pluri client id")
+            log.failed = True
+            return False
+        return True
+    if open_orders:
+        log.emit("FAIL stage 6: an open order already exists")
+        log.failed = True
+        return False
+    return True
+
+
+def _print_cancel_all_result(log: CheckLog, result: CancelAllResult) -> None:
+    counts = {outcome: 0 for outcome in CancelOutcome}
+    for item in result.items:
+        counts[item.outcome] = counts.get(item.outcome, 0) + 1
+    log.emit(f"cancel_all CANCELLED {counts[CancelOutcome.CANCELLED]}")
+    log.emit(f"cancel_all REJECTED {counts[CancelOutcome.REJECTED]}")
+    log.emit(f"cancel_all UNKNOWN {counts[CancelOutcome.UNKNOWN]}")
+    log.emit(f"cancel_all NOT_SENT {counts[CancelOutcome.NOT_SENT]}")
+    flag = "true" if result.local_unresolved else "false"
+    log.emit(f"cancel_all local_unresolved {flag}")
+    for item in result.items:
+        if item.outcome is CancelOutcome.CANCELLED:
+            continue
+        reason = redact_exchange_text(item.reason or "")
+        if reason:
+            log.emit(f"cancel_all item {item.outcome.value} {reason}")
+        else:
+            log.emit(f"cancel_all item {item.outcome.value}")
+    parsed_and_cancelled = bool(result.items) and all(
+        item.outcome is CancelOutcome.CANCELLED for item in result.items
+    )
+    if parsed_and_cancelled:
+        log.emit("cancel by order id reply ok")
+
+
+async def _stage6_cancel_all(
+    runtime: CheckRuntime,
+    log: CheckLog,
+) -> CancelAllResult | None:
+    try:
+        result = await runtime.adapter.cancel_all(runtime.session, None)
+    except Exception as error:
+        log.emit(f"FAIL unexpected {type(error).__name__}")
+        log.failed = True
+        return None
+    _print_cancel_all_result(log, result)
+    unknown = [item for item in result.items if item.outcome is CancelOutcome.UNKNOWN]
+    if unknown:
+        log.emit("MANUAL CHECK NEEDED (open orders may remain)")
+        log.failed = True
+        latest = None
+        for item in unknown:
+            stamp = item.conclusive_after_ms
+            if isinstance(stamp, int) and not isinstance(stamp, bool):
+                latest = stamp if latest is None else max(latest, stamp)
+        await _wait_until_conclusive(runtime, log, latest)
+        try:
+            await runtime.adapter.get_open_orders(runtime.session)
+        except Exception as error:
+            log.emit(f"FAIL unexpected {type(error).__name__}")
+            log.failed = True
+    return result
+
+
+async def _stage6_checks(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    result: CancelAllResult | None,
+    expected: int,
+    include_website_order: bool,
+) -> None:
+    if result is None:
+        log.check("cancel_all item count", False)
+        log.check("all items CANCELLED", False)
+        return
+    log.check("cancel_all item count", len(result.items) == expected, str(len(result.items)))
+    all_cancelled = bool(result.items) and all(
+        item.outcome is CancelOutcome.CANCELLED for item in result.items
+    )
+    log.check("all items CANCELLED", all_cancelled)
+    if include_website_order:
+        website = sum(1 for item in result.items if item.client_order_id is None)
+        log.check("exactly one item has client_order_id None", website == 1, str(website))
+    leftover = await runtime.adapter.get_open_orders(runtime.session)
+    log.check("open orders empty after cancel_all", leftover == [], str(len(leftover)))
+    if leftover:
+        log.check("empty cancel_all returns zero items", False)
+        log.check("empty cancel_all sent nothing", False)
+        return
+    empty = await runtime.adapter.cancel_all(runtime.session, None)
+    log.check("empty cancel_all returns zero items", empty.items == [])
+    log.check("empty cancel_all sent nothing", empty.items == [])
+
+
+async def run_stage6(
+    runtime: CheckRuntime,
+    log: CheckLog,
+    request_id: UUID,
+    include_website_order: bool,
+) -> None:
+    if await _probe_or_stop(runtime, log) is None:
+        return
+    existing = await runtime.adapter.get_open_orders(runtime.session)
+    if not _stage6_precondition(log, existing, include_website_order):
+        return
+    instruments = await runtime.adapter.list_instruments(runtime.session)
+    instrument = _btc_instrument(instruments)
+    meta = await runtime.info.post_info("meta")
+    sz_decimals = _btc_sz_decimals(meta)
+    mid = _mid_from_raw(await runtime.info.post_info("allMids"))
+    near_price = choose_limit_price(mid, sz_decimals, _STAGE6_FRACTION_NEAR)
+    far_price = choose_limit_price(mid, sz_decimals, _STAGE6_FRACTION_FAR)
+    near_size = choose_size(near_price, sz_decimals)
+    far_size = choose_size(far_price, sz_decimals)
+    orders = (
+        (new_client_id(request_id, _LEG_STAGE6_NEAR), near_price, near_size),
+        (new_client_id(request_id, _LEG_STAGE6_FAR), far_price, far_size),
+    )
+    expected = _stage6_expected_count(include_website_order)
+    placed_any = False
+    step5_ran = False
+    result: CancelAllResult | None = None
+    try:
+        for client_id, price, size in orders:
+            intent = _intent(
+                instrument,
+                client_id,
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=size,
+                limit_price=price,
+                time_in_force=TimeInForce.GTC,
+            )
+            try:
+                placed = await runtime.adapter.place_order(runtime.session, intent)
+            except Exception as error:
+                if definitely_not_placed(error):
+                    log.emit("FAIL stage 6 placement")
+                    log.failed = True
+                else:
+                    log.emit("MANUAL CHECK NEEDED: an order may exist")
+                    log.failed = True
+                    placed_any = True
+                break
+            placed_any = True
+            if placed.status is not OrderStatus.OPEN:
+                log.emit("FAIL stage 6 placement")
+                log.failed = True
+                break
+        open_after = await runtime.adapter.get_open_orders(runtime.session)
+        log.check(
+            "open order count after placement",
+            len(open_after) == expected,
+            str(len(open_after)),
+        )
+        result = await _stage6_cancel_all(runtime, log)
+        step5_ran = True
+        await _stage6_checks(runtime, log, result, expected, include_website_order)
+    finally:
+        if placed_any and not step5_ran:
+            await _stage6_cancel_all(runtime, log)
+
+
 def _print_paste(log: CheckLog, stage: int, output: Output, simulated: bool) -> None:
     output("PASTE")
     if simulated:
@@ -1187,10 +1386,13 @@ async def run_check(
         print_plan(emit)
         return 0
     if args.stage is None:
-        emit("ERROR: --run needs --stage 1|2|3|4|5")
+        emit("ERROR: --run needs --stage 1|2|3|4|5|6")
         return 1
-    if args.stage in {2, 3, 4, 5} and not args.allow_orders:
-        emit("ERROR: stages 2, 3, 4 and 5 need --allow-orders")
+    if args.stage in {2, 3, 4, 5, 6} and not args.allow_orders:
+        emit("ERROR: stages 2, 3, 4, 5 and 6 need --allow-orders")
+        return 1
+    if args.include_website_order and args.stage != 6:
+        emit("ERROR: --include-website-order is only for stage 6")
         return 1
     require_testnet_network(HyperliquidNetwork.TESTNET)
     owned = runtime is None
@@ -1209,11 +1411,13 @@ async def run_check(
                 await run_stage3(runtime, log, run_id)
             elif args.stage == 4:
                 await run_stage4(runtime, log, run_id)
-            else:
+            elif args.stage == 5:
                 await run_stage5(runtime, log)
+            else:
+                await run_stage6(runtime, log, run_id, args.include_website_order)
         except Exception as error:
             log.emit(f"FAIL unexpected {type(error).__name__}")
-            if args.stage in {2, 3, 4}:
+            if args.stage in {2, 3, 4, 6}:
                 log.emit("MANUAL CHECK NEEDED: an order or position may exist")
             log.failed = True
     finally:

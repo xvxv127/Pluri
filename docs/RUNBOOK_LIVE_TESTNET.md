@@ -75,6 +75,33 @@ stop. Do not retry. BTC leverage on the testnet account may no longer be
 the starting value. Run stage 1 and paste its block. Tell me the line
 appeared. Do not change leverage by hand unless I ask.
 
+Stage 6, cancel every open order:
+
+```
+.\.venv\Scripts\python.exe scripts\check_hyperliquid_adapter_live.py --run --allow-orders --stage 6
+```
+
+Stage 6 with one website order you placed by hand just before:
+
+```
+.\.venv\Scripts\python.exe scripts\check_hyperliquid_adapter_live.py --run --allow-orders --stage 6 --include-website-order
+```
+
+Stage 6 places two small far-from-market BTC buy orders, then calls
+cancel_all once. cancel_all cancels EVERY open order on the account.
+Without the flag it refuses unless there are zero open orders. With the
+flag it expects exactly one open order that you placed on the website,
+with no Pluri client id. It never retries cancel_all. After a clear
+cancel it reads open orders again and calls cancel_all once more on the
+empty account, which must send nothing.
+
+PASS looks like `STAGE PASS`, with `cancel by order id reply ok` and
+zero open orders afterwards. The PASTE block must not contain a key,
+an address, an order id, a price, or a size.
+
+If stage 6 prints `MANUAL CHECK NEEDED`, stop. Do not retry. An order
+may still be open. Run stage 1 and paste its block.
+
 ## What to paste back
 
 The script prints one `PASTE` ... `END PASTE` block. Paste that whole block
@@ -101,3 +128,4 @@ Dry run
 3. Stage 3
 4. Stage 4
 5. Stage 5
+6. Stage 6
