@@ -223,6 +223,57 @@ async def test_plain_rejection_redacts_hex_addresses() -> None:
     assert "0x<redacted>" in error.exchange_text
 
 
+async def test_top_level_err_keeps_exchange_text_err() -> None:
+    adapter, venue = _trading()
+    venue.error = ExchangeRejected(
+        f"Order was rejected for {_ADDRESS}",
+        "hyperliquid",
+        "err",
+    )
+    error = await _assert_rejected_and_reuse_refused(
+        adapter, venue, _limit(), ExchangeRejected
+    )
+    assert isinstance(error, ExchangeRejected)
+    assert error.exchange_code == "hyperliquid"
+    assert error.exchange_text == "err"
+    assert _ADDRESS not in error.message
+    assert _ADDRESS not in error.exchange_text
+    assert "0x<redacted>" in error.message
+
+
+async def test_http_4xx_rejection_keeps_exchange_text_400() -> None:
+    adapter, venue = _trading()
+    venue.error = ExchangeRejected(
+        "hyperliquid exchange request was rejected",
+        "hyperliquid",
+        "400",
+    )
+    error = await _assert_rejected_and_reuse_refused(
+        adapter, venue, _limit(), ExchangeRejected
+    )
+    assert isinstance(error, ExchangeRejected)
+    assert error.exchange_code == "hyperliquid"
+    assert error.exchange_text == "400"
+    assert error.message == "hyperliquid exchange request was rejected"
+    assert _ADDRESS not in error.message
+    assert _ADDRESS not in error.exchange_text
+
+
+async def test_unmapped_per_order_error_keeps_redacted_text() -> None:
+    adapter, venue = _trading()
+    venue.reply = _per_order_error(f"Order must have minimum value of $10. {_ADDRESS} asset=3")
+    error = await _assert_rejected_and_reuse_refused(
+        adapter, venue, _limit(), ExchangeRejected
+    )
+    assert isinstance(error, ExchangeRejected)
+    assert error.exchange_code == "hyperliquid"
+    assert _ADDRESS not in error.message
+    assert _ADDRESS not in error.exchange_text
+    assert "0x<redacted>" in error.exchange_text
+    assert "asset=3" in error.exchange_text
+    assert error.exchange_text != "err"
+
+
 async def test_market_margin_and_auth_texts_map_the_same_way() -> None:
     adapter, venue = _trading()
     venue.reply = _per_order_error(_LIVE_MARGIN)

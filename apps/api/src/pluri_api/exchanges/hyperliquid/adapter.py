@@ -1404,14 +1404,28 @@ def _placement_venue_text(value: object) -> str:
     return _OX_HEX.sub("0x<redacted>", text)
 
 
-def _placement_error_from_text(text: object) -> TradingError:
+def _placement_hint(text: object) -> TradingError | None:
     raw = text if isinstance(text, str) else ""
     lowered = raw.lower()
     if "insufficient margin" in lowered:
         return InsufficientMargin(_MARGIN)
     if "api wallet" in lowered and "does not exist" in lowered:
         return AuthFailed(_AUTH)
-    kept = _placement_venue_text(raw)
+    return None
+
+
+def _redact_placement_hex(value: object) -> str:
+    """Hide 0x hex runs. Leave every other character unchanged."""
+    if not isinstance(value, str):
+        return ""
+    return _OX_HEX.sub("0x<redacted>", value)
+
+
+def _placement_error_from_text(text: object) -> TradingError:
+    hinted = _placement_hint(text)
+    if hinted is not None:
+        return hinted
+    kept = _placement_venue_text(text if isinstance(text, str) else "")
     return ExchangeRejected(
         kept or "hyperliquid exchange request was rejected",
         "hyperliquid",
@@ -1420,7 +1434,20 @@ def _placement_error_from_text(text: object) -> TradingError:
 
 
 def _map_placement_rejection(error: ExchangeRejected) -> TradingError:
-    return _placement_error_from_text(error.message)
+    hinted = _placement_hint(error.message)
+    if hinted is not None:
+        return hinted
+    message = _redact_placement_hex(error.message)
+    exchange_text = (
+        _redact_placement_hex(error.exchange_text)
+        if isinstance(error.exchange_text, str)
+        else error.exchange_text
+    )
+    return ExchangeRejected(
+        message or "hyperliquid exchange request was rejected",
+        error.exchange_code,
+        exchange_text,
+    )
 
 
 def _agent_secret(session: AdapterSession) -> SecretStr:

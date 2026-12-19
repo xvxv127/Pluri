@@ -680,7 +680,7 @@ async def run_stage3(
             )
             log.check(
                 "adapter fill client_order_id equals our id",
-                True,
+                equals_client,
                 "true" if equals_client else "false",
             )
             has_cloid = bool(new_rows) and any("cloid" in row for row in new_rows)
