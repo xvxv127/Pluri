@@ -17,7 +17,7 @@ Official docs: https://hyperliquid.gitbook.io/hyperliquid-docs
 | Client order ID | Optional 128-bit hex string on orders. Live testnet 2026-12-19: userFillsByTime rows carry `cloid` equal to `0x` plus the 32 hex client id when the order was placed with one. Older website fills have no cloid. | OBSERVED LIVE ON TESTNET 2026-12-19. VERIFY on mainnet |
 | Order lookup by client order ID | Info endpoint orderStatus accepts an order ID or a client order ID; an unknown order returns unknownOid. Observed live on testnet 2026-12-18: the client id may be sent in the oid field, and the reply returns that client id on the order. | OBSERVED LIVE ON TESTNET 2026-12-18 |
 | Order features | ALO, IOC and GTC limit orders; trigger orders for TP/SL (market or limit); reduce-only; optional builder fee argument. | CONFIRMED |
-| Market orders | Expression of a market order (likely an IOC limit with slippage price). | VERIFY |
+| Market orders | An IOC limit with a slippage cap filled on testnet, and the position was flattened by a reduce-only market order. | OBSERVED LIVE ON TESTNET 2026-12-19. VERIFY on mainnet |
 | Builder fee terms | Fee mechanics and terms for revenue sharing. | VERIFY |
 | Testnet | REST https://api.hyperliquid-testnet.xyz, WebSocket wss://api.hyperliquid-testnet.xyz/ws | THIRD-PARTY (community docs), VERIFY |
 | Mainnet endpoints | REST https://api.hyperliquid.xyz, WebSocket wss://api.hyperliquid.xyz/ws | CONFIRMED |
