@@ -102,6 +102,29 @@ an address, an order id, a price, or a size.
 If stage 6 prints `MANUAL CHECK NEEDED`, stop. Do not retry. An order
 may still be open. Run stage 1 and paste its block.
 
+Stage 7, close a small BTC position:
+
+```
+.\.venv\Scripts\python.exe scripts\check_hyperliquid_adapter_live.py --run --allow-orders --stage 7
+```
+
+Stage 7 opens a BTC long of about 24 USD, closes half of it, then closes
+the rest. It then repeats the full close with the same client id, and
+checks two refusals that must send nothing. It refuses to start if a BTC
+position or any open order already exists. It never touches an existing
+ETH position. After a clear failure it may send one cleanup close. After
+an unclear send it sends no cleanup order.
+
+PASS looks like `STAGE PASS`, with PASS lines for the BTC long, the half
+close, the full close, the replay, and both refusals. The PASTE block
+must not contain a key, an address, an order id, a price, a size, or an
+amount.
+
+If stage 7 prints `MANUAL CHECK NEEDED (a BTC position may remain)`,
+stop. Do not retry. A BTC position may still be open. The script waits,
+reads positions, and prints whether a BTC position is present or absent.
+It does not send a cleanup order. Run stage 1 and paste its block.
+
 ## What to paste back
 
 The script prints one `PASTE` ... `END PASTE` block. Paste that whole block
@@ -129,3 +152,4 @@ Dry run
 4. Stage 4
 5. Stage 5
 6. Stage 6
+7. Stage 7

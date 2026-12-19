@@ -76,6 +76,19 @@ Still unknown (VERIFY):
 - Behaviour when the account has a spot or other non-perpetual open order. get_open_orders, and therefore cancel_all, refuse before sending.
 - All mainnet behaviour.
 
+## close_position (2026-12-19, testnet)
+
+These are real live testnet results from the same day. They are not simulated.
+
+Stage 7 passed. A BTC market BUY of about 24 USD notional (IOC with a 100 bps cap) was FILLED and produced a BTC long. close_position of exactly half the position was FILLED and the other half remained. close_position with quantity None was FILLED and no BTC position remained. Repeating the full close with the same client id returned the same exchange order id, left no BTC position and did not grow the BTC fill count. Live has no send counter, so "sent nothing" is inferred. close_position with max_slippage_bps None and close_position on a flat account were both refused with ValidationFailed. The existing ETH position was untouched.
+
+Still unknown (VERIFY):
+- The live rejection text for a rejected reduce-only close.
+- The IOC partial-fill reply shape.
+- Behaviour for positions smaller than the 10 USD minimum.
+- The real rate-limit weights.
+- All mainnet behaviour.
+
 ## Not confirmed by this run
 
 - Mainnet behaviour of any stage.
