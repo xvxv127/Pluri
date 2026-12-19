@@ -253,6 +253,62 @@ async def test_bad_slippage_sends_nothing(bps: object) -> None:
     assert adapter._ledger.get("acct-1", _CLIENT_ID) is None
 
 
+def _constructed_market(*, bps: int, client_order_id: str = _CLIENT_ID) -> OrderIntent:
+    return OrderIntent.model_construct(
+        client_order_id=client_order_id,
+        instrument=_btc(),
+        order_side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=Decimal("0.001"),
+        limit_price=None,
+        time_in_force=TimeInForce.IOC,
+        reduce_only=False,
+        leverage=None,
+        take_profit=None,
+        stop_loss=None,
+        max_slippage_bps=bps,
+    )
+
+
+@pytest.mark.parametrize("bps", [1001, 5000])
+async def test_slippage_above_1000_fails_before_any_network(bps: int) -> None:
+    adapter, info, venue = _trading()
+    with pytest.raises(ValidationFailed, match="1 to 1000"):
+        await adapter.place_order(_session(), _constructed_market(bps=bps))
+    assert info.calls == []
+    assert venue.calls == []
+    assert adapter._ledger.get("acct-1", _CLIENT_ID) is None
+
+
+@pytest.mark.parametrize("bps", [1, 1000])
+async def test_slippage_bounds_1_and_1000_are_accepted(bps: int) -> None:
+    adapter, _info, venue = _trading()
+    order = await adapter.place_order(_session(), _intent(max_slippage_bps=bps))
+    assert order.status is OrderStatus.FILLED
+    assert len(venue.calls) == 1
+
+
+async def test_each_new_market_id_reads_a_fresh_mid() -> None:
+    adapter, info, venue = _trading()
+    assert isinstance(info.mids, dict)
+    first = await adapter.place_order(_session(), _intent())
+    first_price = _wire(venue)["p"]
+    info.mids = {**info.mids, "BTC": "50000"}
+    second = await adapter.place_order(
+        _session(),
+        _intent(client_order_id="11" * 16),
+    )
+    second_action = venue.calls[1][0]
+    assert isinstance(second_action, dict)
+    second_orders = second_action["orders"]
+    assert isinstance(second_orders, list)
+    second_wire = second_orders[0]
+    assert isinstance(second_wire, dict)
+    assert first.client_order_id != second.client_order_id
+    assert first_price != second_wire["p"]
+    assert sum(1 for name, _params in info.calls if name == "allMids") == 2
+
+
 async def test_market_gtc_is_refused() -> None:
     adapter, _info, venue = _trading()
     with pytest.raises(ValidationFailed, match="IOC"):

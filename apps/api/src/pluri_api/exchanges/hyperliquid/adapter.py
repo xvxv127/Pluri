@@ -692,7 +692,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         if intent.order_type is OrderType.MARKET:
             if intent.max_slippage_bps is None:
                 raise ValidationFailed("a MARKET order requires max_slippage_bps")
-            if intent.max_slippage_bps < 1:
+            if intent.max_slippage_bps < 1 or intent.max_slippage_bps > 1000:
                 raise ValidationFailed("max_slippage_bps must be from 1 to 1000")
             if intent.limit_price is not None:
                 raise ValidationFailed("a MARKET order must not have limit_price")
