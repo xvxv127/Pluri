@@ -65,7 +65,9 @@ from pluri_api.exchanges.hyperliquid.account import (
     PositionDirection,
     VenueOrder,
     VenueOrderState,
+    agent_seconds_left,
     parse_account_abstraction,
+    parse_extra_agents,
     parse_fills,
     parse_funding,
     parse_open_orders,
@@ -78,7 +80,9 @@ from pluri_api.exchanges.hyperliquid.exchange_responses import (
     Error,
     Filled,
     Resting,
+    Success,
     Waiting,
+    parse_cancel_response,
     parse_order_response,
     safe_exchange_text,
 )
@@ -95,7 +99,12 @@ from pluri_api.exchanges.hyperliquid.ledger import (
     LedgerState,
     PlacementLedger,
 )
-from pluri_api.exchanges.hyperliquid.signing import order_action, order_wire, sign_l1_action
+from pluri_api.exchanges.hyperliquid.signing import (
+    cancel_by_cloid_action,
+    order_action,
+    order_wire,
+    sign_l1_action,
+)
 from pluri_api.exchanges.rate_limits import RateLimitConfig, RateLimitPolicy
 from pluri_api.exchanges.session import AdapterSession
 
@@ -136,6 +145,21 @@ _ID_USED = "client order id was already used"
 _ID_ABSENT = "client order id was already used and the order was never found"
 # Cold-cache placement: meta 20 + userAbstraction 20 + exchange action 1.
 _PLACE_ORDER_WEIGHT = 1 + info_weight("meta") + info_weight("userAbstraction")
+# Cold-cache cancel: meta 20 + action 1 + lookup userAbstraction 20 + orderStatus 2.
+_CANCEL_ORDER_WEIGHT = (
+    1 + info_weight("meta") + info_weight("userAbstraction") + info_weight("orderStatus")
+)
+_VALIDATE_WEIGHT = info_weight("userAbstraction") + info_weight("extraAgents")
+_TERMINAL = frozenset(
+    {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
+)
+_OPENISH = frozenset({OrderStatus.OPEN, OrderStatus.PARTIALLY_FILLED})
+_AGENT_MISSING = "hyperliquid agent key is not approved"
+_AGENT_EXPIRED = "hyperliquid agent key is expired"
+_AGENT_BAD = "hyperliquid agent key is invalid"
+_AGENT_OK = "hyperliquid agent key is approved"
+_DAY_SECONDS = 86_400
+_WARN_DAYS = 14
 
 
 class InfoClient(Protocol):
@@ -215,7 +239,6 @@ class HyperliquidAdapter(ExchangeAdapter):
         self._nonces = nonce_manager
         self._skew = skew_guard
         self._trading = all(present)
-        # Placement code must bypass this cache.
         self._unified_until: datetime | None = None
         self._by_coin: dict[str, Instrument] = {}
         self._by_perp: dict[str, HyperliquidPerpetual] = {}
@@ -225,6 +248,7 @@ class HyperliquidAdapter(ExchangeAdapter):
         self._ledger = PlacementLedger()
         self._ledger_lock = asyncio.Lock()
         self._inflight: dict[tuple[str, str], asyncio.Task[ExchangeOrder]] = {}
+        self._cancel_tasks: set[asyncio.Task[ExchangeOrder]] = set()
 
     @property
     def exchange_code(self) -> str:
@@ -239,8 +263,49 @@ class HyperliquidAdapter(ExchangeAdapter):
         return self._rate_limits
 
     async def validate_credentials(self, session: AdapterSession) -> CredentialCheck:
+        """Check that the session agent is approved and unexpired.
+
+        An agent key cannot withdraw, so withdrawal_permission_detected is None.
+        Messages never include the agent address, the key, or a raw reply.
+        """
         self._session(session)
-        raise NotSupported("validate_credentials")
+        if not self._trading:
+            raise NotSupported("validate_credentials")
+        failed = self._credential_result(False, _AGENT_BAD)
+        secret = session.secrets.get(AGENT_SECRET_NAME)
+        if not isinstance(secret, SecretStr):
+            return failed
+        try:
+            agent_address = _agent_address(secret)
+        except ValidationFailed:
+            return failed
+        try:
+            await self._require_unified_account()
+        except ValidationFailed as exc:
+            if exc.message == _ACCOUNT_MODE_MESSAGE:
+                return self._credential_result(False, _ACCOUNT_MODE_MESSAGE)
+            raise
+        agents = self._parse(
+            "extraAgents",
+            parse_extra_agents,
+            await self._post("extraAgents", user=self._master_address),
+        )
+        match = next(
+            (item for item in agents if item.address.lower() == agent_address.lower()),
+            None,
+        )
+        if match is None:
+            return self._credential_result(False, _AGENT_MISSING)
+        seconds = agent_seconds_left(match, self._clock())
+        if seconds <= 0:
+            return self._credential_result(False, _AGENT_EXPIRED)
+        days = seconds // _DAY_SECONDS
+        if days < _WARN_DAYS:
+            return self._credential_result(
+                True,
+                f"hyperliquid agent key expires in {days} days; renew it",
+            )
+        return self._credential_result(True, _AGENT_OK)
 
     async def ping(self, session: AdapterSession) -> None:
         self._session(session)
@@ -517,8 +582,28 @@ class HyperliquidAdapter(ExchangeAdapter):
         instrument: Instrument,
         client_order_id: str,
     ) -> ExchangeOrder:
+        """Cancel one order by client id. Never retries. The adapter keeps no cancel ledger.
+
+        After a cancel has been sent, an unclear result is always UnknownOutcome
+        and repeating the cancel is safe.
+        """
         self._session(session)
-        raise NotSupported("cancel_order")
+        if not self._trading:
+            raise NotSupported("cancel_order")
+        if instrument.exchange_code != self.exchange_code:
+            raise ValidationFailed("instrument is not a hyperliquid instrument")
+        cloid = _cloid_of(client_order_id)
+        secret = _agent_secret(session)
+        async with self._ledger_lock:
+            entry = self._ledger.get(session.account_ref, client_order_id)
+            if entry is not None and entry.state in {LedgerState.SENDING, LedgerState.UNRESOLVED}:
+                raise UnknownOutcome(_UNKNOWN, entry.conclusive_after_ms)
+        task = asyncio.create_task(
+            self._cancel_send(session, instrument, client_order_id, cloid, secret)
+        )
+        self._cancel_tasks.add(task)
+        task.add_done_callback(self._forget_cancel)
+        return await asyncio.shield(task)
 
     async def cancel_all(
         self,
@@ -668,19 +753,153 @@ class HyperliquidAdapter(ExchangeAdapter):
         return await asyncio.shield(task)
 
     async def _tradable_perpetual(self, intent: OrderIntent) -> HyperliquidPerpetual:
-        if not self._by_perp:
-            await self._load_universe()
-        perpetual = self._by_perp.get(intent.instrument.venue_symbol)
-        if perpetual is None:
-            await self._load_universe()
-            perpetual = self._by_perp.get(intent.instrument.venue_symbol)
-        if perpetual is None:
-            raise ValidationFailed("hyperliquid instrument is unknown")
-        if perpetual.instrument.canonical_symbol != intent.instrument.canonical_symbol:
-            raise ValidationFailed("hyperliquid instrument is unknown")
+        perpetual = await self._universe_perpetual(intent.instrument)
         if not perpetual.instrument.api_tradable:
             raise ValidationFailed("hyperliquid instrument is not tradable")
         return perpetual
+
+    async def _universe_perpetual(self, instrument: Instrument) -> HyperliquidPerpetual:
+        loaded_now = False
+        if not self._by_perp:
+            await self._load_universe()
+            loaded_now = True
+        perpetual = self._by_perp.get(instrument.venue_symbol)
+        if perpetual is None and not loaded_now:
+            await self._load_universe()
+            perpetual = self._by_perp.get(instrument.venue_symbol)
+        if perpetual is None:
+            raise ValidationFailed("hyperliquid instrument is unknown")
+        if perpetual.instrument.canonical_symbol != instrument.canonical_symbol:
+            raise ValidationFailed("hyperliquid instrument is unknown")
+        return perpetual
+
+    def _forget_cancel(self, task: asyncio.Task[ExchangeOrder]) -> None:
+        self._cancel_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    def _credential_result(self, ok: bool, message: str) -> CredentialCheck:
+        return CredentialCheck(
+            ok=ok,
+            withdrawal_permission_detected=None,
+            permissions=["trade"],
+            external_account_ref=self._master_address,
+            message=message,
+        )
+
+    async def _cancel_send(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        client_order_id: str,
+        cloid: str,
+        secret: SecretStr,
+    ) -> ExchangeOrder:
+        if self._skew is None or self._exchange is None or self._nonces is None:
+            raise ValidationFailed("hyperliquid trading dependencies must be supplied together")
+        perpetual = await self._universe_perpetual(instrument)
+        await self._skew.ensure_within_limit()
+        expires_after = self._ms_now() + _EXPIRES_AFTER_MS
+        nonce = self._nonces.next(_agent_address(secret))
+        action = cancel_by_cloid_action(
+            [{"asset_index": perpetual.asset_index, "client_id": cloid}]
+        )
+        signature = sign_l1_action(
+            secret,
+            action,
+            nonce,
+            self._network,
+            expires_after=expires_after,
+        )
+        sent = True
+        try:
+            raw = await self._exchange.post_action(action, nonce, signature, expires_after)
+        except asyncio.CancelledError:
+            raise
+        except ExchangeRejected:
+            raise
+        except RateLimited:
+            raise
+        except Exception:
+            if not sent:
+                raise
+            raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS) from None
+        try:
+            outcomes = parse_cancel_response(raw, 1)
+            outcome = outcomes[0]
+            if isinstance(outcome, Success):
+                found = await self._cancel_lookup(
+                    session, instrument, client_order_id, expires_after
+                )
+                if found is None or found.status not in _TERMINAL:
+                    raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS)
+                await self._refresh_placed_order(session, client_order_id, found)
+                return found
+            if isinstance(outcome, Error):
+                return await self._cancel_after_error(
+                    session,
+                    instrument,
+                    client_order_id,
+                    outcome.message,
+                    expires_after,
+                )
+            raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS)
+        except asyncio.CancelledError:
+            raise
+        except ExchangeRejected:
+            raise
+        except UnknownOutcome:
+            raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS) from None
+        except Exception:
+            raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS) from None
+
+    async def _cancel_lookup(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        client_order_id: str,
+        expires_after: int,
+    ) -> ExchangeOrder | None:
+        try:
+            return await self.get_order_by_client_id(session, instrument, client_order_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS) from None
+
+    async def _refresh_placed_order(
+        self,
+        session: AdapterSession,
+        client_order_id: str,
+        order: ExchangeOrder,
+    ) -> None:
+        async with self._ledger_lock:
+            entry = self._ledger.get(session.account_ref, client_order_id)
+            if entry is not None and entry.state is LedgerState.PLACED:
+                entry.order = order
+
+    async def _cancel_after_error(
+        self,
+        session: AdapterSession,
+        instrument: Instrument,
+        client_order_id: str,
+        venue_text: str,
+        expires_after: int,
+    ) -> ExchangeOrder:
+        found = await self._cancel_lookup(session, instrument, client_order_id, expires_after)
+        if found is None:
+            raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS)
+        if found.status in _TERMINAL:
+            await self._refresh_placed_order(session, client_order_id, found)
+            return found
+        if found.status in _OPENISH:
+            text = safe_exchange_text(venue_text)
+            raise ExchangeRejected(
+                text or "hyperliquid exchange request was rejected",
+                "hyperliquid",
+                text,
+            )
+        raise UnknownOutcome(_UNKNOWN, expires_after + _CONCLUSIVE_AFTER_MS)
 
     def _forget_send(self, key: tuple[str, str], task: asyncio.Task[ExchangeOrder]) -> None:
         current = self._inflight.get(key)
@@ -1209,8 +1428,8 @@ def _trading_capabilities() -> ExchangeCapabilities:
             "max_open_orders_per_account": None,
             "matrix_reviewed_on": "2026-12-18",
             "notes": (
-                "Testnet limit placement only. Market orders come later. "
-                "Cancel, leverage, TP/SL and close are not implemented yet. "
+                "Testnet limit placement and cancel by client id. "
+                "Market orders, leverage, TP/SL and close come later. "
                 "The $10 minimum is left to the exchange."
             ),
         }
@@ -1222,6 +1441,9 @@ def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
 
     place_order weight 41 is the cold-cache worst case: meta 20, userAbstraction
     20, and the exchange action 1. A warm cache skips the two info calls.
+    cancel_order weight 43 is the cold-cache worst case: meta 20, action 1,
+    then lookup userAbstraction 20 and orderStatus 2.
+    validate_credentials weight 40 is userAbstraction 20 plus extraAgents 20.
     """
     weights = {
         "ping": info_weight("allMids"),
@@ -1240,6 +1462,8 @@ def _rate_limits(*, trading: bool = False) -> RateLimitConfig:
             "orderStatus"
         )
         weights["place_order"] = _PLACE_ORDER_WEIGHT
+        weights["cancel_order"] = _CANCEL_ORDER_WEIGHT
+        weights["validate_credentials"] = _VALIDATE_WEIGHT
     return RateLimitConfig(
         policies=[
             RateLimitPolicy(

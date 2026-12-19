@@ -64,7 +64,7 @@ Interface:
 - Streams: public and private subscriptions with reconnect and gap recovery.
 - Meta: capabilities, rate-limit policy, error mapper.
 
-Error taxonomy: ValidationError, InsufficientMargin, RateLimited, AuthFailed, ExchangeRejected(code), UnknownOutcome, ExchangeDown, NotSupported. NotSupported means the adapter does not implement that operation. UnknownOutcome.conclusive_after_ms is the absolute local epoch time in milliseconds after which a lookup by client id is conclusive. The adapter sets it to the signed expiresAfter plus 10 seconds, and refuses to place when the local clock differs from the exchange clock by more than 2 seconds, so a plain comparison with the local clock is safe. Whether the exchange Date header is available for that clock check is VERIFY.
+Error taxonomy: ValidationError, InsufficientMargin, RateLimited, AuthFailed, ExchangeRejected(code), UnknownOutcome, ExchangeDown, NotSupported. NotSupported means the adapter does not implement that operation. UnknownOutcome.conclusive_after_ms is the absolute local epoch time in milliseconds after which a lookup by client id is conclusive. The adapter sets it to the signed expiresAfter plus 10 seconds, and refuses to place when the local clock differs from the exchange clock by more than 2 seconds, so a plain comparison with the local clock is safe. The exchange Date header clock source was CONFIRMED on testnet on 2026-12-18 by one live probe. Mainnet is still unverified.
 
 A read-only adapter declares `read_only` and raises NotSupported from every write method and from the private stream. The trading engine must never send orders to a read-only adapter. The engine does not exist yet; this is the rule it has to follow.
 
