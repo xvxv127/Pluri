@@ -5,7 +5,13 @@ from uuid import UUID
 
 import psycopg
 from psycopg import AsyncConnection
-from psycopg.errors import LockNotAvailable, QueryCanceled, UniqueViolation
+from psycopg.errors import (
+    DeadlockDetected,
+    LockNotAvailable,
+    QueryCanceled,
+    SerializationFailure,
+    UniqueViolation,
+)
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -17,6 +23,7 @@ from pluri_api.engine.models import Action, EngineEvent, Leg
 from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt
 from pluri_api.engine.repository import (
     EventConflict,
+    InjectedTestFailure,
     InvalidNewAction,
     LegIdConflict,
     NotFound,
@@ -129,7 +136,7 @@ class PostgresEngineRepository:
                 )
                 if self._fail_create_on_leg_index == index:
                     self._fail_create_on_leg_index = None
-                    raise RuntimeError("injected create failure")
+                    raise InjectedTestFailure("injected create failure")
             record = _action_record(row)
             return record, await self._load_action(conn, user_id, action.request_id), True
 
@@ -244,7 +251,7 @@ class PostgresEngineRepository:
             )
             if self._fail_apply_between_writes:
                 self._fail_apply_between_writes = False
-                raise RuntimeError("injected apply failure")
+                raise InjectedTestFailure("injected apply failure")
             await conn.execute(
                 """
                 INSERT INTO engine_events (
@@ -305,9 +312,16 @@ class PostgresEngineRepository:
                     return await work(conn)
         except TradingError:
             raise
-        except RuntimeError:
+        except InjectedTestFailure:
             raise
-        except (LockNotAvailable, QueryCanceled):
+        except (
+            LockNotAvailable,
+            QueryCanceled,
+            DeadlockDetected,
+            SerializationFailure,
+            psycopg.OperationalError,
+            psycopg.InterfaceError,
+        ):
             raise StorageBusy(_BUSY_MESSAGE) from None
         except UniqueViolation as exc:
             if getattr(exc.diag, "constraint_name", None) == "engine_legs_pkey":
@@ -315,6 +329,8 @@ class PostgresEngineRepository:
             raise StorageIntegrityError(_INTEGRITY_MESSAGE) from None
         except psycopg.Error:
             raise StorageIntegrityError(_INTEGRITY_MESSAGE) from None
+        except (ConnectionError, TimeoutError, OSError):
+            raise StorageBusy(_BUSY_MESSAGE) from None
         except Exception:
             raise StorageIntegrityError(_INTEGRITY_MESSAGE) from None
 

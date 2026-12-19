@@ -111,6 +111,8 @@ Postgres tables for this boundary are `engine_actions`, `engine_legs` and `engin
 
 The Postgres store runs each repository call in one transaction. `apply_event` locks the leg row, then writes the new leg and the event together. A returned SENDING leg is already committed, which is the write-ahead point before any adapter call. A crash after that commit is recovered by reading open SENDING or UNCLEAR attempts.
 
+A lock timeout, statement timeout, deadlock, serialization failure, or unreachable database raises StorageBusy, which the caller may retry. Integrity, check, trigger and data errors raise StorageIntegrityError. If StorageBusy is raised while a commit is in flight, that commit outcome is UNKNOWN. Retrying the same event is safe because an identical duplicate of the last sequence is a no-op that returns the stored leg. On StorageBusy during the write-ahead commit (AttemptStarted), never call the exchange; re-read the leg, and retry the same event.
+
 Submission flow:
 
 1. **Preview** (no side effects): rounded quantity per leg, margin check, fee and liquidation estimate, warnings; returns a preview token that expires in about 30 seconds.

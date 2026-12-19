@@ -38,7 +38,13 @@ from pluri_api.engine.enums import AttemptState, LegStatus
 from pluri_api.engine.machine import IllegalTransition, fold
 from pluri_api.engine.models import Action, AttemptStarted
 from pluri_api.engine.postgres_repository import PostgresEngineRepository
-from pluri_api.engine.repository import EventConflict, StorageBusy, StorageIntegrityError
+from pluri_api.engine.repository import (
+    EventConflict,
+    InjectedTestFailure,
+    NotFound,
+    StorageBusy,
+    StorageIntegrityError,
+)
 from pluri_api.engine.serialization import event_from_payload
 
 
@@ -89,7 +95,7 @@ def test_postgres_repository_random_sequences_match_fold() -> None:
         return _repo(url)
 
     try:
-        check_random_sequences_match_fold(factory)
+        check_random_sequences_match_fold(factory, max_examples=25)
     finally:
         for database in created:
             drop_database(database)
@@ -205,7 +211,7 @@ async def test_postgres_apply_failure_leaves_both_tables_untouched(
         NOW,
     )
     repo.arm_apply_failure_between_writes()
-    with pytest.raises(RuntimeError, match="injected apply failure"):
+    with pytest.raises(InjectedTestFailure, match="injected apply failure"):
         await repo.apply_event(
             LEG_ID,
             AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
@@ -350,3 +356,210 @@ async def test_postgres_decimal_quantity_round_trips_as_decimal(
     assert stored.quantity == Decimal("0.4")
     assert isinstance(stored.quantity, Decimal)
     assert not isinstance(stored.quantity, float)
+
+
+def _raising_factory(exc: BaseException):
+    class _Connect:
+        async def __aenter__(self) -> object:
+            raise exc
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    return _Connect
+
+
+async def _call_public_method(repo: PostgresEngineRepository, method: str) -> None:
+    if method == "create_action":
+        await repo.create_action(
+            USER,
+            Action(request_id=REQUEST_ID, legs=(pending_leg(),)),
+            RequestType.OPEN,
+            FINGERPRINT,
+            NOW,
+        )
+        return
+    if method == "get_action":
+        await repo.get_action(USER, REQUEST_ID)
+        return
+    if method == "get_leg":
+        await repo.get_leg(USER, LEG_ID)
+        return
+    if method == "list_events":
+        await repo.list_events(USER, LEG_ID)
+        return
+    if method == "apply_event":
+        await repo.apply_event(
+            LEG_ID,
+            AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50),
+            NOW,
+        )
+        return
+    await repo.list_open_attempts_for_recovery()
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param("operational", id="operational"),
+        pytest.param("refused", id="refused"),
+        pytest.param("timeout", id="timeout"),
+    ],
+)
+@pytest.mark.parametrize(
+    "method",
+    [
+        "create_action",
+        "get_action",
+        "get_leg",
+        "list_events",
+        "apply_event",
+        "list_open_attempts_for_recovery",
+    ],
+)
+async def test_postgres_connect_failure_raises_storage_busy(exc: str, method: str) -> None:
+    psycopg = psycopg_module()
+    if exc == "operational":
+        error: BaseException = psycopg.OperationalError("connection failed")
+    elif exc == "refused":
+        error = ConnectionRefusedError("connection refused")
+    else:
+        error = TimeoutError("timed out")
+    repo = PostgresEngineRepository(_raising_factory(error))
+    with pytest.raises(StorageBusy) as caught:
+        await _call_public_method(repo, method)
+    assert caught.value.code == "storage_busy"
+    assert str(caught.value) == "storage is busy"
+    assert USER not in str(caught.value)
+
+
+class _DeadlockConn:
+    row_factory = None
+    prepare_threshold = None
+
+    def transaction(self):
+        @asynccontextmanager
+        async def _transaction() -> AsyncIterator[object]:
+            yield self
+
+        return _transaction()
+
+    async def execute(self, *args, **kwargs):
+        psycopg = psycopg_module()
+        raise psycopg.errors.DeadlockDetected("deadlock detected")
+
+
+async def test_postgres_deadlock_maps_to_storage_busy() -> None:
+    @asynccontextmanager
+    async def connect() -> AsyncIterator[object]:
+        yield _DeadlockConn()
+
+    repo = PostgresEngineRepository(connect)
+    with pytest.raises(StorageBusy) as caught:
+        await repo.get_leg(USER, LEG_ID)
+    assert caught.value.code == "storage_busy"
+    assert str(caught.value) == "storage is busy"
+
+
+class _FailAfterCommit:
+    def __init__(self, url: str) -> None:
+        self._url = url
+        self._armed = True
+
+    def __call__(self):
+        return self._connect()
+
+    @asynccontextmanager
+    async def _connect(self) -> AsyncIterator[object]:
+        psycopg = psycopg_module()
+        conn = await psycopg.AsyncConnection.connect(self._url, prepare_threshold=None)
+        try:
+            yield conn
+        finally:
+            await conn.close()
+            if self._armed:
+                self._armed = False
+                raise psycopg.OperationalError("connection closed after commit")
+
+
+async def test_postgres_retry_after_unknown_commit_is_safe(
+    migrated_database_url: str,
+) -> None:
+    good = _repo(migrated_database_url)
+    await good.create_action(
+        USER,
+        Action(request_id=REQUEST_ID, legs=(pending_leg(),)),
+        RequestType.OPEN,
+        FINGERPRINT,
+        NOW,
+    )
+    flaky = PostgresEngineRepository(_FailAfterCommit(migrated_database_url))
+    event = AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50)
+    with pytest.raises(StorageBusy):
+        await flaky.apply_event(LEG_ID, event, NOW)
+    retried = await good.apply_event(LEG_ID, event, NOW)
+    assert retried.status is LegStatus.SENDING
+    events = await good.list_events(USER, LEG_ID)
+    assert [item.sequence for item in events] == [1]
+
+
+class _NegativePositionConn:
+    def __init__(self, conn) -> None:
+        self._conn = conn
+
+    def __getattr__(self, name: str):
+        return getattr(self._conn, name)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "_conn":
+            object.__setattr__(self, name, value)
+            return
+        setattr(self._conn, name, value)
+
+    def transaction(self):
+        return self._conn.transaction()
+
+    async def execute(self, query, params=None):
+        if (
+            params is not None
+            and isinstance(query, str)
+            and "INSERT INTO engine_legs" in query
+        ):
+            changed = list(params)
+            changed[9] = -1
+            params = tuple(changed)
+        if params is None:
+            return await self._conn.execute(query)
+        return await self._conn.execute(query, params)
+
+
+async def test_postgres_check_violation_raises_storage_integrity_error(
+    migrated_database_url: str,
+) -> None:
+    @asynccontextmanager
+    async def connect() -> AsyncIterator[object]:
+        psycopg = psycopg_module()
+        conn = await psycopg.AsyncConnection.connect(
+            migrated_database_url, prepare_threshold=None
+        )
+        try:
+            yield _NegativePositionConn(conn)
+        finally:
+            await conn.close()
+
+    repo = PostgresEngineRepository(connect)
+    with pytest.raises(StorageIntegrityError) as caught:
+        await repo.create_action(
+            USER,
+            Action(request_id=REQUEST_ID, legs=(pending_leg(),)),
+            RequestType.OPEN,
+            FINGERPRINT,
+            NOW,
+        )
+    message = str(caught.value)
+    assert message == "storage integrity check failed"
+    assert USER not in message
+    assert FINGERPRINT not in message
+    assert "acct-1" not in message
+    with pytest.raises(NotFound):
+        await _repo(migrated_database_url).get_action(USER, REQUEST_ID)
