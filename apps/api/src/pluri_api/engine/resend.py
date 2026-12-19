@@ -17,6 +17,9 @@ If the claim does not start after ResendRequested is committed
 repeating the lookups of all previous attempts and the fresh preflight.
 E5/scheduler must provide a retry path that does both, or an operator must
 review. Not built yet.
+
+Only OPEN actions may be re-sent. A failed CLOSE is never re-sent. The user
+sends a new close action with a fresh position snapshot (to be built).
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from pluri_api.domain.enums import RequestType
 from pluri_api.domain.ids import derive_client_order_id
 from pluri_api.domain.models import ExchangeOrder, Instrument
 from pluri_api.engine.enums import AttemptState, LegStatus
@@ -117,6 +121,7 @@ class ResendCode(StrEnum):
     RESENT_NOT_STARTED = "RESENT_NOT_STARTED"
     RESENT_OUTCOME_NOT_RECORDED = "RESENT_OUTCOME_NOT_RECORDED"
     RESENT_CLAIMED_BY_OTHER = "RESENT_CLAIMED_BY_OTHER"
+    KIND_NOT_SUPPORTED = "KIND_NOT_SUPPORTED"
 
 
 @dataclass(frozen=True)
@@ -138,6 +143,7 @@ _EXECUTOR_CODES = {
     ResultCode.SKIPPED_NOT_PENDING: ResendCode.ALREADY_IN_PROGRESS,
     ResultCode.INTENT_MISMATCH: ResendCode.WRITE_FAILED,
     ResultCode.UNEXPECTED_ERROR: ResendCode.RESENT_NOT_STARTED,
+    ResultCode.KIND_NOT_SUPPORTED: ResendCode.KIND_NOT_SUPPORTED,
 }
 
 
@@ -165,6 +171,9 @@ class ResendService:
     async def resend(self, user_id: str, leg_id: UUID) -> ResendResult:
         """Re-send one owned failed leg. Another user's leg raises NotFound."""
         leg = await self._repo.get_leg(user_id, leg_id)
+        kind_block = await self._refuse_unless_open(user_id, leg)
+        if kind_block is not None:
+            return kind_block
         blocked = self._eligibility(leg)
         if blocked is not None:
             return self._done(leg, blocked)
@@ -203,6 +212,17 @@ class ResendService:
         if write_code is not None:
             return self._done(stored, write_code)
         return await self._send(user_id, stored, spec)
+
+    async def _refuse_unless_open(self, user_id: str, leg: Leg) -> ResendResult | None:
+        """Fail closed unless the stored action is OPEN. No lookup, session or write."""
+        try:
+            record, _action = await self._repo.get_action(user_id, leg.request_id)
+        except (NotFound, StorageBusy, StorageIntegrityError) as exc:
+            logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
+            return self._done(leg, ResendCode.WRITE_FAILED, type(exc).__name__)
+        if record.kind is not RequestType.OPEN:
+            return self._done(leg, ResendCode.KIND_NOT_SUPPORTED)
+        return None
 
     def _eligibility(self, leg: Leg) -> ResendCode | None:
         if leg.status not in RESENDABLE_STATUSES:

@@ -9,7 +9,7 @@ from decimal import Decimal
 from enum import StrEnum
 from uuid import UUID
 
-from pluri_api.domain.enums import OrderStatus
+from pluri_api.domain.enums import OrderStatus, RequestType
 from pluri_api.domain.errors import RateLimited
 from pluri_api.domain.models import ExchangeOrder, Instrument
 from pluri_api.engine.enums import LegStatus
@@ -63,6 +63,7 @@ class TrackingResult(StrEnum):
     COOLDOWN = "COOLDOWN"
     SKIPPED_NO_SPEC = "SKIPPED_NO_SPEC"
     UNEXPECTED_ERROR = "UNEXPECTED_ERROR"
+    KIND_NOT_SUPPORTED = "KIND_NOT_SUPPORTED"
 
 
 @dataclass(frozen=True)
@@ -118,11 +119,30 @@ class FillTracker:
         for item in listed:
             self._first_seen_ms.setdefault(item.leg.leg_id, now)
 
+        kind_cache: dict[tuple[str, UUID], RequestType | BaseException] = {}
+        blocked: dict[UUID, TrackingItem] = {}
+        open_items: list[TrackedLeg] = []
+        for item in listed:
+            kind_or_error = await self._cached_kind(item.user_id, item.request_id, kind_cache)
+            if isinstance(kind_or_error, BaseException):
+                blocked[item.leg.leg_id] = self._done(
+                    item.leg,
+                    TrackingResult.LOOKUP_FAILED,
+                    type(kind_or_error).__name__,
+                )
+                continue
+            if kind_or_error is not RequestType.OPEN:
+                blocked[item.leg.leg_id] = self._done(
+                    item.leg, TrackingResult.KIND_NOT_SUPPORTED
+                )
+                continue
+            open_items.append(item)
+
         cooling: list[TrackedLeg] = []
         skipped: list[TrackedLeg] = []
         eligible: list[TrackedLeg] = []
         min_interval_ms = int(self._config.min_interval_s * 1000)
-        for item in listed:
+        for item in open_items:
             until = self._cooldown_until_ms.get(item.leg.leg_id)
             if until is not None and now < until:
                 cooling.append(item)
@@ -137,7 +157,7 @@ class FillTracker:
         selected = eligible[:limit]
         deferred = eligible[limit:]
 
-        reports: dict[UUID, TrackingItem] = {}
+        reports: dict[UUID, TrackingItem] = dict(blocked)
         for item in cooling:
             reports[item.leg.leg_id] = self._done(item.leg, TrackingResult.COOLDOWN)
         for item in skipped:
@@ -171,6 +191,7 @@ class FillTracker:
         ordered_ids = [item.leg.leg_id for item in cooling]
         ordered_ids.extend(item.leg.leg_id for item in skipped)
         ordered_ids.extend(item.leg.leg_id for item in eligible)
+        ordered_ids.extend(blocked)
         stale = tuple(
             item.leg.leg_id
             for item in listed
@@ -191,7 +212,27 @@ class FillTracker:
         tried = self._last_polled_ms.get(item.leg.leg_id, 0)
         return (tried, str(item.leg.leg_id))
 
+    async def _cached_kind(
+        self,
+        user_id: str,
+        request_id: UUID,
+        cache: dict[tuple[str, UUID], RequestType | BaseException],
+    ) -> RequestType | BaseException:
+        key = (user_id, request_id)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            record, _action = await self._repo.get_action(user_id, request_id)
+        except (NotFound, StorageBusy, StorageIntegrityError) as exc:
+            cache[key] = exc
+            return exc
+        cache[key] = record.kind
+        return record.kind
+
     def _remember_result(self, leg_id: UUID, result: TrackingResult) -> None:
+        if result is TrackingResult.KIND_NOT_SUPPORTED:
+            return
         if result is TrackingResult.FOUND_UNMAPPED:
             self._cooldown_until_ms[leg_id] = (
                 self._clock.now_ms() + self._config.unmapped_cooldown_s * 1000

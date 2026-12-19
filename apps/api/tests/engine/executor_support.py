@@ -305,6 +305,7 @@ async def store_action(
     request_id: UUID,
     legs: tuple[Leg, ...],
     user_id: str = USER,
+    kind: RequestType = RequestType.OPEN,
 ) -> None:
     specs = {
         leg.leg_id: OrderSpec.from_intent(
@@ -315,7 +316,7 @@ async def store_action(
     await repo.create_action(
         user_id,
         Action(request_id=request_id, legs=legs),
-        RequestType.OPEN,
+        kind,
         FINGERPRINT,
         NOW,
         specs,
