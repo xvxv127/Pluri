@@ -61,6 +61,21 @@ Still unknown (VERIFY):
 - The real rate-limit weight of activeAssetData. The adapter assumes 20.
 - Mainnet behaviour of the leverage read, the updateLeverage send, and the stage 5 round trip.
 
+## cancel_all (2026-12-19, testnet)
+
+These are real live testnet results from the same day. They are not simulated.
+
+Run A, stage 6 with no website order: two Pluri BTC limit orders were placed, and the open order count after placement was 2. cancel_all returned CANCELLED 2, REJECTED 0, UNKNOWN 0, NOT_SENT 0, and local_unresolved false. The cancel-by-order-id reply was accepted by the parser. An independent read showed zero open orders. A second cancel_all on the empty account returned zero items. There is no send counter live, so "sent nothing" is inferred. The stage ended PASS.
+
+Run B, stage 6 with --include-website-order: one order was placed by hand on the testnet website, plus two Pluri orders, for three open orders. One cancel_all cancelled all three (CANCELLED 3, others 0). Exactly one item had client_order_id None. Zero open orders remained afterwards. The stage ended PASS.
+
+Still unknown (VERIFY):
+- The exchange error texts for a failed cancel by order id.
+- The real maximum cancel batch length. We use 50.
+- The real rate-limit weight of the cancel action for large batches, and of frontendOpenOrders.
+- Behaviour when the account has a spot or other non-perpetual open order. get_open_orders, and therefore cancel_all, refuse before sending.
+- All mainnet behaviour.
+
 ## Not confirmed by this run
 
 - Mainnet behaviour of any stage.
