@@ -9,6 +9,10 @@ and then discarded.
 
 SIMULATED auth and margin rejections use texts copied from the live testnet
 run of 2026-12-19. They are stand-ins, not recorded exchange replies.
+
+SIMULATED activeAssetData uses a third-party shape and is VERIFY. Distinctive
+list and mark numbers exist only so tests can prove those values are never
+printed. They are not live venue data.
 """
 
 from __future__ import annotations
@@ -52,6 +56,15 @@ _AUTH_FAIL_ADDRESS = "0x" + ("11" * 20)
 _AUTH_FAIL = f"User or API Wallet {_AUTH_FAIL_ADDRESS} does not exist."
 _MARGIN = "Insufficient margin to place order. asset={asset}"
 _MARGIN_MULT = Decimal("40")
+# SIMULATED activeAssetData. Shape from third-party docs. VERIFY.
+# Distinctive maxTradeSzs, availableToTrade and markPx values are stand-ins.
+_ACTIVE_ASSET_DATA = {
+    "leverage": {"type": "cross", "value": 20},
+    "maxTradeSzs": ["87654321", "87654322"],
+    "availableToTrade": ["76543210", "76543211"],
+    "markPx": "65432109",
+}
+_SIM_LEVERAGE = {"type": "cross", "value": 20}
 _TWO_DAYS_MS = 2 * 86_400_000
 _ONE_DAY_MS = 86_400_000
 _NONCE_SET = 100
@@ -292,6 +305,8 @@ class SimVenue:
             return []
         if request_type == "orderStatus":
             return self._order_status(params.get("oid"))
+        if request_type == "activeAssetData":
+            return _clone(_ACTIVE_ASSET_DATA)
         raise ExchangeDown(_CONNECT_MESSAGE)
 
     async def post_action(
@@ -724,6 +739,8 @@ class SimVenue:
             position["entryPx"] = format_wire_decimal(entry)
             position["positionValue"] = format_wire_decimal(abs(size) * mid)
             position["unrealizedPnl"] = format_wire_decimal((mid - entry) * size)
+            if not isinstance(position.get("leverage"), dict):
+                position["leverage"] = dict(_SIM_LEVERAGE)
             positions.append(row)
         payload["assetPositions"] = positions
         payload["time"] = self.now()

@@ -501,6 +501,57 @@ async def test_unexpected_runtime_error_in_stage1_and_stage2_hides_secrets() -> 
 
 
 @pytest.mark.asyncio
+async def test_stage1_leverage_probe_prints_keys_type_and_value_not_hidden_numbers() -> None:
+    assert SIMULATED is True
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "1")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 0, text
+    assert "activeAssetData BTC keys" in block
+    assert "availableToTrade,leverage,markPx,maxTradeSzs" in block
+    assert "activeAssetData BTC leverage type cross" in block
+    assert "activeAssetData BTC leverage value 20" in block
+    assert "activeAssetData ETH keys" in block
+    assert "activeAssetData ETH leverage type cross" in block
+    assert "activeAssetData ETH leverage value 20" in block
+    assert "87654321" not in text
+    assert "87654322" not in text
+    assert "76543210" not in text
+    assert "76543211" not in text
+    assert "65432109" not in text
+    assert venue.action_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_stage1_active_asset_data_failure_does_not_stop_other_checks() -> None:
+    module = _script()
+    clock = _Clock()
+    venue = SimVenue(clock, agent_address=_AGENT)
+    venue.info_fail("activeAssetData", after=0)
+    runtime = await _simulated_runtime(module, venue, clock)
+    try:
+        code, text = await _run_simulated(module, runtime, "1")
+    finally:
+        await runtime.close()
+    block = _paste_block(text)
+    assert code == 1
+    assert "FAIL activeAssetData BTC ExchangeDown" in block
+    assert "FAIL activeAssetData ETH ExchangeDown" in block
+    assert "hyperliquid exchange is unavailable" not in text
+    assert "PASS clock probe offset_ms" in block
+    assert "PASS validate_credentials ok" in block
+    assert "PASS account mode unified" in block
+    assert "STAGE FAIL" in block
+    assert venue.action_calls == 0
+
+
+@pytest.mark.asyncio
 async def test_simulated_stage_output_contains_no_secrets_or_venue_ids() -> None:
     module = _script()
     clock = _Clock()
