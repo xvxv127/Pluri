@@ -10,9 +10,10 @@ and then discarded.
 SIMULATED auth and margin rejections use texts copied from the live testnet
 run of 2026-12-19. They are stand-ins, not recorded exchange replies.
 
-SIMULATED activeAssetData uses a third-party shape and is VERIFY. Distinctive
-list and mark numbers exist only so tests can prove those values are never
-printed. They are not live venue data.
+SIMULATED activeAssetData uses the key names observed live on testnet on
+2026-12-19. Distinctive list and mark numbers exist only so tests can prove
+those values are never printed. They are not live venue data. Default leverage
+is cross 20, as observed live.
 """
 
 from __future__ import annotations
@@ -56,15 +57,14 @@ _AUTH_FAIL_ADDRESS = "0x" + ("11" * 20)
 _AUTH_FAIL = f"User or API Wallet {_AUTH_FAIL_ADDRESS} does not exist."
 _MARGIN = "Insufficient margin to place order. asset={asset}"
 _MARGIN_MULT = Decimal("40")
-# SIMULATED activeAssetData. Shape from third-party docs. VERIFY.
+# SIMULATED activeAssetData. Key names observed live on testnet 2026-12-19.
 # Distinctive maxTradeSzs, availableToTrade and markPx values are stand-ins.
-_ACTIVE_ASSET_DATA = {
-    "leverage": {"type": "cross", "value": 20},
-    "maxTradeSzs": ["87654321", "87654322"],
-    "availableToTrade": ["76543210", "76543211"],
-    "markPx": "65432109",
-}
+_ACTIVE_TRADE_SIZES = ["87654321", "87654322"]
+_ACTIVE_AVAILABLE = ["76543210", "76543211"]
+_ACTIVE_MARK = "65432109"
 _SIM_LEVERAGE = {"type": "cross", "value": 20}
+# VERIFY: the live updateLeverage rejection text is unknown. This is a placeholder.
+_LEVERAGE_ABOVE_MAX = "SIMULATED leverage is above the coin maximum. VERIFY"
 _TWO_DAYS_MS = 2 * 86_400_000
 _ONE_DAY_MS = 86_400_000
 _NONCE_SET = 100
@@ -211,6 +211,8 @@ class SimVenue:
     _partial_fraction: Decimal | None = None
     _delay: bool = False
     _delays_released: bool = False
+    _leverage: dict[str, dict[str, object]] = field(default_factory=dict)
+    _max_leverage: dict[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         recorded = load_json("testnet/all_mids.json")
@@ -222,7 +224,17 @@ class SimVenue:
             raise ValidationFailed("recorded meta fixture is not an object")
         for item in parse_universe(meta):
             self._coins[item.asset_index] = item.instrument.venue_symbol
+            self._max_leverage[item.instrument.venue_symbol] = item.instrument.max_leverage
         self.delay_release.set()
+
+    def coin_leverage(self, coin: str) -> dict[str, object]:
+        current = self._leverage.get(coin)
+        if current is None:
+            return dict(_SIM_LEVERAGE)
+        return dict(current)
+
+    def set_coin_leverage(self, coin: str, kind: str, value: int) -> None:
+        self._leverage[coin] = {"type": kind, "value": value}
 
     def now(self) -> int:
         now = self.clock()
@@ -306,7 +318,7 @@ class SimVenue:
         if request_type == "orderStatus":
             return self._order_status(params.get("oid"))
         if request_type == "activeAssetData":
-            return _clone(_ACTIVE_ASSET_DATA)
+            return self._active_asset_data(params)
         raise ExchangeDown(_CONNECT_MESSAGE)
 
     async def post_action(
@@ -388,6 +400,8 @@ class SimVenue:
             return self._place(action, fault)
         if kind == "cancelByCloid":
             return self._cancel(action)
+        if kind == "updateLeverage":
+            return self._update_leverage(action)
         raise ExchangeRejected("exchange action is invalid", "hyperliquid", "err")
 
     def _place(self, action: dict[str, object], fault: _Fault | None) -> dict[str, object]:
@@ -475,6 +489,43 @@ class SimVenue:
                 return Decimal("0")
             return available if available < size else size
         return size
+
+    def _active_asset_data(self, params: dict[str, object]) -> dict[str, object]:
+        coin = params.get("coin")
+        user = params.get("user")
+        if not isinstance(coin, str) or coin == "":
+            raise ExchangeDown(_CONNECT_MESSAGE)
+        return {
+            "availableToTrade": list(_ACTIVE_AVAILABLE),
+            "coin": coin,
+            "leverage": self.coin_leverage(coin),
+            "markPx": _ACTIVE_MARK,
+            "maxTradeSzs": list(_ACTIVE_TRADE_SIZES),
+            "user": user if isinstance(user, str) else "",
+        }
+
+    def _update_leverage(self, action: dict[str, object]) -> dict[str, object]:
+        asset = action.get("asset")
+        leverage = action.get("leverage")
+        is_cross = action.get("isCross")
+        if (
+            isinstance(asset, bool)
+            or not isinstance(asset, int)
+            or asset not in self._coins
+            or isinstance(leverage, bool)
+            or not isinstance(leverage, int)
+            or not isinstance(is_cross, bool)
+        ):
+            raise ExchangeRejected("exchange action is invalid", "hyperliquid", "err")
+        coin = self._coins[asset]
+        maximum = self._max_leverage.get(coin)
+        if maximum is None or leverage < 1 or leverage > maximum:
+            raise ExchangeRejected(_LEVERAGE_ABOVE_MAX, "hyperliquid", "err")
+        self._leverage[coin] = {
+            "type": "cross" if is_cross else "isolated",
+            "value": leverage,
+        }
+        return {"status": "ok", "response": {"type": "default"}}
 
     def _cancel(self, action: dict[str, object]) -> dict[str, object]:
         cancels = action.get("cancels")
@@ -739,8 +790,7 @@ class SimVenue:
             position["entryPx"] = format_wire_decimal(entry)
             position["positionValue"] = format_wire_decimal(abs(size) * mid)
             position["unrealizedPnl"] = format_wire_decimal((mid - entry) * size)
-            if not isinstance(position.get("leverage"), dict):
-                position["leverage"] = dict(_SIM_LEVERAGE)
+            position["leverage"] = self.coin_leverage(coin)
             positions.append(row)
         payload["assetPositions"] = positions
         payload["time"] = self.now()

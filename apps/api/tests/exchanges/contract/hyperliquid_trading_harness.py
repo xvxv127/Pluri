@@ -188,6 +188,11 @@ class HyperliquidTradingHarness:
         self._adapter: HyperliquidAdapter | None = None
         self._injector = HyperliquidTradingFaultInjector(self)
         self._instruments = self._load_instruments()
+        # Contract intents request the instrument maximum. Seed that so the
+        # venue leverage check can pass. A fresh SimVenue still defaults to 20.
+        for item in self._instruments:
+            if item.venue_symbol == "BTC":
+                self.venue.set_coin_leverage("BTC", "cross", item.max_leverage)
 
     @property
     def name(self) -> str:

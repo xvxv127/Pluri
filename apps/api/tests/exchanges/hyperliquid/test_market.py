@@ -439,8 +439,12 @@ async def test_market_reject_is_exchange_rejected() -> None:
 
 def test_place_order_weight_includes_all_mids() -> None:
     adapter, *_rest = _trading()
-    expected = 1 + info_weight("meta") + info_weight("userAbstraction") + info_weight("allMids")
-    assert expected == 43
+    without_leverage = (
+        1 + info_weight("meta") + info_weight("userAbstraction") + info_weight("allMids")
+    )
+    expected = without_leverage + info_weight("activeAssetData")
+    assert without_leverage == 43
+    assert expected == 63
     assert adapter.rate_limits.default_request_weights["place_order"] == expected
     assert adapter.capabilities.market_order_style.value == "IOC_LIMIT_WITH_SLIPPAGE"
     assert Account.from_key(_KEY).address

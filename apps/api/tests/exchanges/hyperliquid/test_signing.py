@@ -23,6 +23,7 @@ from pluri_api.exchanges.hyperliquid.signing import (
     order_action,
     order_wire,
     sign_l1_action,
+    update_leverage_action,
 )
 
 _VECTORS = Path(__file__).resolve().parents[2] / "fixtures" / "hyperliquid" / "signing_vectors.json"
@@ -81,6 +82,12 @@ def _build_action(inputs: dict[str, object]) -> dict[str, object]:
         cancels = inputs["cancels"]
         assert isinstance(cancels, list)
         return cancel_by_cloid_action(cancels)
+    if kind == "update_leverage":
+        return update_leverage_action(
+            inputs["asset_index"],
+            inputs["is_cross"],
+            inputs["leverage"],
+        )
     raise AssertionError("unknown vector kind")
 
 
@@ -104,6 +111,36 @@ def test_cancel_action_msgpack_bytes_are_the_hand_written_bytes() -> None:
     nonce = 1
     preimage = _CANCEL_MSGPACK + nonce.to_bytes(8, "big") + b"\x00"
     assert action_hash(action, nonce) == keccak(preimage)
+
+
+def test_update_leverage_vector_matches_builder_hash_and_signature() -> None:
+    matches = [case for case in _cases() if case["inputs"]["kind"] == "update_leverage"]
+    assert len(matches) == 1
+    case = matches[0]
+    inputs = case["inputs"]
+    assert isinstance(inputs, dict)
+    asset_index = inputs["asset_index"]
+    is_cross = inputs["is_cross"]
+    leverage = inputs["leverage"]
+    assert isinstance(asset_index, int)
+    assert isinstance(is_cross, bool)
+    assert isinstance(leverage, int)
+    built = update_leverage_action(asset_index, is_cross, leverage)
+    assert list(built) == ["type", "asset", "isCross", "leverage"]
+    _same_action(built, case["action"])
+    digest = action_hash(built, case["nonce"], None, case["expires_after"])
+    assert digest.hex() == case["action_hash"]
+    signed = sign_l1_action(
+        _key(str(case["seed_label"])),
+        built,
+        case["nonce"],
+        HyperliquidNetwork.TESTNET,
+        None,
+        case["expires_after"],
+    )
+    assert signed["r"] == "0x" + str(case["r"])
+    assert signed["s"] == "0x" + str(case["s"])
+    assert signed["v"] == case["v"]
 
 
 def test_vectors_match_builders_hashes_and_signatures() -> None:

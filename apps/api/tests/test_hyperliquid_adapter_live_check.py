@@ -514,7 +514,7 @@ async def test_stage1_leverage_probe_prints_keys_type_and_value_not_hidden_numbe
     block = _paste_block(text)
     assert code == 0, text
     assert "activeAssetData BTC keys" in block
-    assert "availableToTrade,leverage,markPx,maxTradeSzs" in block
+    assert "availableToTrade,coin,leverage,markPx,maxTradeSzs,user" in block
     assert "activeAssetData BTC leverage type cross" in block
     assert "activeAssetData BTC leverage value 20" in block
     assert "activeAssetData ETH keys" in block

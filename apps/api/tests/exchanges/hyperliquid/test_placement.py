@@ -276,7 +276,7 @@ def test_trading_capabilities_include_limit_and_market() -> None:
     assert caps.tp_sl_style.value == "NONE"
     assert caps.supports_close_position is False
     assert caps.supports_cancel_all is False
-    assert caps.supports_set_leverage is False
+    assert caps.supports_set_leverage is True
     assert caps.supports_tp_sl is False
     assert caps.supports_private_stream is False
     assert str(caps.matrix_reviewed_on) == "2026-12-18"
@@ -769,6 +769,10 @@ def test_place_order_weight_matches_cold_cache_calls() -> None:
     from pluri_api.exchanges.hyperliquid.info_client import info_weight
 
     adapter, *_rest = _trading()
-    expected = 1 + info_weight("meta") + info_weight("userAbstraction") + info_weight("allMids")
-    assert expected == 43
+    without_leverage = (
+        1 + info_weight("meta") + info_weight("userAbstraction") + info_weight("allMids")
+    )
+    expected = without_leverage + info_weight("activeAssetData")
+    assert without_leverage == 43
+    assert expected == 63
     assert adapter.rate_limits.default_request_weights["place_order"] == expected

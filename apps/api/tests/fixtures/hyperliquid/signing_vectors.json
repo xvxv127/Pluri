@@ -9669,6 +9669,29 @@
       "r": "fd0bb542b970d7e0ff4a171f9e02041c54b818830359120be739e81c17fba07e",
       "s": "35e5bd6a988d21f68aa33c836d3d8f22d337f590b1fc558fd74d280f65a1df8",
       "v": 28
+    },
+    {
+      "seed_label": "throwaway-signing-seed-1",
+      "network": "testnet",
+      "nonce": 1700000000216,
+      "vault_address": null,
+      "expires_after": 1700000100216,
+      "inputs": {
+        "kind": "update_leverage",
+        "asset_index": 3,
+        "is_cross": true,
+        "leverage": 20
+      },
+      "action": {
+        "type": "updateLeverage",
+        "asset": 3,
+        "isCross": true,
+        "leverage": 20
+      },
+      "action_hash": "ee748bf795bfd0769031f4905eb21aacc3f1d1096e29bca383260abfdceb4cc6",
+      "r": "ce5bd92106e7ec3c22b8593c268642de0d6a3024377a9474ea71d55893097089",
+      "s": "110ae282caf192c6ac0bb3a162936f58505e52266959f71719ca6add469363eb",
+      "v": 27
     }
   ]
 }
