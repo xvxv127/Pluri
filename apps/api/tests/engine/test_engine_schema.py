@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
 
 import pytest
@@ -31,27 +33,59 @@ def _psycopg():
     return pytest.importorskip("psycopg")
 
 
+def _url_for_database(url: str, database: str) -> str:
+    parsed = urlparse(url)
+    return urlunparse(parsed._replace(path="/" + database))
+
+
 @pytest.fixture
 def db() -> Iterator[object]:
     psycopg = _psycopg()
-    schema = "engine_test_" + uuid4().hex
-    conn = psycopg.connect(_URL)
+    database = "engine_test_" + uuid4().hex
+    admin = psycopg.connect(_URL, autocommit=True)
+    conn = None
     try:
-        conn.execute(f'CREATE SCHEMA "{schema}"')
-        conn.execute(f'SET search_path TO "{schema}"')
+        admin.execute(f'CREATE DATABASE "{database}"')
+        conn = psycopg.connect(_url_for_database(_URL, database))
         conn.execute(_migration_sql())
         conn.commit()
         yield conn
     finally:
-        conn.rollback()
-        conn.execute("SET search_path TO public")
-        conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        conn.commit()
-        conn.close()
+        if conn is not None:
+            conn.close()
+        admin.execute(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)')
+        admin.close()
 
 
 def _ids() -> tuple[str, str, str]:
     return "user-1", str(uuid4()), str(uuid4())
+
+
+def _leg_payload(
+    user_request: tuple[str, str],
+    leg_id: str,
+    *,
+    status: str = "PENDING",
+    version: int = 0,
+    last_sequence: int = 0,
+    attempts: list[dict[str, str]] | None = None,
+    account_ref: str = "acct-1",
+    exchange_code: str = "hyperliquid",
+) -> str:
+    _user_id, request_id = user_request
+    payload = {
+        "request_id": request_id,
+        "leg_id": leg_id,
+        "account_ref": account_ref,
+        "exchange_code": exchange_code,
+        "quantity": "1",
+        "status": status,
+        "filled_quantity": "0",
+        "attempts": attempts or [],
+        "version": version,
+        "last_sequence": last_sequence,
+    }
+    return json.dumps(payload)
 
 
 def _insert_action(conn, user_id: str, request_id: str) -> None:
@@ -65,7 +99,27 @@ def _insert_action(conn, user_id: str, request_id: str) -> None:
     )
 
 
-def _insert_leg(conn, user_id: str, request_id: str, leg_id: str) -> None:
+def _insert_leg(
+    conn,
+    user_id: str,
+    request_id: str,
+    leg_id: str,
+    *,
+    status: str = "PENDING",
+    version: int = 0,
+    last_sequence: int = 0,
+    last_attempt_state: str | None = None,
+    leg: str | None = None,
+    initial_leg: str | None = None,
+) -> None:
+    payload = leg or _leg_payload(
+        (user_id, request_id),
+        leg_id,
+        status=status,
+        version=version,
+        last_sequence=last_sequence,
+        attempts=[{"state": last_attempt_state}] if last_attempt_state else [],
+    )
     conn.execute(
         """
         INSERT INTO engine_legs (
@@ -73,10 +127,20 @@ def _insert_leg(conn, user_id: str, request_id: str, leg_id: str) -> None:
             status, version, last_sequence, last_attempt_state, leg, initial_leg
         ) VALUES (
             %s, %s, %s, 'acct-1', 'hyperliquid',
-            'PENDING', 0, 0, NULL, '{}'::jsonb, '{}'::jsonb
+            %s, %s, %s, %s, %s::jsonb, %s::jsonb
         )
         """,
-        (leg_id, user_id, request_id),
+        (
+            leg_id,
+            user_id,
+            request_id,
+            status,
+            version,
+            last_sequence,
+            last_attempt_state,
+            payload,
+            initial_leg or payload,
+        ),
     )
 
 
@@ -90,6 +154,8 @@ def _seed(conn) -> tuple[str, str, str]:
 
 def _advance_leg(
     conn,
+    user_id: str,
+    request_id: str,
     leg_id: str,
     *,
     status: str = "SENDING",
@@ -97,6 +163,14 @@ def _advance_leg(
     sequence: int = 1,
     attempt_state: str | None = "SENDING",
 ) -> None:
+    payload = _leg_payload(
+        (user_id, request_id),
+        leg_id,
+        status=status,
+        version=version,
+        last_sequence=sequence,
+        attempts=[{"state": attempt_state}] if attempt_state else [],
+    )
     conn.execute(
         """
         UPDATE engine_legs
@@ -104,10 +178,10 @@ def _advance_leg(
             version = %s,
             last_sequence = %s,
             last_attempt_state = %s,
-            leg = '{"n": 1}'::jsonb
+            leg = %s::jsonb
         WHERE leg_id = %s
         """,
-        (status, version, sequence, attempt_state, leg_id),
+        (status, version, sequence, attempt_state, payload, leg_id),
     )
 
 
@@ -135,7 +209,7 @@ def test_tables_and_constraints_exist(db) -> None:
         """
         SELECT tablename
         FROM pg_tables
-        WHERE schemaname = current_schema()
+        WHERE schemaname = 'public'
         ORDER BY tablename
         """
     ).fetchall()
@@ -146,7 +220,7 @@ def test_tables_and_constraints_exist(db) -> None:
             """
             SELECT conname
             FROM pg_constraint
-            WHERE connamespace = current_schema()::regnamespace
+            WHERE connamespace = 'public'::regnamespace
             """
         ).fetchall()
     }
@@ -161,7 +235,7 @@ def test_tables_and_constraints_exist(db) -> None:
             """
             SELECT indexname
             FROM pg_indexes
-            WHERE schemaname = current_schema()
+            WHERE schemaname = 'public'
             """
         ).fetchall()
     }
@@ -180,8 +254,8 @@ def test_duplicate_action_key_is_rejected(db) -> None:
 
 def test_duplicate_event_sequence_is_rejected(db) -> None:
     psycopg = _psycopg()
-    _user_id, _request_id, leg_id = _seed(db)
-    _advance_leg(db, leg_id)
+    user_id, request_id, leg_id = _seed(db)
+    _advance_leg(db, user_id, request_id, leg_id)
     _insert_event(db, leg_id)
     db.commit()
     with pytest.raises(psycopg.Error):
@@ -195,33 +269,25 @@ def test_invalid_status_and_attempt_state_are_rejected(db) -> None:
     user_id, request_id, _leg_id = _ids()
     _insert_action(db, user_id, request_id)
     db.commit()
+    bad_status_id = str(uuid4())
     with pytest.raises(psycopg.Error):
-        db.execute(
-            """
-            INSERT INTO engine_legs (
-                leg_id, user_id, request_id, account_ref, exchange_code,
-                status, version, last_sequence, last_attempt_state, leg, initial_leg
-            ) VALUES (
-                %s, %s, %s, 'acct-1', 'hyperliquid',
-                'NOT_A_STATUS', 0, 0, NULL, '{}'::jsonb, '{}'::jsonb
-            )
-            """,
-            (str(uuid4()), user_id, request_id),
+        _insert_leg(
+            db,
+            user_id,
+            request_id,
+            bad_status_id,
+            status="NOT_A_STATUS",
         )
         db.commit()
     db.rollback()
+    bad_attempt_id = str(uuid4())
     with pytest.raises(psycopg.Error):
-        db.execute(
-            """
-            INSERT INTO engine_legs (
-                leg_id, user_id, request_id, account_ref, exchange_code,
-                status, version, last_sequence, last_attempt_state, leg, initial_leg
-            ) VALUES (
-                %s, %s, %s, 'acct-1', 'hyperliquid',
-                'PENDING', 0, 0, 'LIVE', '{}'::jsonb, '{}'::jsonb
-            )
-            """,
-            (str(uuid4()), user_id, request_id),
+        _insert_leg(
+            db,
+            user_id,
+            request_id,
+            bad_attempt_id,
+            last_attempt_state="LIVE",
         )
         db.commit()
     db.rollback()
@@ -229,8 +295,8 @@ def test_invalid_status_and_attempt_state_are_rejected(db) -> None:
 
 def test_events_update_delete_and_truncate_are_rejected(db) -> None:
     psycopg = _psycopg()
-    _user_id, _request_id, leg_id = _seed(db)
-    _advance_leg(db, leg_id)
+    user_id, request_id, leg_id = _seed(db)
+    _advance_leg(db, user_id, request_id, leg_id)
     _insert_event(db, leg_id)
     db.commit()
     with pytest.raises(psycopg.Error, match="append-only"):
@@ -249,18 +315,18 @@ def test_events_update_delete_and_truncate_are_rejected(db) -> None:
 
 def test_legs_update_must_advance_sequence_and_version_by_one(db) -> None:
     psycopg = _psycopg()
-    _user_id, _request_id, leg_id = _seed(db)
+    user_id, request_id, leg_id = _seed(db)
     with pytest.raises(psycopg.Error, match="exactly 1"):
-        _advance_leg(db, leg_id, sequence=2, version=1)
+        _advance_leg(db, user_id, request_id, leg_id, sequence=2, version=1)
         db.commit()
     db.rollback()
     with pytest.raises(psycopg.Error, match="exactly 1"):
-        _advance_leg(db, leg_id, sequence=1, version=2)
+        _advance_leg(db, user_id, request_id, leg_id, sequence=1, version=2)
         db.commit()
     db.rollback()
     with pytest.raises(psycopg.Error, match="exactly 1"):
         db.execute(
-            "UPDATE engine_legs SET leg = '{\"n\": 1}'::jsonb WHERE leg_id = %s",
+            "UPDATE engine_legs SET leg = leg WHERE leg_id = %s",
             (leg_id,),
         )
         db.commit()
@@ -269,7 +335,7 @@ def test_legs_update_must_advance_sequence_and_version_by_one(db) -> None:
 
 def test_legs_immutable_columns_cannot_change(db) -> None:
     psycopg = _psycopg()
-    _user_id, _request_id, leg_id = _seed(db)
+    user_id, request_id, leg_id = _seed(db)
     with pytest.raises(psycopg.Error, match="immutable"):
         db.execute(
             """
@@ -325,16 +391,16 @@ def test_deleting_an_action_that_has_legs_is_rejected(db) -> None:
 
 def test_deferred_trigger_rejects_leg_update_without_event(db) -> None:
     psycopg = _psycopg()
-    _user_id, _request_id, leg_id = _seed(db)
-    _advance_leg(db, leg_id)
+    user_id, request_id, leg_id = _seed(db)
+    _advance_leg(db, user_id, request_id, leg_id)
     with pytest.raises(psycopg.Error, match="must match the engine_events"):
         db.commit()
     db.rollback()
 
 
 def test_deferred_trigger_accepts_matching_event_in_same_transaction(db) -> None:
-    _user_id, _request_id, leg_id = _seed(db)
-    _advance_leg(db, leg_id)
+    user_id, request_id, leg_id = _seed(db)
+    _advance_leg(db, user_id, request_id, leg_id)
     _insert_event(db, leg_id)
     db.commit()
     row = db.execute(
@@ -346,13 +412,13 @@ def test_deferred_trigger_accepts_matching_event_in_same_transaction(db) -> None
 
 def test_deferred_trigger_rejects_mismatched_event(db) -> None:
     psycopg = _psycopg()
-    _user_id, _request_id, leg_id = _seed(db)
-    _advance_leg(db, leg_id, status="SENDING", version=1, sequence=1)
+    user_id, request_id, leg_id = _seed(db)
+    _advance_leg(db, user_id, request_id, leg_id, status="SENDING", version=1, sequence=1)
     _insert_event(db, leg_id, status="OPEN", version=1)
     with pytest.raises(psycopg.Error, match="must match the engine_events"):
         db.commit()
     db.rollback()
-    _advance_leg(db, leg_id, status="SENDING", version=1, sequence=1)
+    _advance_leg(db, user_id, request_id, leg_id, status="SENDING", version=1, sequence=1)
     _insert_event(db, leg_id, status="SENDING", version=9)
     with pytest.raises(psycopg.Error, match="must match the engine_events"):
         db.commit()
@@ -364,7 +430,7 @@ def test_rls_is_enabled_on_all_three_tables(db) -> None:
         """
         SELECT relname, relrowsecurity
         FROM pg_class
-        WHERE relnamespace = current_schema()::regnamespace
+        WHERE relnamespace = 'public'::regnamespace
           AND relname IN ('engine_actions', 'engine_legs', 'engine_events')
         ORDER BY relname
         """
@@ -376,9 +442,225 @@ def test_rls_is_enabled_on_all_three_tables(db) -> None:
     ]
 
 
+def test_rls_blocks_ordinary_role_reads_and_inserts(db) -> None:
+    psycopg = _psycopg()
+    user_id, request_id, _leg_id = _seed(db)
+    role = "engine_rls_" + uuid4().hex
+    db.execute(
+        f'CREATE ROLE "{role}" NOSUPERUSER NOBYPASSRLS NOINHERIT LOGIN PASSWORD %s',
+        ("rls-throwaway",),
+    )
+    db.execute(f'GRANT CONNECT ON DATABASE "{db.info.dbname}" TO "{role}"')
+    db.execute(f'GRANT USAGE ON SCHEMA public TO "{role}"')
+    db.execute(
+        f'GRANT SELECT, INSERT, UPDATE ON engine_actions, engine_legs, engine_events TO "{role}"'
+    )
+    db.commit()
+    other = psycopg.connect(
+        _url_for_database(_URL, db.info.dbname),
+        user=role,
+        password="rls-throwaway",
+    )
+    try:
+        assert other.execute("SELECT count(*) FROM engine_actions").fetchone()[0] == 0
+        assert other.execute("SELECT count(*) FROM engine_legs").fetchone()[0] == 0
+        assert other.execute("SELECT count(*) FROM engine_events").fetchone()[0] == 0
+        with pytest.raises(psycopg.Error):
+            other.execute(
+                """
+                INSERT INTO engine_actions (
+                    user_id, request_id, kind, request_fingerprint, created_ms
+                ) VALUES ('user-2', %s, 'OPEN', 'fp-2', 1000)
+                """,
+                (str(uuid4()),),
+            )
+            other.commit()
+        other.rollback()
+        owner_count = db.execute("SELECT count(*) FROM engine_actions").fetchone()[0]
+        assert owner_count == 1
+        assert user_id == "user-1"
+        assert request_id
+    finally:
+        other.close()
+        db.execute(f'DROP OWNED BY "{role}"')
+        db.execute(f'DROP ROLE "{role}"')
+        db.commit()
+
+
 def test_migration_applied_twice_fails(db) -> None:
     psycopg = _psycopg()
     with pytest.raises(psycopg.Error):
         db.execute(_migration_sql())
+        db.commit()
+    db.rollback()
+
+
+def test_event_gap_insert_is_rejected(db) -> None:
+    psycopg = _psycopg()
+    user_id, request_id, leg_id = _seed(db)
+    _advance_leg(db, user_id, request_id, leg_id)
+    _insert_event(db, leg_id)
+    db.commit()
+    with pytest.raises(psycopg.Error, match="no gaps"):
+        _insert_event(db, leg_id, sequence=3, version=2)
+        db.commit()
+    db.rollback()
+
+
+def test_first_event_must_be_sequence_one(db) -> None:
+    psycopg = _psycopg()
+    _user_id, _request_id, leg_id = _seed(db)
+    with pytest.raises(psycopg.Error, match="no gaps"):
+        _insert_event(db, leg_id, sequence=2)
+        db.commit()
+    db.rollback()
+
+
+def test_event_skipping_ahead_is_rejected(db) -> None:
+    psycopg = _psycopg()
+    user_id, request_id, leg_id = _seed(db)
+    _advance_leg(db, user_id, request_id, leg_id)
+    _insert_event(db, leg_id, sequence=1)
+    db.commit()
+    _advance_leg(
+        db,
+        user_id,
+        request_id,
+        leg_id,
+        version=2,
+        sequence=2,
+        status="OPEN",
+        attempt_state="PLACED",
+    )
+    with pytest.raises(psycopg.Error, match="no gaps"):
+        _insert_event(db, leg_id, sequence=3, status="OPEN", version=2)
+        db.commit()
+    db.rollback()
+
+
+def test_orphan_event_beyond_leg_is_rejected_at_commit(db) -> None:
+    psycopg = _psycopg()
+    _user_id, _request_id, leg_id = _seed(db)
+    _insert_event(db, leg_id, sequence=1)
+    with pytest.raises(psycopg.Error, match="beyond the committed leg"):
+        db.commit()
+    db.rollback()
+
+
+def test_leg_update_and_event_in_one_transaction_are_accepted(db) -> None:
+    user_id, request_id, leg_id = _seed(db)
+    _advance_leg(db, user_id, request_id, leg_id)
+    _insert_event(db, leg_id)
+    db.commit()
+    row = db.execute(
+        "SELECT last_sequence FROM engine_legs WHERE leg_id = %s",
+        (leg_id,),
+    ).fetchone()
+    assert row == (1,)
+
+
+@pytest.mark.parametrize(
+    "column,value",
+    [
+        ("status", "OPEN"),
+        ("version", 4),
+        ("last_sequence", 3),
+        ("leg_id", "changed"),
+        ("request_id", "changed"),
+        ("account_ref", "acct-9"),
+        ("exchange_code", "other"),
+    ],
+)
+def test_leg_json_must_match_columns(db, column: str, value: object) -> None:
+    psycopg = _psycopg()
+    user_id, request_id, leg_id = _ids()
+    _insert_action(db, user_id, request_id)
+    db.commit()
+    payload = json.loads(_leg_payload((user_id, request_id), leg_id))
+    payload[column] = value
+    with pytest.raises(psycopg.Error):
+        _insert_leg(
+            db,
+            user_id,
+            request_id,
+            leg_id,
+            leg=json.dumps(payload),
+            initial_leg=json.dumps(payload),
+        )
+        db.commit()
+    db.rollback()
+
+
+def test_leg_json_missing_key_is_rejected(db) -> None:
+    psycopg = _psycopg()
+    user_id, request_id, leg_id = _ids()
+    _insert_action(db, user_id, request_id)
+    db.commit()
+    payload = json.loads(_leg_payload((user_id, request_id), leg_id))
+    del payload["status"]
+    with pytest.raises(psycopg.Error):
+        _insert_leg(
+            db,
+            user_id,
+            request_id,
+            leg_id,
+            leg=json.dumps(payload),
+            initial_leg=json.dumps(payload),
+        )
+        db.commit()
+    db.rollback()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"status": "SENDING"},
+        {"version": 1},
+        {"last_sequence": 1},
+        {"last_attempt_state": "SENDING"},
+        {"mismatch_initial": True},
+    ],
+)
+def test_non_fresh_leg_insert_is_rejected(db, kwargs: dict[str, object]) -> None:
+    psycopg = _psycopg()
+    user_id, request_id, leg_id = _ids()
+    _insert_action(db, user_id, request_id)
+    db.commit()
+    insert_kwargs = dict(kwargs)
+    mismatch = bool(insert_kwargs.pop("mismatch_initial", False))
+    payload = _leg_payload(
+        (user_id, request_id),
+        leg_id,
+        status=str(insert_kwargs.get("status", "PENDING")),
+        version=int(insert_kwargs.get("version", 0)),
+        last_sequence=int(insert_kwargs.get("last_sequence", 0)),
+        attempts=(
+            [{"state": str(insert_kwargs["last_attempt_state"])}]
+            if insert_kwargs.get("last_attempt_state")
+            else []
+        ),
+    )
+    initial = payload
+    if mismatch:
+        initial_payload = json.loads(payload)
+        initial_payload["quantity"] = "2"
+        initial = json.dumps(initial_payload)
+    with pytest.raises(psycopg.Error, match="fresh PENDING"):
+        _insert_leg(
+            db,
+            user_id,
+            request_id,
+            leg_id,
+            status=str(insert_kwargs.get("status", "PENDING")),
+            version=int(insert_kwargs.get("version", 0)),
+            last_sequence=int(insert_kwargs.get("last_sequence", 0)),
+            last_attempt_state=(
+                str(insert_kwargs["last_attempt_state"])
+                if insert_kwargs.get("last_attempt_state")
+                else None
+            ),
+            leg=payload,
+            initial_leg=initial,
+        )
         db.commit()
     db.rollback()

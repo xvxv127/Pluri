@@ -64,7 +64,28 @@ CREATE TABLE engine_legs (
             )
         ),
     CONSTRAINT engine_legs_version_nonneg CHECK (version >= 0),
-    CONSTRAINT engine_legs_last_sequence_nonneg CHECK (last_sequence >= 0)
+    CONSTRAINT engine_legs_last_sequence_nonneg CHECK (last_sequence >= 0),
+    -- Keys match leg_to_payload / Leg.model_dump(mode="json"). Missing keys fail.
+    CONSTRAINT engine_legs_payload_status
+        CHECK (leg ? 'status' AND leg->>'status' = status),
+    CONSTRAINT engine_legs_payload_version
+        CHECK (leg ? 'version' AND (leg->>'version')::bigint = version),
+    CONSTRAINT engine_legs_payload_last_sequence
+        CHECK (leg ? 'last_sequence' AND (leg->>'last_sequence')::bigint = last_sequence),
+    CONSTRAINT engine_legs_payload_leg_id
+        CHECK (leg ? 'leg_id' AND leg->>'leg_id' = leg_id::text),
+    CONSTRAINT engine_legs_payload_request_id
+        CHECK (leg ? 'request_id' AND leg->>'request_id' = request_id::text),
+    CONSTRAINT engine_legs_payload_account_ref
+        CHECK (leg ? 'account_ref' AND leg->>'account_ref' = account_ref),
+    CONSTRAINT engine_legs_payload_exchange_code
+        CHECK (leg ? 'exchange_code' AND leg->>'exchange_code' = exchange_code),
+    CONSTRAINT engine_legs_payload_attempt_state
+        CHECK (
+            leg ? 'attempts'
+            AND jsonb_typeof(leg->'attempts') = 'array'
+            AND last_attempt_state IS NOT DISTINCT FROM (leg->'attempts'->-1->>'state')
+        )
 );
 
 CREATE INDEX engine_legs_user_request_idx
@@ -117,6 +138,7 @@ COMMENT ON TABLE engine_events IS
 CREATE FUNCTION engine_reject_events_mutation()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 BEGIN
     RAISE EXCEPTION 'engine_events is append-only: % is not allowed', TG_OP;
@@ -138,18 +160,94 @@ CREATE TRIGGER engine_events_no_truncate
     FOR EACH STATEMENT
     EXECUTE FUNCTION engine_reject_events_mutation();
 
+CREATE FUNCTION engine_events_before_insert()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    expected bigint;
+BEGIN
+    SELECT COALESCE(MAX(sequence), 0) + 1
+      INTO expected
+      FROM engine_events
+     WHERE leg_id = NEW.leg_id;
+    IF NEW.sequence <> expected THEN
+        RAISE EXCEPTION
+            'engine_events sequence must be the next number with no gaps';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER engine_events_before_insert
+    BEFORE INSERT ON engine_events
+    FOR EACH ROW
+    EXECUTE FUNCTION engine_events_before_insert();
+
+CREATE FUNCTION engine_events_require_leg_sequence()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    leg_sequence bigint;
+BEGIN
+    SELECT last_sequence
+      INTO leg_sequence
+      FROM engine_legs
+     WHERE leg_id = NEW.leg_id;
+    IF leg_sequence IS NULL OR leg_sequence < NEW.sequence THEN
+        RAISE EXCEPTION
+            'engine_events sequence cannot go beyond the committed leg';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER engine_events_leg_sequence
+    AFTER INSERT ON engine_events
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW
+    EXECUTE FUNCTION engine_events_require_leg_sequence();
+
 CREATE FUNCTION engine_reject_legs_delete()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 BEGIN
     RAISE EXCEPTION 'engine_legs rows cannot be deleted or truncated: % is not allowed', TG_OP;
 END;
 $$;
 
+CREATE FUNCTION engine_legs_before_insert()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+    IF NEW.status <> 'PENDING'
+        OR NEW.version <> 0
+        OR NEW.last_sequence <> 0
+        OR NEW.last_attempt_state IS NOT NULL
+        OR NEW.leg IS DISTINCT FROM NEW.initial_leg
+    THEN
+        RAISE EXCEPTION 'engine_legs insert must be a fresh PENDING leg';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER engine_legs_before_insert
+    BEFORE INSERT ON engine_legs
+    FOR EACH ROW
+    EXECUTE FUNCTION engine_legs_before_insert();
+
 CREATE FUNCTION engine_legs_before_update()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 BEGIN
     IF NEW.leg_id IS DISTINCT FROM OLD.leg_id
@@ -189,6 +287,7 @@ CREATE TRIGGER engine_legs_no_truncate
 CREATE FUNCTION engine_reject_actions_mutation()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 BEGIN
     RAISE EXCEPTION 'engine_actions is immutable: % is not allowed', TG_OP;
@@ -214,6 +313,7 @@ CREATE TRIGGER engine_actions_no_truncate
 CREATE FUNCTION engine_legs_require_matching_event()
 RETURNS trigger
 LANGUAGE plpgsql
+SET search_path = public, pg_temp
 AS $$
 BEGIN
     IF NEW.last_sequence > 0 THEN
