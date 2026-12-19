@@ -275,7 +275,7 @@ def test_trading_capabilities_include_limit_and_market() -> None:
     assert caps.supported_time_in_force == {TimeInForce.GTC, TimeInForce.IOC, TimeInForce.ALO}
     assert caps.tp_sl_style.value == "NONE"
     assert caps.supports_close_position is False
-    assert caps.supports_cancel_all is False
+    assert caps.supports_cancel_all is True
     assert caps.supports_set_leverage is True
     assert caps.supports_tp_sl is False
     assert caps.supports_private_stream is False

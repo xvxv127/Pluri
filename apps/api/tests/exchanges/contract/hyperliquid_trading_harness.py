@@ -42,7 +42,7 @@ _READ_OPS = frozenset(
         "get_funding_payments",
     }
 )
-_WRITE_OPS = frozenset({"place_order", "cancel_order"})
+_WRITE_OPS = frozenset({"place_order", "cancel_order", "cancel_all"})
 _WRITE_KINDS = frozenset(
     {
         "REJECT",
@@ -80,7 +80,7 @@ class HyperliquidTradingFaultInjector:
         if operation is None:
             return _WRITE_KINDS | _READ_KINDS | _LOOKUP_KINDS
         if operation in _WRITE_OPS:
-            if operation == "cancel_order":
+            if operation in {"cancel_order", "cancel_all"}:
                 return _WRITE_KINDS - {"PARTIAL_FILL"}
             return _WRITE_KINDS | {"AUTH_FAILED"}
         if operation == "get_order_by_client_id":

@@ -641,4 +641,4 @@ def test_trading_cancel_and_validate_weights() -> None:
     assert weights["validate_credentials"] == (
         info_weight("userAbstraction") + info_weight("extraAgents")
     )
-    assert adapter.capabilities.supports_cancel_all is False
+    assert adapter.capabilities.supports_cancel_all is True

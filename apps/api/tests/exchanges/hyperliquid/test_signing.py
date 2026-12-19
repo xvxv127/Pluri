@@ -19,6 +19,7 @@ from pluri_api.exchanges.hyperliquid.signing import (
     action_hash,
     cancel_action,
     cancel_by_cloid_action,
+    cancel_by_oid_action,
     l1_typed_data,
     order_action,
     order_wire,
@@ -78,6 +79,10 @@ def _build_action(inputs: dict[str, object]) -> dict[str, object]:
         cancels = inputs["cancels"]
         assert isinstance(cancels, list)
         return cancel_action(cancels)
+    if kind == "cancel_by_oid":
+        cancels = inputs["cancels"]
+        assert isinstance(cancels, list)
+        return cancel_by_oid_action(cancels)
     if kind == "cancel_by_cloid":
         cancels = inputs["cancels"]
         assert isinstance(cancels, list)
@@ -111,6 +116,37 @@ def test_cancel_action_msgpack_bytes_are_the_hand_written_bytes() -> None:
     nonce = 1
     preimage = _CANCEL_MSGPACK + nonce.to_bytes(8, "big") + b"\x00"
     assert action_hash(action, nonce) == keccak(preimage)
+
+
+def test_cancel_by_oid_vector_matches_builder_hash_and_signature() -> None:
+    matches = [case for case in _cases() if case["inputs"]["kind"] == "cancel_by_oid"]
+    assert len(matches) == 1
+    case = matches[0]
+    inputs = case["inputs"]
+    assert isinstance(inputs, dict)
+    cancels = inputs["cancels"]
+    assert isinstance(cancels, list)
+    built = cancel_by_oid_action(cancels)
+    assert list(built) == ["type", "cancels"]
+    items = built["cancels"]
+    assert isinstance(items, list)
+    for item in items:
+        assert isinstance(item, dict)
+        assert list(item) == ["a", "o"]
+    _same_action(built, case["action"])
+    digest = action_hash(built, case["nonce"], None, case["expires_after"])
+    assert digest.hex() == case["action_hash"]
+    signed = sign_l1_action(
+        _key(str(case["seed_label"])),
+        built,
+        case["nonce"],
+        HyperliquidNetwork.TESTNET,
+        None,
+        case["expires_after"],
+    )
+    assert signed["r"] == "0x" + str(case["r"])
+    assert signed["s"] == "0x" + str(case["s"])
+    assert signed["v"] == case["v"]
 
 
 def test_update_leverage_vector_matches_builder_hash_and_signature() -> None:

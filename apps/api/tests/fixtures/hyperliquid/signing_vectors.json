@@ -9692,6 +9692,43 @@
       "r": "ce5bd92106e7ec3c22b8593c268642de0d6a3024377a9474ea71d55893097089",
       "s": "110ae282caf192c6ac0bb3a162936f58505e52266959f71719ca6add469363eb",
       "v": 27
+    },
+    {
+      "seed_label": "throwaway-signing-seed-2",
+      "network": "testnet",
+      "nonce": 1700000000217,
+      "vault_address": null,
+      "expires_after": 1700000100217,
+      "inputs": {
+        "kind": "cancel_by_oid",
+        "cancels": [
+          {
+            "asset_index": 3,
+            "oid": 77738308
+          },
+          {
+            "asset_index": 4,
+            "oid": 99
+          }
+        ]
+      },
+      "action": {
+        "type": "cancel",
+        "cancels": [
+          {
+            "a": 3,
+            "o": 77738308
+          },
+          {
+            "a": 4,
+            "o": 99
+          }
+        ]
+      },
+      "action_hash": "406b9b7b21401ab1380764a559a99ec6b33424b345042a6f6e493fe3d01c43b7",
+      "r": "a290f42c99023d6ad0029895eef9d7dd77b954200f59fe75851ca69b602b68ff",
+      "s": "5ee38d39e877a8b5aae9d53a6f97e4538b66f5fff8a711cb1b752d8f6449ba2a",
+      "v": 28
     }
   ]
 }

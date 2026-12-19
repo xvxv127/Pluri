@@ -7,6 +7,10 @@ never be treated as live venue data.
 The venue does not store, log, or echo a private key. Signatures are accepted
 and then discarded.
 
+SIMULATED cancel-by-oid accepts {"type":"cancel","cancels":[{"a":..,"o":..}]}
+and returns one status per order. Faults for that action: cancel_one_fails,
+wrong_count, drop_reply, and fail_connect, including fail_connect after N sends.
+
 SIMULATED auth and margin rejections use texts copied from the live testnet
 run of 2026-12-19. They are stand-ins, not recorded exchange replies.
 
@@ -257,10 +261,36 @@ class SimVenue:
     def orders_for_cloid(self, cloid: str) -> list[SimOrder]:
         return [order for order in self.orders.values() if order.cloid == cloid]
 
-    def arm(self, kind: str, *, count: int = 1, fraction: Decimal | None = None) -> None:
+    def arm(
+        self,
+        kind: str,
+        *,
+        count: int = 1,
+        fraction: Decimal | None = None,
+        after: int = 0,
+    ) -> None:
         if count < 1:
             raise ValidationFailed("fault count must be at least 1")
-        self._faults.append(_Fault(kind=kind, remaining=count, fraction=fraction))
+        if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+            raise ValidationFailed("fault skip count must be a non-negative whole number")
+        self._faults.append(
+            _Fault(kind=kind, remaining=count, fraction=fraction, after=after or None)
+        )
+
+    def seed_open_order(
+        self,
+        coin: str,
+        *,
+        cloid: str | None,
+        price: Decimal,
+        size: Decimal,
+        is_buy: bool = True,
+    ) -> SimOrder:
+        """SIMULATED resting order. cloid None stands in for a website order."""
+        asset = next((index for index, name in self._coins.items() if name == coin), None)
+        if asset is None:
+            raise ValidationFailed("sim venue coin is unknown")
+        return self._store(coin, asset, is_buy, size, price, "Gtc", False, cloid)
 
     def info_fail(self, request_type: str, after: int = 0) -> None:
         self._info_fail[request_type] = after
@@ -372,6 +402,10 @@ class SimVenue:
         chosen: _Fault | None = None
         for fault in self._faults:
             if chosen is None:
+                if fault.after is not None and fault.after > 0:
+                    fault.after -= 1
+                    kept.append(fault)
+                    continue
                 chosen = fault
                 fault.remaining -= 1
                 if fault.remaining > 0:
@@ -400,6 +434,8 @@ class SimVenue:
             return self._place(action, fault)
         if kind == "cancelByCloid":
             return self._cancel(action)
+        if kind == "cancel":
+            return self._cancel_by_oid(action, fault)
         if kind == "updateLeverage":
             return self._update_leverage(action)
         raise ExchangeRejected("exchange action is invalid", "hyperliquid", "err")
@@ -546,6 +582,55 @@ class SimVenue:
         order = resting[-1]
         order.status = "canceled"
         return self._cancel_success()
+
+    def _cancel_by_oid(
+        self, action: dict[str, object], fault: _Fault | None
+    ) -> dict[str, object]:
+        cancels = action.get("cancels")
+        if not isinstance(cancels, list) or len(cancels) == 0:
+            raise ExchangeRejected("exchange action is invalid", "hyperliquid", "err")
+        statuses: list[object] = []
+        failed_one = False
+        for item in cancels:
+            if not isinstance(item, dict):
+                raise ExchangeRejected("exchange action is invalid", "hyperliquid", "err")
+            asset = item.get("a")
+            oid = item.get("o")
+            if (
+                isinstance(asset, bool)
+                or not isinstance(asset, int)
+                or isinstance(oid, bool)
+                or not isinstance(oid, int)
+            ):
+                raise ExchangeRejected("exchange action is invalid", "hyperliquid", "err")
+            order = self.orders.get(oid)
+            fail_this = (
+                fault is not None and fault.kind == "cancel_one_fails" and not failed_one
+            )
+            if (
+                fail_this
+                or order is None
+                or order.status != "open"
+                or order.asset != asset
+            ):
+                if fail_this:
+                    failed_one = True
+                    self.faults_fired.append(FaultRecord("cancel_one_fails", True))
+                statuses.append(
+                    {"error": "Order was never placed, already canceled, or filled. asset="
+                    + str(asset)}
+                )
+                continue
+            order.status = "canceled"
+            statuses.append("success")
+        if fault is not None and fault.kind == "wrong_count":
+            self.faults_fired.append(FaultRecord("wrong_count", True))
+            if statuses:
+                statuses = statuses[:-1]
+        return {
+            "status": "ok",
+            "response": {"type": "cancel", "data": {"statuses": statuses}},
+        }
 
     def _store(
         self,
