@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -42,7 +43,7 @@ _READ_OPS = frozenset(
         "get_funding_payments",
     }
 )
-_WRITE_OPS = frozenset({"place_order", "cancel_order", "cancel_all"})
+_WRITE_OPS = frozenset({"place_order", "cancel_order", "cancel_all", "close_position"})
 _WRITE_KINDS = frozenset(
     {
         "REJECT",
@@ -93,20 +94,20 @@ class HyperliquidTradingFaultInjector:
         return kind in self.supported_kinds(operation)
 
     def arm_timeout_after_send(self, operation: str, account_ref: str | None = None) -> None:
-        del operation, account_ref
-        self._harness.venue.arm("drop_reply")
+        del account_ref
+        self._arm_action(operation, lambda: self._harness.venue.arm("drop_reply"))
 
     def arm_timeout_before_send(self, operation: str, account_ref: str | None = None) -> None:
-        del operation, account_ref
-        self._harness.venue.arm("fail_connect")
+        del account_ref
+        self._arm_action(operation, lambda: self._harness.venue.arm("fail_connect"))
 
     def arm_reject(self, operation: str, account_ref: str | None = None) -> None:
-        del operation, account_ref
-        self._harness.venue.arm("top_level_err")
+        del account_ref
+        self._arm_action(operation, lambda: self._harness.venue.arm("top_level_err"))
 
     def arm_rate_limit(self, operation: str, account_ref: str | None = None) -> None:
-        del operation, account_ref
-        self._harness.venue.arm("rate_limit")
+        del account_ref
+        self._arm_action(operation, lambda: self._harness.venue.arm("rate_limit"))
 
     def arm_partial_fill(
         self,
@@ -114,8 +115,11 @@ class HyperliquidTradingFaultInjector:
         fraction: Decimal,
         account_ref: str | None = None,
     ) -> None:
-        del operation, account_ref
-        self._harness.venue.arm("partial_fill_reply", fraction=fraction)
+        del account_ref
+        self._arm_action(
+            operation,
+            lambda: self._harness.venue.arm("partial_fill_reply", fraction=fraction),
+        )
 
     def arm_stale_lookup(self, count: int, account_ref: str | None = None) -> None:
         del account_ref
@@ -123,8 +127,8 @@ class HyperliquidTradingFaultInjector:
 
     def arm_auth_failure(self, operation: str, account_ref: str | None = None) -> None:
         del account_ref
-        if operation == "place_order":
-            self._harness.venue.arm("auth_fail")
+        if operation in {"place_order", "close_position"}:
+            self._arm_action(operation, lambda: self._harness.venue.arm("auth_fail"))
             return
         if operation == "ping":
             self._harness.venue.arm_auth_fail_info()
@@ -132,7 +136,7 @@ class HyperliquidTradingFaultInjector:
     def arm_exchange_down(self, operation: str, account_ref: str | None = None) -> None:
         del account_ref
         if operation in _WRITE_OPS:
-            self._harness.venue.arm("fail_connect")
+            self._arm_action(operation, lambda: self._harness.venue.arm("fail_connect"))
             return
         request = _INFO_FOR_OPERATION.get(operation)
         if request is None:
@@ -141,8 +145,22 @@ class HyperliquidTradingFaultInjector:
         self._harness.venue.info_fail(request, after=0)
 
     def arm_delay(self, operation: str, seconds: Decimal, account_ref: str | None = None) -> None:
-        del operation, seconds, account_ref
-        self._harness.venue.arm_delay()
+        del seconds, account_ref
+        self._arm_action(operation, self._harness.venue.arm_delay)
+
+    def _arm_action(self, operation: str, arm: Callable[[], None]) -> None:
+        # close_position first opens nothing here, but the contract _call places
+        # an opening order before the close. Hold the fault until the close runs.
+        if operation == "close_position":
+            self._harness._pending_close_fault = arm
+            return
+        arm()
+
+    def apply_pending_close_fault(self) -> None:
+        pending = self._harness._pending_close_fault
+        self._harness._pending_close_fault = None
+        if pending is not None:
+            pending()
 
     def disconnect_with_gap(self, drop_events: bool = False) -> None:
         del drop_events
@@ -187,6 +205,7 @@ class HyperliquidTradingHarness:
         self.counts: dict[str, int] = {}
         self._adapter: HyperliquidAdapter | None = None
         self._injector = HyperliquidTradingFaultInjector(self)
+        self._pending_close_fault: Callable[[], None] | None = None
         self._instruments = self._load_instruments()
         # Contract intents request the instrument maximum. Seed that so the
         # venue leverage check can pass. A fresh SimVenue still defaults to 20.
@@ -199,6 +218,7 @@ class HyperliquidTradingHarness:
         return "hyperliquid-trading"
 
     def make_adapter(self) -> ExchangeAdapter:
+        self._pending_close_fault = None
         adapter = HyperliquidAdapter(
             HyperliquidNetwork.TESTNET,
             _MASTER,
@@ -285,6 +305,8 @@ class _CountingAdapter:
             return value
 
         async def wrapped(*args: object, **kwargs: object) -> object:
+            if name == "close_position":
+                self._harness._injector.apply_pending_close_fault()
             self._harness.counts[name] = self._harness.counts.get(name, 0) + 1
             return await value(*args, **kwargs)
 
