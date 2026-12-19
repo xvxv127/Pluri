@@ -175,7 +175,7 @@ The Date header clock source was CONFIRMED on testnet on 2026-12-18. One live pr
 
 ## Limit placement, 2026-12-18
 
-The adapter can place LIMIT orders on testnet when trading dependencies are supplied. The in-process ledger never reuses a client id. expiresAfter is 8 seconds ahead, and conclusive_after_ms is that expiry plus 10 seconds. A restart loses the ledger, so the engine looks up the latest attempt first. Market orders, cancel, leverage, TP/SL and close are not in this step.
+The adapter can place LIMIT orders on testnet when trading dependencies are supplied. The in-process ledger never reuses a client id. Repeat calls for an existing id are answered from the ledger before any info request. expiresAfter is 8 seconds ahead, and conclusive_after_ms is that expiry plus 10 seconds. A restart loses the ledger, so the engine looks up the latest attempt first. A filled reply whose size is below the intent is UNKNOWN with raw_status filled_partial. That partial immediate-fill reply shape is **VERIFY**. Market orders, cancel, leverage, TP/SL and close are not in this step.
 
 ## Placement design, 2026-12-18
 

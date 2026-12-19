@@ -175,7 +175,7 @@ def _read_only() -> HyperliquidAdapter:
     return HyperliquidAdapter(HyperliquidNetwork.TESTNET, _MASTER, FixtureInfo(), _utc)
 
 
-def _filled_reply() -> dict[str, object]:
+def _filled_reply(total_sz: str = "0.001") -> dict[str, object]:
     return {
         "status": "ok",
         "response": {
@@ -185,7 +185,7 @@ def _filled_reply() -> dict[str, object]:
                     {
                         "filled": {
                             "oid": 11,
-                            "totalSz": "0.001",
+                            "totalSz": total_sz,
                             "avgPx": "30000",
                             "cloid": "0x" + _CLIENT_ID,
                         }
@@ -194,6 +194,22 @@ def _filled_reply() -> dict[str, object]:
             },
         },
     }
+
+
+def _fail_info(info: FixtureInfo) -> None:
+    info.fail_error = ExchangeDown("hyperliquid is unavailable")
+    for request_type in (
+        "meta",
+        "allMids",
+        "userAbstraction",
+        "spotClearinghouseState",
+        "clearinghouseState",
+        "frontendOpenOrders",
+        "orderStatus",
+        "userFillsByTime",
+        "userFunding",
+    ):
+        info.fail_after[request_type] = 0
 
 
 def _echo_cloid(reply: dict[str, object], action: object) -> dict[str, object]:
@@ -645,3 +661,115 @@ def test_ledger_cap_never_evicts_unresolved() -> None:
 
 def test_agent_secret_name_matches_existing_settings() -> None:
     assert AGENT_SECRET_NAME == "hl_testnet_agent_private_key"
+
+
+async def test_repeat_placed_id_answers_from_the_ledger_without_info() -> None:
+    adapter, info, venue, *_rest = _trading()
+    order = await adapter.place_order(_session(), _intent())
+    before = len(info.calls)
+    _fail_info(info)
+    again = await adapter.place_order(_session(), _intent())
+    assert again == order
+    assert len(info.calls) == before
+    assert len(venue.calls) == 1
+
+
+async def test_repeat_unresolved_before_deadline_does_not_call_info() -> None:
+    adapter, info, venue, *_rest = _trading()
+    venue.error = UnknownOutcome("hyperliquid exchange outcome is unknown")
+    with pytest.raises(UnknownOutcome):
+        await adapter.place_order(_session(), _intent())
+    before = len(info.calls)
+    _fail_info(info)
+    with pytest.raises(UnknownOutcome):
+        await adapter.place_order(_session(), _intent())
+    assert len(info.calls) == before
+    assert len(venue.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ExchangeRejected("rejected", "hyperliquid", "err"),
+        ExchangeDown("hyperliquid exchange is unavailable"),
+    ],
+)
+async def test_repeat_finished_failure_does_not_call_info(error: Exception) -> None:
+    adapter, info, venue, *_rest = _trading()
+    venue.error = error
+    with pytest.raises(type(error)):
+        await adapter.place_order(_session(), _intent())
+    before = len(info.calls)
+    _fail_info(info)
+    with pytest.raises(ValidationFailed, match="already used"):
+        await adapter.place_order(_session(), _intent())
+    assert len(info.calls) == before
+    assert len(venue.calls) == 1
+
+
+async def test_preflight_failure_creates_no_ledger_entry() -> None:
+    adapter, info, venue, *_rest = _trading()
+    _fail_info(info)
+    with pytest.raises(ExchangeDown):
+        await adapter.place_order(_session(), _intent())
+    assert adapter._ledger.get("acct-1", _CLIENT_ID) is None
+    assert venue.calls == []
+
+
+async def test_concurrent_first_calls_still_send_once() -> None:
+    adapter, _info, venue, *_rest = _trading()
+    venue.release.clear()
+    first = asyncio.create_task(adapter.place_order(_session(), _intent()))
+    await venue.started.wait()
+    second = asyncio.create_task(adapter.place_order(_session(), _intent()))
+    await asyncio.sleep(0)
+    venue.release.set()
+    orders = await asyncio.gather(first, second)
+    assert orders[0] == orders[1]
+    assert len(venue.calls) == 1
+
+
+async def test_warm_account_cache_skips_user_abstraction() -> None:
+    adapter, info, venue, *_rest = _trading()
+    await adapter.place_order(_session(), _intent(client_order_id="11" * 16))
+    first = sum(1 for name, _params in info.calls if name == "userAbstraction")
+    assert first == 1
+    await adapter.place_order(_session(), _intent(client_order_id="22" * 16))
+    second = sum(1 for name, _params in info.calls if name == "userAbstraction")
+    assert second == 1
+    assert len(venue.calls) == 2
+
+
+async def test_partial_filled_reply_is_unknown() -> None:
+    adapter, _info, venue, *_rest = _trading()
+    venue.reply = _filled_reply("0.0004")
+    order = await adapter.place_order(_session(), _intent())
+    assert order.status is OrderStatus.UNKNOWN
+    assert order.quantity == Decimal("0.001")
+    assert order.filled_quantity == Decimal("0.0004")
+    assert order.raw_status == "filled_partial"
+    assert len(venue.calls) == 1
+
+
+@pytest.mark.parametrize("total_sz", ["0.002", "0"])
+async def test_impossible_filled_size_is_unresolved(total_sz: str) -> None:
+    adapter, _info, venue, *_rest = _trading()
+    venue.reply = _filled_reply(total_sz)
+    with pytest.raises(UnknownOutcome):
+        await adapter.place_order(_session(), _intent())
+    entry = adapter._ledger.get("acct-1", _CLIENT_ID)
+    assert entry is not None
+    assert entry.state is LedgerState.UNRESOLVED
+    assert len(venue.calls) == 1
+    with pytest.raises(UnknownOutcome):
+        await adapter.place_order(_session(), _intent())
+    assert len(venue.calls) == 1
+
+
+def test_place_order_weight_matches_cold_cache_calls() -> None:
+    from pluri_api.exchanges.hyperliquid.info_client import info_weight
+
+    adapter, *_rest = _trading()
+    expected = 1 + info_weight("meta") + info_weight("userAbstraction")
+    assert expected == 41
+    assert adapter.rate_limits.default_request_weights["place_order"] == expected
