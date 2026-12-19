@@ -7,13 +7,13 @@ the pieces named as already in the repository.
 ## Plain-language summary
 
 Pluri will hold a trade-capable key for each exchange account a user
-connects. On Hyperliquid that key is an API wallet. Official docs, still
-VERIFY, say an API wallet only signs, and a withdrawal needs the user's
-own wallet signature. The precise claim is: the key cannot withdraw to
-another address. It can still trade, and it can still move funds between
-the account's own balances. A stolen trade-capable key can therefore
-bleed the account by trading. That loss can equal the whole account
-balance. Pluri never asks for a main wallet key or a recovery phrase.
+connects. On Hyperliquid that key is an API wallet. "API wallet" does
+not mean "cannot lose money." A stolen key can still trade the account
+and possibly move funds between the account's own balances and, if the
+unverified SDK reading is right, into a vault. The claim "cannot
+withdraw to another address" stays VERIFY. See "What a Hyperliquid
+agent key can sign (state of knowledge)" under the threat model. Pluri
+never asks for a main wallet key or a recovery phrase.
 
 Each secret is locked with its own one-time data key. That data key is
 itself locked by a master key that lives in a managed key service, not in
@@ -291,30 +291,67 @@ declared master address. The derived address must appear in the master's
 approved agents. A main-wallet key fails that gate.
 
 **Residual:** Hyperliquid still cannot report withdrawal permission.
-An approved agent can still trade and can still move funds between the
-account's own balances. The UI must say: create an API wallet on the
-exchange; never paste the main wallet key or the recovery phrase.
+An approved agent can still trade and possibly move funds between the
+account's own balances. See the agent-signable subsection below. The UI
+must say: create an API wallet on the exchange; never paste the main
+wallet key or the recovery phrase. "API wallet" does not mean "cannot
+lose money."
 
 ### Stolen trade-capable key bleeds the account by trading
 
 **Attack path:** An attacker who holds the agent key, or who controls a
 trading worker, places off-market limit orders that an accomplice fills,
 runs wash trades, or forces bad fills. The key cannot withdraw to
-another address (VERIFY), but it can trade and can move funds between
-the account's own balances (VERIFY).
+another address (VERIFY), but it can trade. If the unverified SDK
+reading is right, it may also move funds between the account's own
+balances or deposit into a vault. See "What a Hyperliquid agent key can
+sign (state of knowledge)".
 
 **Stops:** Envelope encryption stops a database dump from yielding the
 key. Session checks stop one user from using another user's key.
 Guardrails before any send (maximum notional per order and per account,
 maximum distance of a limit price from a reference price, and the
 slippage caps that already exist) limit how bad one order can be.
-Anomaly alerts flag unusual order patterns. Users are told to fund the
-connected account with only what they will trade.
+Anomaly alerts flag unusual order patterns. An account-ledger watch
+reads non-trading ledger history with the master address only and
+alerts on any movement Pluri did not initiate. Users are told to fund
+the connected account with only what they will trade.
 
 **Residual:** This is the real worst case. A stolen trade-capable key
-can lose up to the whole account balance. Guardrails are required
-before real money. They are not in the engine yet. Whether an agent can
-be limited to one sub-account is VERIFY.
+can lose up to the whole account balance. Guardrails and the ledger
+watch are required before real money. They are not in the engine yet.
+Whether an agent can be limited to one sub-account is VERIFY.
+
+### What a Hyperliquid agent key can sign (state of knowledge)
+
+- OFFICIAL, read by the architect on the exchange-endpoint page
+  (https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint):
+  only two actions are explicitly marked agent-signable: agentSendAsset
+  (destination must equal the source address) and cDeposit2 (staking
+  deposit, "signed by an agent"); usdSend is explicitly user-signed.
+  The page does NOT classify the rest (orders, cancel, modify,
+  updateLeverage, updateIsolatedMargin, sendAsset, spotSend, withdraw3,
+  usdClassTransfer, staking deposit/delegate, vaultTransfer,
+  approveAgent, approveBuilderFee, TWAP, send-to-EVM). For vaults and
+  sub-accounts the page says there are no private keys and signing is
+  done by the master account with vaultAddress set. (The architect read
+  the first 100,000 of about 123,889 characters; the rest is unread.)
+- UNVERIFIED, the architect's reading of how the official SDKs are
+  structured, NOT official documentation: trading-type actions (orders,
+  cancels, modifications, updateLeverage, updateIsolatedMargin,
+  vaultTransfer, TWAP) are "L1 actions" that an agent can sign, while
+  withdraw3, usdSend, spotSend, usdClassTransfer and approveAgent are
+  "user-signed actions" that need the master wallet. If vaultTransfer
+  is agent-signable, a stolen agent key could deposit the account's
+  funds into a vault controlled by the attacker. Treat this as a
+  possible fund-diversion path until a hands-on test proves otherwise.
+- Consequence for the design: the sentence "cannot withdraw to another
+  address" stays VERIFY; the gate before any real money is a HANDS-ON
+  TESTNET TEST by the owner with a throwaway agent wallet: attempt
+  withdraw, usdSend, spotSend, usdClassTransfer, vaultTransfer (deposit
+  into a vault) and a staking deposit with the agent key and record
+  which are refused. This is a hand-run script like the live check,
+  with a throwaway key, never mainnet, never the production key.
 
 ---
 
@@ -716,7 +753,8 @@ required before real customers.
    - On a later check, "no longer listed or expired" becomes `INVALID`
      / `AUTH_FAILED`.
    - Keep the honest statement that Hyperliquid cannot report
-     withdrawal permission.
+     withdrawal permission. What the agent key can sign is recorded in
+     "What a Hyperliquid agent key can sign (state of knowledge)".
 7. Check `external_account_ref` matches the declared account.
 8. A given `(exchange, external account)` can be connected by only ONE
    Pluri user at a time. A user may connect several accounts. The limit
@@ -734,15 +772,12 @@ required before real customers.
 - Pluri never asks for a recovery phrase.
 - Pluri will refuse a key that the exchange reports as able to withdraw.
 - On Hyperliquid, Pluri cannot currently see withdrawal rights.
-- Precise Hyperliquid wording, VERIFY the official pages: API wallets
-  only sign; the withdrawal flow needs the user's own wallet signature;
-  an agent can sign an "agent send asset" action but the destination
-  must equal the source address; an agent can also sign some other
-  actions, for example staking deposits. The full list of
-  agent-signable actions is VERIFY and is not filled in here, because
-  the official exchange-endpoint pages were not read in this revision.
-- Say: the key cannot withdraw to another address. It can still move
-  funds between the account's own balances and can trade.
+- "API wallet" does not mean "cannot lose money." A stolen key can
+  still trade the account and possibly move funds between the account's
+  own balances and, if the unverified reading is right, into a vault.
+- Precise Hyperliquid wording is in "What a Hyperliquid agent key can
+  sign (state of knowledge)". The sentence "cannot withdraw to another
+  address" stays VERIFY.
 - Show the API-wallet expiry. Warn before it expires.
 - Fund the connected account with only what you will trade.
 
@@ -811,6 +846,12 @@ The table is append-only: no update, no delete, no cascade. Same idea as
 - Spike in credential-endpoint failures.
 - Unusual order pattern: off-market limits, wash-like fills, or a
   sudden drain of account equity.
+- Account-ledger watch: any non-trading movement Pluri did not
+  initiate (vault deposits, staking, transfers, withdrawals, agent
+  approvals or removals), and the agent disappearing from extraAgents.
+  The watch uses the master address only. It must not need the agent
+  key. The Hyperliquid info request for non-funding ledger updates,
+  and its rate cost, are VERIFY.
 - CloudTrail alert on KMS key policy changes. VERIFY.
 
 ### Key-service audit logs
@@ -975,6 +1016,11 @@ Sketch:
   chat, dry run by default.
 - Restore drill: restore a backup, re-apply revocations from the
   external audit copy, and prove a revoked key cannot open a session.
+- Hands-on testnet agent-permission test, run by the owner like the
+  live check: throwaway agent wallet, never mainnet, never the
+  production key. Attempt withdraw, usdSend, spotSend, usdClassTransfer,
+  vaultTransfer (deposit into a vault) and a staking deposit with the
+  agent key, and record which are refused.
 
 ---
 
@@ -994,12 +1040,13 @@ with the smallest dependency footprint. VERIFY.
 | C2 Migration and store | Tables, RLS, shred, append-only audit, restore re-applies revocations | Security-critical |
 | C3 Real key-service adapter behind a flag, hand-run check | Wrap/unwrap against AWS KMS with a throwaway key; OIDC trust policy | Security-critical |
 | C4 Session provider | Legs open a session without the executor seeing a secret; mismatch refused | Trading-critical and security-critical |
+| M1 Account-ledger watch | Alert on non-trading ledger movement Pluri did not initiate, and on the agent leaving extraAgents; master address only, no agent key | Security-critical |
 | G1 Order guardrails | Max notional and price band inside the OPEN PreflightChecker, before any send | Trading-critical |
 | C5 Write-only API endpoint with validation | Paste once, fingerprint only, rate limit, no echo; G1 must already exist before this endpoint goes live | Security-critical |
 | C6 Audit log and alerts | Who/what/when, no secrets, anomaly signals, restore drill | Security-critical |
 
 G1 belongs with the real PreflightChecker for OPEN orders. It is
-required before real money.
+required before real money. M1 is required before real money, after C4.
 
 Before real money:
 
@@ -1009,8 +1056,14 @@ Before real money:
 - Key-compromise drill: leak simulation, venue wallet removal, user
   notice.
 - Lawyer review of GDPR, deletion, and subprocessors.
-- Confirm from official Hyperliquid docs: API wallets cannot withdraw
-  to another address; list every agent-signable action.
+- Hands-on testnet agent-permission test with a throwaway agent
+  wallet: attempt withdraw, usdSend, spotSend, usdClassTransfer,
+  vaultTransfer and a staking deposit, and record which are refused.
+  Never mainnet. Never the production key.
+- M1 ledger watch running.
+- Confirm from official Hyperliquid docs the remaining unread
+  exchange-endpoint text. See "What a Hyperliquid agent key can sign
+  (state of knowledge)".
 
 ---
 
@@ -1092,7 +1145,8 @@ Confirm each item in the official docs before treating it as fact.
     https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint
 18. Hyperliquid: the full list of actions an agent can sign, including
     staking deposits and any balance-moving action.
-    Same exchange-endpoint docs.
+    Same exchange-endpoint docs. See "What a Hyperliquid agent key can
+    sign (state of knowledge)".
 19. Hyperliquid: whether an agent can be limited to one sub-account.
 20. Fly.io OIDC: exact IAM trust-policy conditions for one org and app.
     https://fly.io/docs/security/openid-connect/
@@ -1100,3 +1154,13 @@ Confirm each item in the official docs before treating it as fact.
 21. Google Cloud workload identity federation, if AWS is not used.
     Official Google Cloud docs.
 22. KMS SDK choice in C3: boto3 versus a smaller client.
+23. The unread remainder of the Hyperliquid exchange-endpoint page
+    (about 24 percent; the architect read the first 100,000 of about
+    123,889 characters).
+    https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint
+24. The exact Hyperliquid info request name and rate cost for
+    non-funding ledger updates, used by the account-ledger watch.
+    https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint
+25. The hands-on testnet agent-permission test: which of withdraw,
+    usdSend, spotSend, usdClassTransfer, vaultTransfer and staking
+    deposit the agent key is refused.
