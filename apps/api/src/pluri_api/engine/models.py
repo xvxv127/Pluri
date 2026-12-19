@@ -279,8 +279,11 @@ class OperationNotApplied(_AttemptEvent):
     """The unclear operation was not applied. The leg may be sent again.
 
     The machine does not know the action kind. Services that emit this event
-    must use it only for CANCEL, CANCEL_ALL and SET_LEVERAGE.
+    must use it only for CANCEL, CANCEL_ALL and SET_LEVERAGE. now_ms follows
+    the same early-lookup rule as LookupNotFound.
     """
+
+    now_ms: NonNegInt
 
 
 class ManualResolved(DomainModel):

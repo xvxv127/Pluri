@@ -645,6 +645,30 @@ def test_lookup_not_found_waits_when_conclusive_is_after_not_before() -> None:
     assert ready.status is LegStatus.NOT_PLACED
 
 
+def test_operation_not_applied_waits_when_conclusive_is_before_not_before() -> None:
+    unclear = _unclear_with_times(not_before=300, conclusive=100)
+    early = apply(
+        unclear, OperationNotApplied(sequence=3, attempt_no=1, now_ms=200)
+    )
+    assert early is unclear
+    ready = apply(
+        unclear, OperationNotApplied(sequence=3, attempt_no=1, now_ms=300)
+    )
+    assert ready.status is LegStatus.NOT_PLACED
+
+
+def test_operation_not_applied_waits_when_conclusive_is_after_not_before() -> None:
+    unclear = _unclear_with_times(not_before=100, conclusive=400)
+    early = apply(
+        unclear, OperationNotApplied(sequence=3, attempt_no=1, now_ms=200)
+    )
+    assert early is unclear
+    ready = apply(
+        unclear, OperationNotApplied(sequence=3, attempt_no=1, now_ms=400)
+    )
+    assert ready.status is LegStatus.NOT_PLACED
+
+
 def test_quantities_remain_decimal() -> None:
     filled = apply(
         leg_in(LegStatus.OPEN),
@@ -841,7 +865,10 @@ def test_operation_done_from_sending_and_unclear() -> None:
 def test_operation_not_applied_from_unclear_is_resendable() -> None:
     unclear = leg_in(LegStatus.UNCLEAR)
     missing = apply(
-        unclear, OperationNotApplied(sequence=next_seq(unclear), attempt_no=1)
+        unclear,
+        OperationNotApplied(
+            sequence=next_seq(unclear), attempt_no=1, now_ms=NOW_LATE
+        ),
     )
     assert missing.status is LegStatus.NOT_PLACED
     assert missing.attempts[-1].state is AttemptState.NOT_PLACED
@@ -859,7 +886,9 @@ def test_operation_done_is_illegal_on_the_wrong_attempt() -> None:
     with pytest.raises(IllegalTransition):
         apply(
             sending_leg,
-            OperationNotApplied(sequence=next_seq(sending_leg), attempt_no=1),
+            OperationNotApplied(
+                sequence=next_seq(sending_leg), attempt_no=1, now_ms=NOW_LATE
+            ),
         )
 
 
