@@ -11,7 +11,7 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID, uuid4
 
-from pluri_api.domain.enums import OrderStatus
+from pluri_api.domain.enums import OrderStatus, RequestType
 from pluri_api.domain.errors import (
     AuthFailed,
     ExchangeDown,
@@ -104,6 +104,7 @@ class ResultCode(StrEnum):
     INTENT_MISMATCH = "INTENT_MISMATCH"
     PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"
     UNEXPECTED_ERROR = "UNEXPECTED_ERROR"
+    KIND_NOT_SUPPORTED = "KIND_NOT_SUPPORTED"
 
 
 class PlaceClass(StrEnum):
@@ -196,17 +197,27 @@ class Executor:
     async def execute_stored_action(
         self, user_id: str, request_id: UUID
     ) -> ExecutionReport:
+        record, action = await self._repo.get_action(user_id, request_id)
+        if record.kind is not RequestType.OPEN:
+            return self._kind_blocked_report(action)
         specs = await self._repo.get_order_specs(user_id, request_id)
         plan = {
             leg_id: spec.to_intent(PLACEHOLDER_CLIENT_ORDER_ID)
             for leg_id, spec in specs.items()
         }
-        return await self.execute_action(user_id, request_id, plan)
+        return await self._execute_open_action(user_id, action, plan)
 
     async def execute_action(
         self, user_id: str, request_id: UUID, plan: OrderPlan
     ) -> ExecutionReport:
-        _record, action = await self._repo.get_action(user_id, request_id)
+        record, action = await self._repo.get_action(user_id, request_id)
+        if record.kind is not RequestType.OPEN:
+            return self._kind_blocked_report(action)
+        return await self._execute_open_action(user_id, action, plan)
+
+    async def _execute_open_action(
+        self, user_id: str, action: Action, plan: OrderPlan
+    ) -> ExecutionReport:
         reports: dict[UUID, LegReport] = {}
         pending: list[Leg] = []
         for leg in action.legs:
@@ -239,12 +250,26 @@ class Executor:
         )
         return ExecutionReport(legs=ordered, action_status=derive_action_status(rebuilt))
 
+    def _kind_blocked_report(self, action: Action) -> ExecutionReport:
+        reports = tuple(
+            LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED) for leg in action.legs
+        )
+        for item in reports:
+            logger.info("leg %s result %s", item.leg.leg_id, item.result.value)
+        return ExecutionReport(
+            legs=reports, action_status=derive_action_status(action)
+        )
+
     async def send_leg(
         self, user_id: str, leg_id: UUID, plan: OrderPlan
     ) -> LegReport:
         leg = await self._repo.get_leg(user_id, leg_id)
         if leg.status is not LegStatus.PENDING:
             return LegReport(leg=leg, result=ResultCode.SKIPPED_NOT_PENDING)
+
+        blocked = await self._refuse_unless_open(user_id, leg)
+        if blocked is not None:
+            return blocked
 
         intent = plan.get(leg_id)
         if intent is None or not _intent_matches_leg(intent, leg):
@@ -272,6 +297,29 @@ class Executor:
                 await session_cm.__aexit__(None, None, None)
             except Exception as exc:
                 logger.info("leg %s error %s", leg_id, type(exc).__name__)
+
+    async def _refuse_unless_open(self, user_id: str, leg: Leg) -> LegReport | None:
+        """Fail closed unless the stored action is OPEN. No session and no write."""
+        try:
+            record, _action = await self._repo.get_action(user_id, leg.request_id)
+        except NotFound:
+            logger.info("leg %s error %s", leg.leg_id, NotFound.__name__)
+            return LegReport(
+                leg=leg,
+                result=ResultCode.NOT_STARTED_STORAGE,
+                error_class=NotFound.__name__,
+            )
+        except (StorageBusy, StorageIntegrityError) as exc:
+            logger.info("leg %s error %s", leg.leg_id, type(exc).__name__)
+            return LegReport(
+                leg=leg,
+                result=ResultCode.NOT_STARTED_STORAGE,
+                error_class=type(exc).__name__,
+            )
+        if record.kind is not RequestType.OPEN:
+            logger.info("leg %s result %s", leg.leg_id, ResultCode.KIND_NOT_SUPPORTED.value)
+            return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
+        return None
 
     async def _claim_and_send(
         self,

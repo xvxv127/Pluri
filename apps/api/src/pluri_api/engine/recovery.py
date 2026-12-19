@@ -11,7 +11,7 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
-from pluri_api.domain.enums import OrderStatus
+from pluri_api.domain.enums import OrderStatus, RequestType
 from pluri_api.domain.errors import RateLimited
 from pluri_api.domain.models import ExchangeOrder, Instrument
 from pluri_api.engine.enums import LegStatus
@@ -97,6 +97,7 @@ class RecoveryResult(StrEnum):
     DEFERRED_RATE_LIMIT = "DEFERRED_RATE_LIMIT"
     COOLDOWN = "COOLDOWN"
     NEEDS_REVIEW_RECORDED = "NEEDS_REVIEW_RECORDED"
+    KIND_NOT_SUPPORTED = "KIND_NOT_SUPPORTED"
 
 
 @dataclass(frozen=True)
@@ -149,9 +150,30 @@ class RecoveryJob:
         now = self._clock.now_ms()
         open_ids = {item.leg.leg_id for item in listed}
         self._drop_closed(open_ids)
+        kind_cache: dict[tuple[str, UUID], RequestType | BaseException] = {}
+        blocked: dict[UUID, RecoveryItem] = {}
+        open_items: list[OpenAttempt] = []
+        for item in listed:
+            kind_or_error = await self._cached_kind(item.user_id, item.request_id, kind_cache)
+            if isinstance(kind_or_error, BaseException):
+                blocked[item.leg.leg_id] = self._done(
+                    item.leg,
+                    item.leg.attempts[-1].attempt_no,
+                    RecoveryResult.LOOKUP_FAILED,
+                    type(kind_or_error).__name__,
+                )
+                continue
+            if kind_or_error is not RequestType.OPEN:
+                blocked[item.leg.leg_id] = self._done(
+                    item.leg,
+                    item.leg.attempts[-1].attempt_no,
+                    RecoveryResult.KIND_NOT_SUPPORTED,
+                )
+                continue
+            open_items.append(item)
         cooling: list[OpenAttempt] = []
         eligible: list[OpenAttempt] = []
-        for item in listed:
+        for item in open_items:
             until = self._cooldown_until_ms.get(item.leg.leg_id)
             if until is not None and now < until:
                 cooling.append(item)
@@ -163,12 +185,15 @@ class RecoveryJob:
         deferred = eligible[limit:]
         for item in selected:
             self._last_tried_ms[item.leg.leg_id] = now
-        reports: dict[UUID, RecoveryItem] = {
-            item.leg.leg_id: RecoveryItem(
-                leg_id=item.leg.leg_id, result=RecoveryResult.COOLDOWN
-            )
-            for item in cooling
-        }
+        reports: dict[UUID, RecoveryItem] = dict(blocked)
+        reports.update(
+            {
+                item.leg.leg_id: RecoveryItem(
+                    leg_id=item.leg.leg_id, result=RecoveryResult.COOLDOWN
+                )
+                for item in cooling
+            }
+        )
         reports.update(
             {
                 item.leg.leg_id: RecoveryItem(
@@ -203,6 +228,7 @@ class RecoveryJob:
 
         ordered_ids = [item.leg.leg_id for item in cooling]
         ordered_ids.extend(item.leg.leg_id for item in eligible)
+        ordered_ids.extend(blocked)
         return RecoveryReport(legs=tuple(reports[leg_id] for leg_id in ordered_ids))
 
     def _drop_closed(self, open_ids: set[UUID]) -> None:
@@ -215,7 +241,27 @@ class RecoveryJob:
         tried = self._last_tried_ms.get(item.leg.leg_id, 0)
         return (tried, last.not_before_lookup_ms, str(item.leg.leg_id))
 
+    async def _cached_kind(
+        self,
+        user_id: str,
+        request_id: UUID,
+        cache: dict[tuple[str, UUID], RequestType | BaseException],
+    ) -> RequestType | BaseException:
+        key = (user_id, request_id)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            record, _action = await self._repo.get_action(user_id, request_id)
+        except (NotFound, StorageBusy, StorageIntegrityError) as exc:
+            cache[key] = exc
+            return exc
+        cache[key] = record.kind
+        return record.kind
+
     def _remember_result(self, leg_id: UUID, result: RecoveryResult) -> None:
+        if result is RecoveryResult.KIND_NOT_SUPPORTED:
+            return
         if result is RecoveryResult.FOUND_UNMAPPED:
             self._cooldown_until_ms[leg_id] = (
                 self._clock.now_ms() + self._config.unmapped_cooldown_ms
