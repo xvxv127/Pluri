@@ -13,6 +13,7 @@ from tests.exchanges.contract.harness import ContractHarness, FaultInjector
 from tests.exchanges.contract.harness_list import HARNESSES
 
 from pluri_api.domain.enums import (
+    CancelOutcome,
     ConnectionEventKind,
     CredentialStyle,
     ExchangeEnvironment,
@@ -39,6 +40,7 @@ from pluri_api.domain.errors import (
 )
 from pluri_api.domain.models import (
     Balance,
+    CancelAllResult,
     ExchangeOrder,
     Fill,
     FundingPayment,
@@ -101,6 +103,10 @@ _TRADING_TESTS = frozenset(
         "test_order_lookup_by_venue_id_finds_the_placed_order",
         "test_cancel_of_a_terminal_order_returns_its_final_state",
         "test_cancel_all_returns_every_order_that_was_open",
+        "test_cancel_all_with_nothing_open_returns_empty_items",
+        "test_cancel_all_instrument_filter_only_touches_that_instrument",
+        "test_cancel_all_marks_every_item_cancelled",
+        "test_cancel_all_never_marks_a_still_open_order_cancelled",
         "test_close_position_closes_the_open_size_without_flipping",
         "test_close_position_can_be_partial_and_hedge_sides_stay_separate",
         "test_reduce_only_that_does_not_reduce_is_rejected",
@@ -151,6 +157,18 @@ _TEST_CAPABILITIES: dict[str, frozenset[str]] = {
     "test_order_lookup_by_venue_id_finds_the_placed_order": frozenset({"trading"}),
     "test_cancel_of_a_terminal_order_returns_its_final_state": frozenset({"trading"}),
     "test_cancel_all_returns_every_order_that_was_open": frozenset(
+        {"trading", "supports_cancel_all"}
+    ),
+    "test_cancel_all_with_nothing_open_returns_empty_items": frozenset(
+        {"trading", "supports_cancel_all"}
+    ),
+    "test_cancel_all_instrument_filter_only_touches_that_instrument": frozenset(
+        {"trading", "supports_cancel_all"}
+    ),
+    "test_cancel_all_marks_every_item_cancelled": frozenset(
+        {"trading", "supports_cancel_all"}
+    ),
+    "test_cancel_all_never_marks_a_still_open_order_cancelled": frozenset(
         {"trading", "supports_cancel_all"}
     ),
     "test_close_position_closes_the_open_size_without_flipping": frozenset(
@@ -604,6 +622,15 @@ async def test_public_methods_raise_only_trading_errors(
         with pytest.raises((UnknownOutcome, ExchangeDown)):
             await _call(harness, adapter, session, instrument, operation)
         return
+    if operation == "cancel_all" and kind == "TIMEOUT_AFTER_SEND":
+        near, _farther = _resting_buy_prices(instrument, MID)
+        await adapter.place_order(session, _limit(harness, instrument, "unclear-all", near))
+        result = await adapter.cancel_all(session, instrument)
+        assert isinstance(result, CancelAllResult)
+        assert result.items
+        assert all(item.outcome is CancelOutcome.UNKNOWN for item in result.items)
+        assert all(item.conclusive_after_ms is not None for item in result.items)
+        return
     with pytest.raises(expected):
         await _call(harness, adapter, session, instrument, operation)
 
@@ -906,11 +933,79 @@ async def test_cancel_all_returns_every_order_that_was_open(harness: ContractHar
     await adapter.place_order(session, _limit(harness, instrument, "a", near))
     await adapter.place_order(session, _limit(harness, instrument, "b", farther))
     closed = await adapter.cancel_all(session, instrument)
-    assert {order.client_order_id: order.status for order in closed} == {
-        harness.client_id("a"): OrderStatus.CANCELLED,
-        harness.client_id("b"): OrderStatus.CANCELLED,
+    assert {item.client_order_id: item.outcome for item in closed.items} == {
+        harness.client_id("a"): CancelOutcome.CANCELLED,
+        harness.client_id("b"): CancelOutcome.CANCELLED,
     }
     assert await adapter.get_open_orders(session) == []
+
+
+async def test_cancel_all_with_nothing_open_returns_empty_items(
+    harness: ContractHarness,
+) -> None:
+    """A venue with nothing open returns an empty items list."""
+    adapter, session, instrument = _ready(harness)
+    result = await adapter.cancel_all(session, instrument)
+    assert result.items == []
+    assert await adapter.get_open_orders(session) == []
+
+
+async def test_cancel_all_instrument_filter_only_touches_that_instrument(
+    harness: ContractHarness,
+) -> None:
+    """cancel_all with an instrument cancels only that instrument's open orders."""
+    tradable = [item for item in harness.instruments() if item.api_tradable]
+    if len(tradable) < 2:
+        pytest.skip("this harness offers only one tradable instrument")
+    adapter, session, first = _ready(harness)
+    second = tradable[1]
+    harness.set_market(second.canonical_symbol, MID, SPREAD)
+    near_first, _farther = _resting_buy_prices(first, MID)
+    near_second, _farther_second = _resting_buy_prices(second, MID)
+    await adapter.place_order(session, _limit(harness, first, "keep-filter-a", near_first))
+    kept = await adapter.place_order(
+        session, _limit(harness, second, "keep-filter-b", near_second)
+    )
+    result = await adapter.cancel_all(session, first)
+    assert {item.client_order_id for item in result.items} == {
+        harness.client_id("keep-filter-a")
+    }
+    assert all(item.outcome is CancelOutcome.CANCELLED for item in result.items)
+    leftover = await adapter.get_open_orders(session)
+    assert [order.client_order_id for order in leftover] == [kept.client_order_id]
+
+
+async def test_cancel_all_marks_every_item_cancelled(harness: ContractHarness) -> None:
+    """After a plain cancel_all, every returned item is CANCELLED."""
+    adapter, session, instrument = _ready(harness)
+    near, farther = _resting_buy_prices(instrument, MID)
+    await adapter.place_order(session, _limit(harness, instrument, "plain-a", near))
+    await adapter.place_order(session, _limit(harness, instrument, "plain-b", farther))
+    result = await adapter.cancel_all(session, None)
+    assert result.items
+    assert all(item.outcome is CancelOutcome.CANCELLED for item in result.items)
+    assert result.still_open() == []
+
+
+async def test_cancel_all_never_marks_a_still_open_order_cancelled(
+    harness: ContractHarness,
+) -> None:
+    """A still-open order in the result cannot have outcome CANCELLED."""
+    adapter, session, instrument = _ready(harness)
+    near, farther = _resting_buy_prices(instrument, MID)
+    await adapter.place_order(session, _limit(harness, instrument, "open-a", near))
+    await adapter.place_order(session, _limit(harness, instrument, "open-b", farther))
+    result = await adapter.cancel_all(session, instrument)
+    open_ids = {
+        order.exchange_order_id
+        for order in await adapter.get_open_orders(session)
+        if order.exchange_order_id is not None
+    }
+    for item in result.items:
+        if item.exchange_order_id in open_ids:
+            assert item.outcome is not CancelOutcome.CANCELLED
+        if item.outcome is CancelOutcome.CANCELLED:
+            assert item.exchange_order_id not in open_ids
 
 
 async def test_close_position_closes_the_open_size_without_flipping(
@@ -1772,7 +1867,7 @@ class _ReadOnlyStub(ExchangeAdapter):
         self,
         session: AdapterSession,
         instrument: Instrument | None,
-    ) -> list[ExchangeOrder]:
+    ) -> CancelAllResult:
         raise NotSupported("cancel_all")
 
     async def close_position(

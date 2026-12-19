@@ -363,9 +363,9 @@ async def test_cancel_all_returns_every_open_order() -> None:
         ),
     )
     cancelled = await adapter.cancel_all(session, instrument)
-    assert {order.client_order_id: order.status for order in cancelled} == {
-        "a": OrderStatus.CANCELLED,
-        "b": OrderStatus.CANCELLED,
+    assert {item.client_order_id: item.outcome.value for item in cancelled.items} == {
+        "a": "CANCELLED",
+        "b": "CANCELLED",
     }
     assert await adapter.get_open_orders(session) == []
 

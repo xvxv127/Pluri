@@ -6,6 +6,7 @@ from pydantic import ValidationError
 
 from pluri_api.domain.enums import (
     AccountStatus,
+    CancelOutcome,
     LegPolicy,
     MarginMode,
     OrderSide,
@@ -16,7 +17,16 @@ from pluri_api.domain.enums import (
     RequestType,
     TimeInForce,
 )
-from pluri_api.domain.models import Balance, ExchangeOrder, Fill, Instrument, OrderIntent, Position
+from pluri_api.domain.models import (
+    Balance,
+    CancelAllItem,
+    CancelAllResult,
+    ExchangeOrder,
+    Fill,
+    Instrument,
+    OrderIntent,
+    Position,
+)
 
 _INSTRUMENT = {
     "canonical_symbol": "BTC-USD",
@@ -353,3 +363,61 @@ def test_exchange_order_filled_quantity_rules() -> None:
         )
     with pytest.raises(ValidationError):
         ExchangeOrder.model_validate(_reported_order(raw_status="x" * 129))
+
+
+def _cancel_item(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "exchange_order_id": "9001",
+        "client_order_id": "abc123",
+        "instrument": _INSTRUMENT,
+        "outcome": "UNKNOWN",
+        "conclusive_after_ms": 1_800_000,
+        "reason": None,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def test_cancel_all_unknown_with_conclusive_time_is_accepted() -> None:
+    item = CancelAllItem.model_validate(_cancel_item())
+    assert item.outcome is CancelOutcome.UNKNOWN
+    assert item.conclusive_after_ms == 1_800_000
+
+
+def test_cancel_all_conclusive_time_on_cancelled_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="only when outcome is UNKNOWN"):
+        CancelAllItem.model_validate(
+            _cancel_item(outcome="CANCELLED", conclusive_after_ms=1_800_000)
+        )
+
+
+def test_cancel_all_conclusive_time_rejects_bool_and_negative() -> None:
+    with pytest.raises(ValidationError):
+        CancelAllItem.model_validate(_cancel_item(conclusive_after_ms=True))
+    with pytest.raises(ValidationError):
+        CancelAllItem.model_validate(_cancel_item(conclusive_after_ms=-1))
+
+
+def test_cancel_all_empty_reason_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="empty string"):
+        CancelAllItem.model_validate(_cancel_item(reason=""))
+
+
+def test_cancel_all_still_open_returns_non_cancelled_items() -> None:
+    cancelled = CancelAllItem.model_validate(
+        _cancel_item(outcome="CANCELLED", conclusive_after_ms=None)
+    )
+    rejected = CancelAllItem.model_validate(
+        _cancel_item(
+            exchange_order_id="9002",
+            outcome="REJECTED",
+            conclusive_after_ms=None,
+            reason="still open",
+        )
+    )
+    unknown = CancelAllItem.model_validate(_cancel_item(exchange_order_id="9003"))
+    result = CancelAllResult(
+        items=[cancelled, rejected, unknown],
+        local_unresolved=False,
+    )
+    assert [item.exchange_order_id for item in result.still_open()] == ["9002", "9003"]

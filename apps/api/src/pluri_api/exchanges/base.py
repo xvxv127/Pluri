@@ -7,6 +7,7 @@ from pluri_api.domain.enums import MarginMode, PositionSide
 from pluri_api.domain.errors import TradingError
 from pluri_api.domain.models import (
     Balance,
+    CancelAllResult,
     DomainModel,
     ExchangeOrder,
     Fill,
@@ -40,9 +41,11 @@ class CredentialCheck(DomainModel):
 class ExchangeAdapter(ABC):
     """Translate between Pluri and one venue. An adapter contains no business logic.
 
-    place_order, close_position, cancel_order, and cancel_all must never retry
+    place_order, close_position, and cancel_order must never retry
     internally. A timeout or any unclear result raises UnknownOutcome; the caller
-    resolves it by looking the order up with the client order id. Adapters never
+    resolves it by looking the order up with the client order id. cancel_all
+    never retries. It raises a TradingError only when nothing was sent. Once any
+    send has happened it returns a per-order result. Adapters never
     log secrets, request signatures, or full request bodies. Adapters never
     present simulated data as real. Money values are Decimal, never binary floats.
 
@@ -207,11 +210,15 @@ class ExchangeAdapter(ABC):
         self,
         session: AdapterSession,
         instrument: Instrument | None,
-    ) -> list[ExchangeOrder]:
+    ) -> CancelAllResult:
         """Cancel open orders once. None means every instrument. Never retry.
 
-        Return every order that was open at call time, each with its resulting state.
-        Raise UnknownOutcome if it cannot be told which of them were cancelled.
+        Raise a TradingError only when nothing was sent: the open-orders read
+        failed, or validation, auth, rate limit, or a connect failure happened
+        before the first send. Once any send has happened, never raise. Return
+        the full per-order result. Use UNKNOWN for an unclear send and set
+        conclusive_after_ms. Use NOT_SENT for orders whose batch was never sent.
+        A venue with nothing open returns an empty items list.
         """
 
     @abstractmethod

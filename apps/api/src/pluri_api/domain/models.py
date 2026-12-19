@@ -4,6 +4,7 @@ from typing import Annotated
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 from pluri_api.domain.enums import (
+    CancelOutcome,
     MarginMode,
     OrderSide,
     OrderStatus,
@@ -137,6 +138,51 @@ class ExchangeOrder(DomainModel):
         if self.status is OrderStatus.FILLED and self.filled_quantity != self.quantity:
             raise ValueError("FILLED requires filled_quantity equal to quantity")
         return self
+
+
+class CancelAllItem(DomainModel):
+    """One open order and what cancel_all did with it."""
+
+    exchange_order_id: str
+    client_order_id: str | None = None
+    instrument: Instrument
+    outcome: CancelOutcome
+    conclusive_after_ms: int | None = None
+    # Fixed Pluri text, or an exchange text the adapter has already redacted.
+    reason: str | None = None
+
+    @field_validator("conclusive_after_ms", mode="before")
+    @classmethod
+    def conclusive_after_ms_is_plain_int(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("conclusive_after_ms must be a non-negative whole number")
+        return value
+
+    @field_validator("reason")
+    @classmethod
+    def reason_is_not_empty(cls, value: str | None) -> str | None:
+        if value == "":
+            raise ValueError("reason may not be an empty string")
+        return value
+
+    @model_validator(mode="after")
+    def conclusive_time_only_when_unknown(self) -> "CancelAllItem":
+        if self.conclusive_after_ms is not None and self.outcome is not CancelOutcome.UNKNOWN:
+            raise ValueError("conclusive_after_ms may be set only when outcome is UNKNOWN")
+        return self
+
+
+class CancelAllResult(DomainModel):
+    """Per-order result of cancel_all. local_unresolved means the picture may be incomplete."""
+
+    items: list[CancelAllItem]
+    local_unresolved: bool
+
+    def still_open(self) -> list[CancelAllItem]:
+        """Items whose outcome is not CANCELLED."""
+        return [item for item in self.items if item.outcome is not CancelOutcome.CANCELLED]
 
 
 class Fill(DomainModel):
