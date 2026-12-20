@@ -79,6 +79,7 @@ class KmsConfig:
     current_version: int
     connect_timeout_s: float = 2
     read_timeout_s: float = 3
+    # total attempts including the first call; default 2 = one retry
     max_attempts: int = 2
 
     def __post_init__(self) -> None:
@@ -150,7 +151,7 @@ def default_kms_client(config: KmsConfig) -> object:
         config=Config(
             connect_timeout=config.connect_timeout_s,
             read_timeout=config.read_timeout_s,
-            retries={"max_attempts": config.max_attempts, "mode": "standard"},
+            retries={"total_max_attempts": config.max_attempts, "mode": "standard"},
         ),
     )
 

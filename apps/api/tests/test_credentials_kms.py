@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import sys
+import types
 from collections.abc import Callable
 from pathlib import Path
 
@@ -25,6 +27,7 @@ from pluri_api.credentials.kms_key_service import (
     KmsKeyRewrapper,
     KmsKeyUnwrapper,
     KmsKeyWrapper,
+    default_kms_client,
     kms_encryption_context,
 )
 from pluri_api.domain.enums import ExchangeEnvironment
@@ -355,6 +358,48 @@ def test_envelope_round_trip_through_fake_kms() -> None:
     assert {key: value.get_secret_value() for key, value in opened.items()} == {
         key: value.get_secret_value() for key, value in hyperliquid_secrets().items()
     }
+
+
+def test_default_client_uses_total_max_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    class _Config:
+        def __init__(self, **kwargs: object) -> None:
+            captured["config"] = kwargs
+
+    fake_boto3 = types.ModuleType("boto3")
+
+    def _client(service: str, **kwargs: object) -> object:
+        captured["service"] = service
+        captured["client"] = kwargs
+        return object()
+
+    fake_boto3.client = _client  # type: ignore[attr-defined]
+    fake_botocore = types.ModuleType("botocore")
+    fake_botocore_config = types.ModuleType("botocore.config")
+    fake_botocore_config.Config = _Config  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "boto3", fake_boto3)
+    monkeypatch.setitem(sys.modules, "botocore", fake_botocore)
+    monkeypatch.setitem(sys.modules, "botocore.config", fake_botocore_config)
+
+    config = KmsConfig(
+        key_arns={1: _ARN_1},
+        current_version=1,
+        connect_timeout_s=2,
+        read_timeout_s=3,
+        max_attempts=2,
+    )
+    default_kms_client(config)
+    built = captured["config"]
+    assert isinstance(built, dict)
+    retries = built["retries"]
+    assert isinstance(retries, dict)
+    assert retries["total_max_attempts"] == 2
+    assert retries["mode"] == "standard"
+    assert "max_attempts" not in retries
+    assert built["connect_timeout"] == 2
+    assert built["read_timeout"] == 3
+    assert captured["service"] == "kms"
 
 
 def test_importing_the_adapter_does_not_import_boto3() -> None:
