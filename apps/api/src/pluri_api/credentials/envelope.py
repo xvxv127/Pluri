@@ -27,20 +27,29 @@ def canonical_secret_bytes(secrets: dict[str, SecretStr]) -> bytes:
     if len(secrets) > _MAX_FIELDS:
         raise InvalidSecretShape()
     plain: dict[str, str] = {}
-    for key, value in secrets.items():
-        if not isinstance(key, str) or key == "":
-            raise InvalidSecretShape()
-        if not isinstance(value, SecretStr):
-            raise InvalidSecretShape()
-        text = value.get_secret_value()
-        if not isinstance(text, str) or text == "":
-            raise InvalidSecretShape()
-        if len(text) > _MAX_VALUE_CHARS:
-            raise InvalidSecretShape()
-        plain[key] = text
-    return json.dumps(plain, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
+    try:
+        for key, value in secrets.items():
+            if not isinstance(key, str) or key == "":
+                raise InvalidSecretShape()
+            if len(key) > _MAX_VALUE_CHARS:
+                raise InvalidSecretShape()
+            key.encode("utf-8")
+            if not isinstance(value, SecretStr):
+                raise InvalidSecretShape()
+            text = value.get_secret_value()
+            if not isinstance(text, str) or text == "":
+                raise InvalidSecretShape()
+            if len(text) > _MAX_VALUE_CHARS:
+                raise InvalidSecretShape()
+            text.encode("utf-8")
+            plain[key] = text
+        return json.dumps(
+            plain, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    except InvalidSecretShape:
+        raise
+    except Exception:
+        raise InvalidSecretShape() from None
 
 
 def fingerprint_for(canonical_plaintext: bytes) -> str:
@@ -49,6 +58,8 @@ def fingerprint_for(canonical_plaintext: bytes) -> str:
     A low-entropy password would be guessable from eight hex characters of a
     hash. Exchange agent keys and API secrets are random, so this display
     value is not a practical oracle.
+    Identical secrets give identical fingerprints, so a database holder can
+    see that two records share a secret; acceptable for random keys.
     """
 
     digest = hashlib.sha256(_FINGERPRINT_DOMAIN + canonical_plaintext).hexdigest()
@@ -98,13 +109,16 @@ class EnvelopeCipher:
             raise InvalidContext()
         canonical = canonical_secret_bytes(secrets)
         generated = self._wrapper.generate_data_key(context)
-        dek_bytes = bytearray(generated.plaintext_dek)
-        data_key = DataKey(bytes(dek_bytes))
+        raw_dek = generated.plaintext_dek
+        dek_bytes = raw_dek if isinstance(raw_dek, bytearray) else bytearray(raw_dek)
+        data_key: DataKey | None = None
         try:
+            data_key = DataKey(bytes(dek_bytes))
             nonce, ciphertext = seal(canonical, data_key, context.to_aad())
         finally:
             wipe_bytes(dek_bytes)
-            data_key.wipe()
+            if data_key is not None:
+                data_key.wipe()
         return SealedSecret(
             ciphertext=ciphertext,
             nonce=nonce,

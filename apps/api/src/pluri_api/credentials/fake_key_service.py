@@ -144,6 +144,9 @@ class FakeKeyService:
         self._raise_if_fault()
         if role is not KeyServiceRole.ROTATION:
             raise KeyServiceDenied()
+        new_slot = (master_key_id, new_master_key_version)
+        if new_slot not in self._keys or not self._enabled.get(new_slot, False):
+            raise KeyServiceUnavailable()
         plaintext = self.unwrap_data_key(
             wrapped_dek,
             master_key_id,
