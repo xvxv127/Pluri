@@ -14,7 +14,7 @@ from pydantic import SecretStr
 from tests.engine.executor_support import make_executor, make_order, plan_intent, store_action
 from tests.test_credentials_support import pair
 
-from pluri_api.credentials.context import CredentialContext
+from pluri_api.credentials.context import CredentialContext, context_for_record
 from pluri_api.credentials.envelope import EnvelopeOpener, SealedSecret
 from pluri_api.credentials.errors import DecryptionFailed, SessionUnavailable
 from pluri_api.credentials.fake_key_service import FakeFault, FakeKeyService, KeyServiceRole
@@ -140,14 +140,14 @@ class StoreDouble:
 
 
 def _context(account_id: UUID, record_id: UUID) -> CredentialContext:
-    return CredentialContext(
-        user_id=USER,
-        account_id=str(account_id),
-        exchange_code=EXCHANGE,
-        environment=ExchangeEnvironment.TESTNET,
-        record_id=str(record_id),
-        schema_version=1,
-        credential_version=1,
+    return context_for_record(
+        USER,
+        account_id,
+        EXCHANGE,
+        ExchangeEnvironment.TESTNET,
+        record_id,
+        1,
+        1,
     )
 
 
@@ -362,6 +362,33 @@ async def test_refusals_are_provider_unavailable(kind: str) -> None:
     await provider.aclose()
 
 
+class BoomFactory:
+    async def build(
+        self,
+        exchange_code: str,
+        environment: ExchangeEnvironment,
+        external_account_ref: str,
+    ) -> FakeRuntime:
+        del exchange_code, environment, external_account_ref
+        raise RuntimeError("factory down")
+
+
+async def test_runtime_factory_failure_never_unwraps() -> None:
+    store, service, _account_id, _record_id, _sealed = await _ready()
+    handle = CountingHandle(service.handle(KeyServiceRole.WORKER))
+    provider = CredentialSessionProvider(
+        store,
+        EnvelopeOpener(handle),  # type: ignore[arg-type]
+        BoomFactory(),
+        _clock,
+    )
+    with pytest.raises(SessionUnavailable):
+        async with provider.open(USER, ACCOUNT_REF, EXCHANGE):
+            raise AssertionError("yielded")
+    assert handle.unwraps == 0
+    await provider.aclose()
+
+
 async def test_session_open_audit_precedes_unwrap() -> None:
     store, service, _account_id, _record_id, _sealed = await _ready()
     handle = AuditOrderHandle(service.handle(KeyServiceRole.WORKER), store)
@@ -462,9 +489,15 @@ async def test_exit_drops_session_and_aclose_refuses() -> None:
 
 
 class FailTransport(httpx.AsyncBaseTransport):
+    def __init__(self) -> None:
+        self.closed = False
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         del request
         raise AssertionError("network request sent")
+
+    async def aclose(self) -> None:
+        self.closed = True
 
 
 async def test_hyperliquid_factory_builds_without_network() -> None:
@@ -479,6 +512,47 @@ async def test_hyperliquid_factory_builds_without_network() -> None:
     await runtime.aclose()
     with pytest.raises(CredentialUnavailable):
         await factory.build(EXCHANGE, ExchangeEnvironment.LIVE, VENUE)
+
+
+async def test_malformed_account_ref_closes_both_clients() -> None:
+    info_transport = FailTransport()
+    exchange_transport = FailTransport()
+    factory = HyperliquidRuntimeFactory(
+        info_transport=info_transport,
+        exchange_transport=exchange_transport,
+        clock_ms=_clock,
+    )
+    with pytest.raises(Exception) as caught:
+        await factory.build(EXCHANGE, ExchangeEnvironment.TESTNET, "not-an-address")
+    rendered = repr(caught.value) + str(caught.value)
+    assert "not-an-address" not in rendered
+    assert VENUE not in rendered
+    assert info_transport.closed is True
+    assert exchange_transport.closed is True
+
+
+async def test_helper_context_opens_and_uppercase_uuid_fails() -> None:
+    store, service, account_id, record_id, sealed = await _ready()
+    while str(account_id).upper() == str(account_id) and str(record_id).upper() == str(
+        record_id
+    ):
+        store, service, account_id, record_id, sealed = await _ready()
+    provider, _factory = _provider(store, service)
+    async with provider.open(USER, ACCOUNT_REF, EXCHANGE) as (_adapter, session):
+        assert session.secrets[AGENT_SECRET_NAME].get_secret_value() == AGENT_KEY
+    await provider.aclose()
+    opener = EnvelopeOpener(service.handle(KeyServiceRole.WORKER))
+    uppercase = CredentialContext(
+        user_id=USER,
+        account_id=str(account_id).upper(),
+        exchange_code=EXCHANGE,
+        environment=ExchangeEnvironment.TESTNET,
+        record_id=str(record_id).upper(),
+        schema_version=1,
+        credential_version=1,
+    )
+    with pytest.raises(DecryptionFailed):
+        opener.open_secret(sealed, uppercase)
 
 
 async def test_ambiguous_active_logs_class_name_only(
