@@ -37,6 +37,12 @@ class HyperliquidReferencePriceSource:
         self._meta_lock = asyncio.Lock()
         self._meta_inflight: asyncio.Task[tuple[object, float]] | None = None
 
+    def _forget_meta_fetch(self, task: asyncio.Task[tuple[object, float]]) -> None:
+        if self._meta_inflight is task:
+            self._meta_inflight = None
+        if not task.cancelled():
+            task.exception()
+
     async def prices_for(self, instrument: Instrument) -> ReferencePrices:
         meta, meta_at = await self._meta_and_ctxs()
         mids = await self._info.post_info("allMids")
@@ -56,21 +62,15 @@ class HyperliquidReferencePriceSource:
                 and now - self._meta_fetched_at < self._cache_ttl_s
             ):
                 return self._meta, self._meta_fetched_at
-            if self._meta_inflight is None:
-                self._meta_inflight = asyncio.create_task(self._fetch_meta())
             task = self._meta_inflight
-        try:
-            payload, fetched_at = await task
-        except Exception:
-            async with self._meta_lock:
-                if self._meta_inflight is task:
-                    self._meta_inflight = None
-            raise
+            if task is None or task.done():
+                task = asyncio.create_task(self._fetch_meta())
+                task.add_done_callback(self._forget_meta_fetch)
+                self._meta_inflight = task
+        payload, fetched_at = await asyncio.shield(task)
         async with self._meta_lock:
-            if self._meta_inflight is task:
-                self._meta = payload
-                self._meta_fetched_at = fetched_at
-                self._meta_inflight = None
+            self._meta = payload
+            self._meta_fetched_at = fetched_at
         return payload, fetched_at
 
     async def _fetch_meta(self) -> tuple[object, float]:
