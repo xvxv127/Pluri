@@ -22,6 +22,11 @@ USER = "user-1"
 OTHER = "user-2"
 NOW = 1_000
 SCHEMA = "hyperliquid.agent.v1"
+TESTNET_ONLY = frozenset({ExchangeEnvironment.TESTNET})
+
+
+async def open_session(store, user: str = USER, ref: str = "acct-1", now: int = NOW):
+    return await store.open_for_session(user, ref, "hyperliquid", now, TESTNET_ONLY)
 
 
 def sealed(version: int = 1) -> SealedSecret:
@@ -58,13 +63,24 @@ async def check_full_lifecycle(store) -> None:
     assert meta.account_status is AccountStatus.CONNECTING
     pending = await store.get_pending(record_id)
     assert pending.record_id == record_id
+    assert pending.account_ref == "acct-1"
+    assert pending.external_account_ref == "venue-1"
+    assert pending.schema_name == SCHEMA
     await store.activate(record_id, NOW + 10_000, NOW + 1)
-    opened = await store.open_for_session(USER, "acct-1", "hyperliquid", NOW + 2)
+    opened = await open_session(store, USER, "acct-1", NOW + 2)
     assert opened.record_id == record_id
     assert opened.sealed.fingerprint == blob.fingerprint
+    assert opened.account_ref == "acct-1"
+    assert opened.external_account_ref == "venue-1"
+    assert opened.schema_name == SCHEMA
+    assert opened.agent_valid_until_ms == NOW + 10_000
+    rendered = repr(opened) + str(opened)
+    assert rendered == "StoredCredentialForSession()StoredCredentialForSession()"
+    assert "acct-1" not in rendered
+    assert "venue-1" not in rendered
     await store.revoke(USER, record_id, NOW + 3, "USER", USER)
     with pytest.raises(CredentialUnavailable):
-        await store.open_for_session(USER, "acct-1", "hyperliquid", NOW + 4)
+        await open_session(store, USER, "acct-1", NOW + 4)
 
 
 async def check_metadata_hides_secrets(store) -> None:
@@ -95,7 +111,7 @@ async def check_cross_user_is_not_found(store) -> None:
     with pytest.raises(CredentialNotFound):
         await store.revoke(OTHER, record_id, NOW, "USER", OTHER)
     with pytest.raises(CredentialNotFound):
-        await store.open_for_session(OTHER, "acct-1", "hyperliquid", NOW)
+        await open_session(store, OTHER, "acct-1", NOW)
 
 
 async def check_venue_slot_rules(store) -> None:
@@ -137,14 +153,14 @@ async def check_one_pending_and_one_active(store) -> None:
 async def check_open_refuses_non_active(store) -> None:
     account_id = await _account(store)
     with pytest.raises((CredentialUnavailable, CredentialNotFound)):
-        await store.open_for_session(USER, "acct-1", "hyperliquid", NOW)
+        await open_session(store, USER, "acct-1", NOW)
     record_id = uuid4()
     await store.put(USER, account_id, record_id, sealed(), SCHEMA, NOW)
     with pytest.raises(CredentialUnavailable):
-        await store.open_for_session(USER, "acct-1", "hyperliquid", NOW + 1)
+        await open_session(store, USER, "acct-1", NOW + 1)
     await store.invalidate(record_id, "GATE_FAILED", NOW + 2)
     with pytest.raises(CredentialUnavailable):
-        await store.open_for_session(USER, "acct-1", "hyperliquid", NOW + 3)
+        await open_session(store, USER, "acct-1", NOW + 3)
 
 
 async def check_wrapped_key_destroyed(store) -> None:
@@ -183,7 +199,7 @@ async def check_reconnect_after_revoke(store) -> None:
     assert meta.credential_status == "PENDING"
     assert meta.account_status is AccountStatus.CONNECTING
     await store.activate(second, None, NOW + 4)
-    opened = await store.open_for_session(USER, "acct-1", "hyperliquid", NOW + 5)
+    opened = await open_session(store, USER, "acct-1", NOW + 5)
     assert opened.record_id == second
     assert opened.credential_version == 2
     assert opened.sealed.fingerprint == blob.fingerprint
@@ -219,6 +235,32 @@ async def check_next_version_cross_user(store) -> None:
         await store.next_credential_version(OTHER, account_id)
 
 
+async def check_live_environment_refused_before_audit(store) -> None:
+    account_id = await store.create_account(
+        USER,
+        "acct-1",
+        "hyperliquid",
+        "venue-1",
+        ExchangeEnvironment.LIVE,
+        "main",
+        NOW,
+    )
+    record_id = uuid4()
+    await store.put(USER, account_id, record_id, sealed(), SCHEMA, NOW)
+    await store.activate(record_id, None, NOW + 1)
+    with pytest.raises(CredentialUnavailable) as caught:
+        await store.open_for_session(USER, "acct-1", "hyperliquid", NOW + 2, TESTNET_ONLY)
+    assert type(caught.value) is CredentialUnavailable
+    opened = await store.open_for_session(
+        USER,
+        "acct-1",
+        "hyperliquid",
+        NOW + 3,
+        frozenset({ExchangeEnvironment.LIVE}),
+    )
+    assert opened.environment is ExchangeEnvironment.LIVE
+
+
 async def check_memory_audit_failure(store) -> None:
     account_id = await _account(store)
     record_id = uuid4()
@@ -226,8 +268,8 @@ async def check_memory_audit_failure(store) -> None:
     await store.activate(record_id, None, NOW + 1)
     store.arm_audit_failure()
     with pytest.raises(InjectedAuditFailure):
-        await store.open_for_session(USER, "acct-1", "hyperliquid", NOW + 2)
-    opened = await store.open_for_session(USER, "acct-1", "hyperliquid", NOW + 3)
+        await open_session(store, USER, "acct-1", NOW + 2)
+    opened = await open_session(store, USER, "acct-1", NOW + 3)
     assert opened.record_id == record_id
 
 
@@ -247,7 +289,7 @@ async def check_memory_restore_drill(store) -> None:
     assert row.status == "REVOKED"
     assert row.wrapped_dek is None
     with pytest.raises(CredentialUnavailable):
-        await clone.open_for_session(USER, "acct-1", "hyperliquid", NOW + 4)
+        await open_session(clone, USER, "acct-1", NOW + 4)
 
 
 MEMORY_CHECKS = [
@@ -264,6 +306,7 @@ MEMORY_CHECKS = [
     check_reconnect_version_one_refused,
     check_invalid_then_next_version,
     check_next_version_cross_user,
+    check_live_environment_refused_before_audit,
     check_memory_audit_failure,
     check_memory_restore_drill,
 ]
@@ -282,4 +325,5 @@ SHARED_CHECKS = [
     check_reconnect_version_one_refused,
     check_invalid_then_next_version,
     check_next_version_cross_user,
+    check_live_environment_refused_before_audit,
 ]

@@ -443,10 +443,12 @@ Related account metadata, not inside the secret blob:
 The blob is opaque after encryption. Before encryption the backend
 validates a schema:
 
-- Hyperliquid: master address plus agent private key. The adapter session
-  already expects secret name `hl_testnet_agent_private_key` for testnet
-  live checks. Production naming is a later decision; the store stays
-  generic.
+- Hyperliquid: the sealed secret is the agent private key only, in the
+  field `agent_private_key` for schema `hyperliquid.agent.v1`. The master
+  address is plaintext account metadata (`external_account_ref`), not
+  sealed. The adapter session already expects secret name
+  `hl_testnet_agent_private_key` for testnet live checks. Production
+  naming is a later decision; the store stays generic.
 - Later API-key venues: API key, API secret, and passphrase where the
   venue requires one.
 
@@ -566,15 +568,23 @@ crypto API.
 
 1. Trading worker receives a leg with `user_id`, `account_ref`,
    `exchange_code`.
-2. Load credentials for that user and account. If there is zero or
-   more than one `ACTIVE` record, refuse to open a session, report
-   `PROVIDER_UNAVAILABLE`, and raise an alert.
-3. Write the session-open audit row BEFORE the key is unwrapped. If
-   that write fails, the session does not open.
-4. Ask the key service to unwrap the data key.
-5. Decrypt with the same associated data. Any mismatch fails closed.
-6. Build `AdapterSession` and yield it to the executor.
-7. When `open()` exits, drop the session. Update `last_used_at`.
+2. Call `open_for_session` for that user and account. If the account
+   is `ACTIVE` and there is zero or more than one `ACTIVE` record,
+   refuse with `AmbiguousActiveCredential`. The provider logs that
+   class name. The executor reports `PROVIDER_UNAVAILABLE`. C6 raises
+   the alert. A LIVE account, when LIVE is not allowed, is refused
+   before the session-open audit row.
+3. Write the session-open audit row BEFORE the key is unwrapped, and
+   update `last_used_ms` in the same load. If that write fails, the
+   session does not open.
+4. After the match checks and the expiry check, get or build the
+   account runtime. If that fails, the key is not unwrapped.
+5. Build the credential context with `context_for_record`, then ask
+   the key service to unwrap the data key.
+6. Decrypt with the same associated data. Any mismatch fails closed.
+7. Map the secrets, build `AdapterSession`, and yield it to the executor.
+8. When `open()` exits, drop the session. `last_used_ms` is already
+   updated when the session material is loaded, not when `open()` exits.
 
 The executor already treats a provider failure as `PROVIDER_UNAVAILABLE`
 and does not send. A session that does not match the leg is also
@@ -929,7 +939,10 @@ Phase 2, trading worker:
      until the official meaning of a missing value is confirmed.
      VERIFY. Flip to `INVALID`.
    - On a later check, "no longer listed or expired" becomes `INVALID`
-     / `AUTH_FAILED`.
+     / `AUTH_FAILED`. That flip, and the user warning before expiry,
+     are done by the C7 credential-check job. Session `open()` stays
+     read-only: an expired `agent_valid_until_ms` is refused and no
+     state is changed.
    - Keep the honest statement that Hyperliquid cannot report
      withdrawal permission. What the agent key can sign is recorded in
      "What a Hyperliquid agent key can sign (state of knowledge)".
@@ -1134,9 +1147,12 @@ Names and responsibilities only. No code in this task.
   Write the create audit row in the same transaction.
 - `activate` / `invalidate`: worker-only status flips after exchange
   validation. Audit row in the same transaction.
-- `get_for_session`: return ciphertext material for one user and account.
+- `open_for_session`: return ciphertext material for one user and account.
   Never used by the public API for a read-back to the browser. Refuse
-  if there is not exactly one `ACTIVE` record.
+  if there is not exactly one `ACTIVE` record. When the account is
+  `ACTIVE` and the ACTIVE count is not one, raise
+  `AmbiguousActiveCredential`. Update `last_used_ms` together with the
+  `SESSION_OPEN` audit row when the material is loaded.
 - `revoke`: destroy the wrapped data key on the live row. Audit row in
   the same transaction.
 - `list_metadata`: fingerprints and status only.
@@ -1182,8 +1198,9 @@ Constraints:
 - Status `PENDING` is the stored paste waiting for the worker.
   `ROTATING` is the old live row while a new version is written.
 - One `ACTIVE` credential per account. The worker refuses to open a
-  session, with `PROVIDER_UNAVAILABLE` and an alert, if it finds zero
-  or more than one `ACTIVE` record.
+  session, with `AmbiguousActiveCredential` and later a C6 alert, if
+  the account is `ACTIVE` and it finds zero or more than one `ACTIVE`
+  record.
 - Unique `(exchange_code, external_account_ref)` among connected
   accounts, so one venue account belongs to only one Pluri user at a
   time. A user may have several account rows.
@@ -1248,8 +1265,9 @@ Sketch:
   above the per-user notional threshold. An expired step-up is refused.
 - Audit failure blocks session open. A crash between a credential
   change and its audit write leaves neither or both.
-- Zero or more than one `ACTIVE` credential for an account: session
-  open refused with `PROVIDER_UNAVAILABLE` and an alert.
+- Zero or more than one `ACTIVE` credential for an `ACTIVE` account:
+  `open_for_session` raises `AmbiguousActiveCredential`. The executor
+  reports `PROVIDER_UNAVAILABLE`. C6 raises the alert.
 - Kill switch: global pause and per-user pause each block send,
   including resend and close. An unreadable flag fails closed. Pause
   does not cancel open orders or positions.
@@ -1277,13 +1295,14 @@ with the smallest dependency footprint. VERIFY.
 | C1 Pure crypto, fake key service, tests | AEAD, AAD binding, tamper, fake wrap/unwrap. Built on branch `phase-6-c1-crypto`. | Security-critical |
 | C2 Migration and store | Tables, RLS, live-row wrapped-key destroy, append-only audit, restore re-applies revocations. Built on branch `phase-6-c2-store`. Pause tables stay out of this migration. `schema_name` is stored. `rotated_at` waits for rotation. INVALID and REVOKED both destroy the wrapped key. A DISCONNECTED account does not hold the venue slot. At most one PENDING paste per account. A new version is a new row. Rotation transitions are deliberately not in C2. | Security-critical |
 | C3 Real key-service adapter behind a flag, hand-run check | Wrap/unwrap against AWS KMS with a throwaway key; OIDC trust policy | Security-critical |
-| C4 Session provider | Legs open a session without the executor seeing a secret; mismatch refused | Trading-critical and security-critical |
+| C4 Session provider | Legs open a session without the executor seeing a secret; mismatch refused. Built on branch `phase-6-c4-session-provider`. Deliberately does not do the pause check (K1), LIVE accounts, or rotation. | Trading-critical and security-critical |
 | M1 Account-ledger watch | Alert on non-trading ledger movement Pluri did not initiate, and on the agent leaving extraAgents; master address only, no agent key | Security-critical |
 | G1 Order guardrails | Max notional and price band inside the OPEN PreflightChecker, before any send | Trading-critical |
 | A1 User authentication and step-up | Mandatory 2FA before connect; step-up for connect, revoke, disconnect, and large orders; short sessions; new-device alert | Security-critical |
 | K1 Kill switch | Global and per-user pause flags checked before every send, including resend and close; fail closed if unreadable; no redeploy | Trading-critical |
-| C5 Write-only API endpoint with two-phase store | Paste once, wrap, `PENDING`, fingerprint only; worker validates; G1 and A1 must already exist before this endpoint goes live | Security-critical |
-| C6 Audit log and alerts | Who/what/when, same-transaction audit, no secrets, anomaly signals, restore drill | Security-critical |
+| C5 Write-only API endpoint with two-phase store | Paste once, wrap, `PENDING`, fingerprint only; worker validates; G1 and A1 must already exist before this endpoint goes live. Sealing must use the shared `context_for_record` helper. | Security-critical |
+| C6 Audit log and alerts | Who/what/when, same-transaction audit, no secrets, anomaly signals, restore drill. Must alert on `AmbiguousActiveCredential`. The trading worker Sentry configuration must turn local-variable capture off, because a failure inside `open()` has the decrypted dict in its frame. VERIFY the exact Sentry option name in the official Sentry docs. | Security-critical |
+| C7 Credential check job | Periodic worker check. Uses the master address and the extraAgents read. Flips an expired or missing agent to INVALID / AUTH_FAILED and warns the user before expiry. No scheduler is built in C4. Required before real money. | Security-critical |
 
 G1 belongs with the real PreflightChecker for OPEN orders. It is
 required before real money. The price-band reference must come from a
@@ -1294,6 +1313,7 @@ reference is stale or the two sources disagree, refuse to send. A
 band is only as strong as its reference. The choice of sources is an
 open decision. M1 is required before real money, after C4.
 A1 is required before C5 goes live. K1 is required before real money.
+C7 is required before real money.
 
 C1 and C2 may start after this revision is merged. They use only fake
 keys and a fake key service.
@@ -1304,6 +1324,7 @@ Before real money:
   any real customer key is stored.
 - A1 authentication and step-up, before C5 goes live.
 - K1 kill switch.
+- C7 credential check job.
 - Independent security review using this document as the brief.
 - Penetration test of the credentials endpoint.
 - Key-compromise drill: leak simulation, venue wallet removal, user

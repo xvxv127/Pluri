@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from uuid import UUID
 
 from pluri_api.credentials.errors import InvalidContext
 from pluri_api.domain.enums import ExchangeEnvironment
@@ -80,3 +81,29 @@ class CredentialContext:
 
     def __str__(self) -> str:
         return "CredentialContext()"
+
+
+def context_for_record(
+    user_id: str,
+    account_id: UUID | str,
+    exchange_code: str,
+    environment: ExchangeEnvironment,
+    record_id: UUID | str,
+    schema_version: int,
+    credential_version: int,
+) -> CredentialContext:
+    """Build the sealing and opening context for one stored record.
+
+    UUIDs are converted with str(), the same form the session provider uses.
+    C5 must build its sealing context through this helper so both sides use
+    identical string forms.
+    """
+    return CredentialContext(
+        user_id=user_id,
+        account_id=str(account_id),
+        exchange_code=exchange_code,
+        environment=environment,
+        record_id=str(record_id),
+        schema_version=schema_version,
+        credential_version=credential_version,
+    )
