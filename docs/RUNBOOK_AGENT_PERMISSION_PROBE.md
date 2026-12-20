@@ -158,6 +158,34 @@ Never paste:
 The owner pastes those output lines to the architect. The architect records
 the result in `docs/DESIGN_CREDENTIALS.md`.
 
+## Results so far
+
+These results are from the owner's testnet agent on 2026-12-20. They
+are testnet only. They are not mainnet proof.
+
+| action | scheme | vector-verified | result class | redacted exchange reason | what we conclude |
+| --- | --- | --- | --- | --- | --- |
+| noop | L1 | vector scheme verified | ACCEPTED | (control) | The control send was accepted. |
+| withdraw3 | user-signed | yes | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | The exchange treated the agent as its own empty account. The agent cannot withdraw the master account's funds on testnet. |
+| usdSend | user-signed | yes | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | Same as withdraw3. |
+| spotSend | user-signed | no | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | Consistent with the above, but weaker, because a wrong signature layout can give the same message. |
+| sendAsset | user-signed | no | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | Same weaker reading. |
+| usdClassTransfer | user-signed | no | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | Same weaker reading. |
+| approveAgent | user-signed | no | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | Same weaker reading. |
+| cDeposit | user-signed | no | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | Same weaker reading. |
+| agentSendAsset | L1 | no | OTHER_REFUSAL | Unified account only supports sending assets through spot | The agent was accepted as signer. The exchange refused on a business rule. Moving assets between the account's own balances is not yet tested. |
+| cDeposit2 | L1 | no | OTHER_REFUSAL | Insufficient funds available to deposit | The agent was accepted. Only the balance stopped it. |
+| vaultTransfer | L1 | no | OTHER_REFUSAL | Vault deposits must be at least <N> | The vault was recognised. Only the amount stopped it. This is likely, not proven, that the agent may deposit into a vault. |
+
+Not yet tested: agentSendAsset with the account-type settings the
+exchange asks for; cDeposit2 with funds; vaultTransfer at or above the
+minimum with balance.
+
+Vault lesson: the Leader column on the vault list is the leader's
+address, not the vault address. Copy the vault address from the vault
+page's copy icon, or from the address bar after `/vaults/`. Do not
+paste that address into chat.
+
 ## If a send stops half way
 
 Do not retry unless asked. A transfer that was accepted may already have

@@ -345,11 +345,15 @@ lose money."
 
 **Attack path:** An attacker who holds the agent key, or who controls a
 trading worker, places off-market limit orders that an accomplice fills,
-runs wash trades, or forces bad fills. The key cannot withdraw to
-another address (VERIFY), but it can trade. If the unverified SDK
-reading is right, it may also move funds between the account's own
-balances or deposit into a vault. See "What a Hyperliquid agent key can
-sign (state of knowledge)".
+runs wash trades, or forces bad fills. On testnet, withdraw3 and usdSend
+were refused in a way that treated the agent as its own empty account,
+so "cannot withdraw to another address" is SUPPORTED by that
+observation and stays VERIFY for mainnet. The key can still trade.
+The testnet probe also supports treating vault deposit and staking
+deposit as agent-signable, and leaves asset moves between the
+account's own balances untested. Those three paths are invisible to
+Pluri's own order guardrails (G1). See "What a Hyperliquid agent key
+can sign (state of knowledge)".
 
 **Stops:** Envelope encryption stops a database dump from yielding the
 key. Session checks stop one user from using another user's key.
@@ -370,6 +374,9 @@ The choice of sources is an open decision.
 **Residual:** This is the real worst case. A stolen trade-capable key
 can lose up to the whole account balance. Guardrails and the ledger
 watch are required before real money. They are not in the engine yet.
+M1 must alert on vault deposits, staking deposits, and unexpected
+internal asset moves, not only on withdrawals. Removing the API
+wallet on the exchange is the only way to stop a stolen key.
 Whether an agent can be limited to one sub-account is VERIFY.
 
 ### What a Hyperliquid agent key can sign (state of knowledge)
@@ -398,14 +405,59 @@ Whether an agent can be limited to one sub-account is VERIFY.
   funds into a vault controlled by the attacker. Treat this as a
   possible fund-diversion path until a hands-on test proves otherwise.
 - Consequence for the design: the sentence "cannot withdraw to another
-  address" stays VERIFY; the gate before any real money is a HANDS-ON
-  TESTNET TEST by the owner: attempt withdraw, usdSend, spotSend,
-  usdClassTransfer, vaultTransfer (deposit into a vault) and a staking
-  deposit with the existing testnet agent key and record which are
-  refused. This is a hand-run script like the live check, never
-  mainnet, never the production key. The owner runbook is
+  address" is SUPPORTED by observation on testnet for withdraw3 and
+  usdSend, and stays VERIFY for mainnet. The owner runbook is
   docs/RUNBOOK_AGENT_PERMISSION_PROBE.md. The probe uses the existing
   testnet agent and a random throwaway destination.
+
+#### Observed on TESTNET, 2026-12-20 (hand-run probe, owner's testnet agent)
+
+| action | scheme | vector-verified | result class | redacted exchange reason | what we conclude |
+| --- | --- | --- | --- | --- | --- |
+| noop | L1 | vector scheme verified | ACCEPTED | (control; no reason printed) | The control send was accepted. Signing for the L1 scheme matched the official vectors. |
+| withdraw3 | user-signed | yes | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | The exchange treated the agent as its own empty account. The agent cannot withdraw the master account's funds (testnet). |
+| usdSend | user-signed | yes | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | Same as withdraw3: the agent cannot send the master account's usd to another address (testnet). |
+| spotSend | user-signed | no | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | Consistent with withdraw3 and usdSend, but weaker: a wrongly laid-out signature would recover a random address and give the same message. |
+| sendAsset | user-signed | no | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | Same weaker reading as spotSend. |
+| usdClassTransfer | user-signed | no | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | Same weaker reading as spotSend. |
+| approveAgent | user-signed | no | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | Same weaker reading as spotSend. |
+| cDeposit | user-signed | no | OTHER_REFUSAL | Must deposit before performing actions. User: <HEX> | Same weaker reading as spotSend. |
+| agentSendAsset | L1 | no | OTHER_REFUSAL | Unified account only supports sending assets through spot | The agent was accepted as signer for the master account. The exchange refused on a business rule because of our request settings. Whether the agent can move assets between the account's own balances is not yet tested. |
+| cDeposit2 | L1 | no | OTHER_REFUSAL | Insufficient funds available to deposit | The agent was accepted as signer. The request stopped on balance only. A staking deposit by a stolen key is therefore assumed possible. That locks the account's HYPE. It is a lock-up, not theft of ownership. |
+| vaultTransfer | L1 | no | OTHER_REFUSAL | Vault deposits must be at least <N> | Run against a real HLP vault on testnet. The vault was recognised and only the amount stopped the request. A minimum-amount check could in principle run before the permission check, so agent permission for vault deposits is LIKELY but not PROVEN. The design assumes the worst: a stolen agent key can deposit the account's funds into a vault. An earlier run with a non-vault address gave "Vault not registered <HEX>". |
+
+What was not tested:
+
+- agentSendAsset with the account-type settings the exchange asks for.
+- cDeposit2 with funds on the account.
+- vaultTransfer at or above the minimum, with enough balance.
+
+All of this is testnet-only evidence. Mainnet behaviour must be
+re-verified from official docs before real money. For the actions that
+are not vector-verified, the probe cannot distinguish "agent not
+authorised" from "wrong layout".
+
+Design consequences:
+
+- (a) "cannot withdraw to another address" is now SUPPORTED by
+  observation on testnet for withdraw3 and usdSend. It stays VERIFY
+  for mainnet.
+- (b) The worst case is unchanged: the whole account balance. There
+  are now three agent-signable paths that Pluri's own order
+  guardrails (G1) cannot see: vault deposit, staking deposit, and
+  asset moves between the account's own balances.
+- (c) M1 (ledger watch) is REQUIRED before real money. It must alert
+  on vault deposits, staking deposits, and unexpected internal asset
+  moves, not only on withdrawals.
+- (d) The user-facing text must say that removing the API wallet on
+  the exchange is the only way to stop a stolen key.
+- (e) As the architect understands vaults (VERIFY against official
+  vault docs): a vault deposit leaves the depositor owning their
+  share. The leader can trade vault funds but cannot withdraw
+  depositors' shares, so a diversion behaves like a trading loss,
+  not a theft of ownership. Official Hyperliquid vault documentation:
+  https://hyperliquid.gitbook.io/hyperliquid-docs
+  The exact vault page is VERIFY.
 
 ---
 
@@ -960,11 +1012,15 @@ Phase 2, trading worker:
 - Pluri will refuse a key that the exchange reports as able to withdraw.
 - On Hyperliquid, Pluri cannot currently see withdrawal rights.
 - "API wallet" does not mean "cannot lose money." A stolen key can
-  still trade the account and possibly move funds between the account's
-  own balances and, if the unverified reading is right, into a vault.
+  still trade the account. The design assumes it can also deposit
+  into a vault and make a staking deposit. Asset moves between the
+  account's own balances are not yet tested.
+- Removing the API wallet on the exchange is the only way to stop a
+  stolen key.
 - Precise Hyperliquid wording is in "What a Hyperliquid agent key can
   sign (state of knowledge)". The sentence "cannot withdraw to another
-  address" stays VERIFY.
+  address" is SUPPORTED by the 2026-12-20 testnet probe for withdraw3
+  and usdSend, and stays VERIFY for mainnet.
 - Show the API-wallet expiry. Warn before it expires.
 - Fund the connected account with only what you will trade.
 
@@ -1043,11 +1099,15 @@ unwrapped. If the audit write fails, the session does not open.
 - Unusual order pattern: off-market limits, wash-like fills, or a
   sudden drain of account equity.
 - Account-ledger watch: any non-trading movement Pluri did not
-  initiate (vault deposits, staking, transfers, withdrawals, agent
-  approvals or removals), and the agent disappearing from extraAgents.
-  The watch uses the master address only. It must not need the agent
-  key. The Hyperliquid info request for non-funding ledger updates,
-  and its rate cost, are VERIFY.
+  initiate (vault deposits, staking deposits, unexpected internal
+  asset moves, transfers, withdrawals, agent approvals or removals),
+  and the agent disappearing from extraAgents. The watch must alert
+  on vault deposits, staking deposits, and unexpected internal asset
+  moves, not only on withdrawals. Those three paths are invisible to
+  G1. The watch uses the master address only. It must not need the
+  agent key. The Hyperliquid info request for non-funding ledger
+  updates, and its rate cost, are VERIFY. M1 is REQUIRED before real
+  money.
 - CloudTrail alert on KMS key policy changes. VERIFY.
 
 ### Key-service audit logs
@@ -1260,12 +1320,14 @@ Sketch:
   chat, dry run by default.
 - Restore drill: restore a backup, re-apply revocations from the
   external audit copy, and prove a revoked key cannot open a session.
-- Hands-on testnet agent-permission test, run by the owner like the
-  live check: never mainnet, never the production key. Follow
-  docs/RUNBOOK_AGENT_PERMISSION_PROBE.md. Attempt withdraw, usdSend,
-  spotSend, usdClassTransfer, vaultTransfer (deposit into a vault) and
-  a staking deposit with the existing testnet agent key, and record
-  which are refused.
+- Hands-on testnet agent-permission test, run once on 2026-12-20 with
+  partial results. See "Observed on TESTNET, 2026-12-20" under "What a
+  Hyperliquid agent key can sign (state of knowledge)". Still untested:
+  agentSendAsset with the account-type settings the exchange asks for;
+  cDeposit2 with funds; vaultTransfer at or above the minimum with
+  balance. Mainnet re-verification stays open. Never mainnet for the
+  probe. Never the production key. Follow
+  docs/RUNBOOK_AGENT_PERMISSION_PROBE.md.
 - Step-up required for connect, revoke, disconnect, and for an order
   above the per-user notional threshold. An expired step-up is refused.
 - Audit failure blocks session open. A crash between a credential
@@ -1335,11 +1397,15 @@ Before real money:
 - Key-compromise drill: leak simulation, venue wallet removal, user
   notice.
 - Lawyer review of GDPR, deletion, and subprocessors.
-- Hands-on testnet agent-permission test: follow
-  docs/RUNBOOK_AGENT_PERMISSION_PROBE.md. Attempt withdraw, usdSend,
-  spotSend, usdClassTransfer, vaultTransfer and a staking deposit, and
-  record which are refused. Never mainnet. Never the production key.
-- M1 ledger watch running.
+- Hands-on testnet agent-permission test: run once on 2026-12-20 with
+  partial results. See "Observed on TESTNET, 2026-12-20". Still
+  untested: agentSendAsset with the account-type settings the exchange
+  asks for; cDeposit2 with funds; vaultTransfer at or above the
+  minimum with balance. Mainnet re-verification stays open. Follow
+  docs/RUNBOOK_AGENT_PERMISSION_PROBE.md. Never the production key.
+- M1 ledger watch running. It must alert on vault deposits, staking
+  deposits, and unexpected internal asset moves, not only on
+  withdrawals.
 
 ---
 
@@ -1394,6 +1460,8 @@ Confirm each item in the official docs before treating it as fact.
    Official Hyperliquid docs, exact pages VERIFY.
    https://hyperliquid.gitbook.io/hyperliquid-docs
    Hands-on testnet check: docs/RUNBOOK_AGENT_PERMISSION_PROBE.md.
+   The 2026-12-20 testnet probe SUPPORTS this for withdraw3 and usdSend.
+   Mainnet stays VERIFY.
 2. Hyperliquid: `extraAgents` request and `validUntil` meaning, and
    what happens if `validUntil` is absent.
    Official Hyperliquid info docs. Already marked VERIFY in the matrix.
@@ -1449,9 +1517,12 @@ Confirm each item in the official docs before treating it as fact.
 24. The exact Hyperliquid info request name and rate cost for
     non-funding ledger updates, used by the account-ledger watch.
     https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint
-25. The hands-on testnet agent-permission test: which of withdraw,
-    usdSend, spotSend, usdClassTransfer, vaultTransfer and staking
-    deposit the agent key is refused. Runbook:
+25. The hands-on agent-permission test was run once on testnet on
+    2026-12-20, with partial results. See "Observed on TESTNET,
+    2026-12-20". Still open: mainnet re-verification, and the three
+    untested items: agentSendAsset with the account-type settings the
+    exchange asks for; cDeposit2 with funds; vaultTransfer at or above
+    the minimum with balance. Runbook:
     docs/RUNBOOK_AGENT_PERMISSION_PROBE.md.
 26. Supabase Auth: passkeys, TOTP, and step-up / re-authentication.
     Official Supabase Auth docs.
