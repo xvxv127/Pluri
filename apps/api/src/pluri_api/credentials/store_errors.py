@@ -44,5 +44,9 @@ class CredentialIntegrityError(CredentialStoreError):
     _message = "credential integrity check failed"
 
 
+class CredentialVersionMismatch(CredentialStoreError):
+    _message = "credential version mismatch"
+
+
 class InjectedAuditFailure(Exception):
     """TEST ONLY. Raised by the in-memory store when audit writes are armed to fail."""

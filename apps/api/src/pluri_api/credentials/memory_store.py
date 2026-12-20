@@ -22,6 +22,7 @@ from pluri_api.credentials.store_errors import (
     CredentialIntegrityError,
     CredentialNotFound,
     CredentialUnavailable,
+    CredentialVersionMismatch,
     InjectedAuditFailure,
     InvalidCredentialTransition,
 )
@@ -34,8 +35,8 @@ _TRANSITIONS = {
     ("PENDING", "REVOKED"),
     ("ACTIVE", "INVALID"),
     ("ACTIVE", "REVOKED"),
-    ("ACTIVE", "ROTATING"),
-    ("ROTATING", "REVOKED"),
+    # A later rotation task adds ACTIVE -> ROTATING and ROTATING -> REVOKED
+    # together with their audit actions.
     ("INVALID", "REVOKED"),
 }
 
@@ -170,6 +171,16 @@ class InMemoryCredentialStore:
             )
             return account_id
 
+    async def next_credential_version(self, user_id: str, account_id: UUID) -> int:
+        async with self._lock:
+            self._owned_account(user_id, account_id)
+            versions = [
+                row.credential_version
+                for row in self._credentials.values()
+                if row.account_id == account_id
+            ]
+            return 1 if not versions else max(versions) + 1
+
     async def put(
         self,
         user_id: str,
@@ -181,6 +192,27 @@ class InMemoryCredentialStore:
     ) -> CredentialMetadata:
         async with self._lock:
             account = self._owned_account(user_id, account_id)
+            if (
+                not isinstance(schema_name, str)
+                or schema_name == ""
+                or len(schema_name) > 64
+                or sealed.schema_version < 1
+            ):
+                raise CredentialIntegrityError()
+            versions = [
+                row.credential_version
+                for row in self._credentials.values()
+                if row.account_id == account_id
+            ]
+            expected = 1 if not versions else max(versions) + 1
+            if sealed.credential_version != expected:
+                raise CredentialVersionMismatch()
+            if any(
+                row.account_id == account_id
+                and row.credential_version == sealed.credential_version
+                for row in self._credentials.values()
+            ):
+                raise CredentialVersionMismatch()
             if any(
                 row.account_id == account_id and row.status in {"PENDING", "ACTIVE"}
                 for row in self._credentials.values()

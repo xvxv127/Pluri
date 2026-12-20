@@ -76,6 +76,8 @@ class CredentialWriterStore(Protocol):
         now_ms: int,
     ) -> UUID: ...
 
+    async def next_credential_version(self, user_id: str, account_id: UUID) -> int: ...
+
     async def put(
         self,
         user_id: str,

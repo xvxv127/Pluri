@@ -35,6 +35,7 @@ from pluri_api.credentials.store_errors import (
     CredentialStorageBusy,
     CredentialStoreError,
     CredentialUnavailable,
+    CredentialVersionMismatch,
     InvalidCredentialTransition,
 )
 from pluri_api.domain.enums import AccountStatus, ExchangeEnvironment
@@ -113,6 +114,24 @@ class PostgresCredentialStore:
 
         return await self._run(_create)
 
+    async def next_credential_version(self, user_id: str, account_id: UUID) -> int:
+        async def _next(conn: AsyncConnection) -> int:
+            await self._lock_owned_account(conn, user_id, account_id)
+            result = await conn.execute(
+                """
+                SELECT COALESCE(MAX(credential_version), 0) + 1 AS next_version
+                  FROM exchange_credentials
+                 WHERE account_id = %s
+                """,
+                (account_id,),
+            )
+            row = await result.fetchone()
+            if row is None:
+                raise CredentialIntegrityError()
+            return int(row["next_version"])
+
+        return await self._run(_next)
+
     async def put(
         self,
         user_id: str,
@@ -124,6 +143,24 @@ class PostgresCredentialStore:
     ) -> CredentialMetadata:
         async def _put(conn: AsyncConnection) -> CredentialMetadata:
             account = await self._lock_owned_account(conn, user_id, account_id)
+            if (
+                not isinstance(schema_name, str)
+                or schema_name == ""
+                or len(schema_name) > 64
+                or sealed.schema_version < 1
+            ):
+                raise CredentialIntegrityError()
+            version_row = await conn.execute(
+                """
+                SELECT COALESCE(MAX(credential_version), 0) + 1 AS next_version
+                  FROM exchange_credentials
+                 WHERE account_id = %s
+                """,
+                (account_id,),
+            )
+            expected = await version_row.fetchone()
+            if expected is None or sealed.credential_version != int(expected["next_version"]):
+                raise CredentialVersionMismatch()
             existing = await conn.execute(
                 """
                 SELECT 1 FROM exchange_credentials
@@ -496,6 +533,8 @@ class PostgresCredentialStore:
                 "exchange_credentials_one_pending_uidx",
             }:
                 raise InvalidCredentialTransition() from None
+            if name == "exchange_credentials_account_version_key":
+                raise CredentialVersionMismatch() from None
             raise CredentialIntegrityError() from None
         except psycopg.Error:
             raise CredentialIntegrityError() from None
@@ -590,8 +629,8 @@ class PostgresCredentialStore:
             ("PENDING", "REVOKED"),
             ("ACTIVE", "INVALID"),
             ("ACTIVE", "REVOKED"),
-            ("ACTIVE", "ROTATING"),
-            ("ROTATING", "REVOKED"),
+            # A later rotation task adds ACTIVE -> ROTATING and ROTATING -> REVOKED
+            # together with their audit actions.
             ("INVALID", "REVOKED"),
         }
         if (row["status"], new_status) not in allowed:
