@@ -106,6 +106,24 @@ Each probe prints one line: the probe name, then a result code.
 - `SKIPPED_NO_VAULT` — the vault probe was not run because no vault
   address was given.
 
+For `OTHER_REFUSAL` and `SIGNER_NOT_AUTHORIZED`, the same line also has
+`reason=` followed by a short, cleaned-up error text. Addresses, long
+hex values, and numbers are replaced with placeholders such as `<HEX>`,
+`<TOKEN>`, and `<N>`. If the exchange gave no text, the line says
+`reason=NO_TEXT`. `ACCEPTED`, `UNCLEAR`, `NOT_SENT`, and
+`SKIPPED_NO_VAULT` lines have no reason. The summary line still counts
+result codes only.
+
+The table below is the architect's guess for reading common reasons.
+Confirm it with the first run that prints reasons.
+
+| Cleaned-up reason | What it probably means |
+| --- | --- |
+| `Must deposit before performing actions` | The exchange treated the agent as its own empty account. |
+| `User or API Wallet <HEX> does not exist` | The signer was not recognised. |
+| Text about insufficient balance or a minimum amount | The probe was inconclusive for that action. |
+| Text about deserialising, schema, unknown action, or an invalid field | Our request format is probably wrong and the probe must be fixed. |
+
 Some lines also say `signing not vector-verified`. That means the official
 SDK has no published test signature for that action. The script still
 checked the signing schemes that do have official vectors.
@@ -127,8 +145,9 @@ Paste only the line `CONTROL FAILED`.
 
 ## What to paste back
 
-Paste only the output lines: each `NAME: CLASS` line, the summary line, and
-the signing-verified sentence if it appears.
+Paste only the output lines: each `NAME: CLASS` line, including any
+`reason=` field, the summary line, and the signing-verified sentence if
+it appears.
 
 Never paste:
 

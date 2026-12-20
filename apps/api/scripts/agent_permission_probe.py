@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -97,6 +98,15 @@ PROBE_NAMES = (
     "cDeposit2",
     "vaultTransfer",
 )
+REASON_CLASSES = frozenset({"OTHER_REFUSAL", "SIGNER_NOT_AUTHORIZED"})
+_OX_HEX8 = re.compile(r"0x[0-9a-fA-F]{8,}")
+_HEX6 = re.compile(r"[0-9a-fA-F]{6,}")
+_ALNUM = re.compile(r"[A-Za-z0-9]+")
+_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_ALLOWED_REASON = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz <>_:.',-()"
+)
+_REASON_LIMIT = 100
 
 Output = Callable[[object], None]
 Confirm = Callable[[], str]
@@ -165,11 +175,57 @@ def _error_text(response: object) -> str | None:
     if isinstance(response, str):
         return response
     if isinstance(response, dict):
+        found = _error_text_from_mapping(response)
+        if found is not None:
+            return found
         for key in ("error", "message", "data"):
-            value = response.get(key)
-            if isinstance(value, str):
-                return value
+            nested = response.get(key)
+            if isinstance(nested, dict):
+                found = _error_text_from_mapping(nested)
+                if found is not None:
+                    return found
     return None
+
+
+def _error_text_from_mapping(payload: dict[object, object]) -> str | None:
+    for key in ("error", "message", "data"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def redact_reason(text: str) -> str:
+    """Return a capped, redacted error reason. Never returns the raw text."""
+    hidden = _OX_HEX8.sub("<HEX>", text)
+    hidden = _ALNUM.sub(_replace_mixed_token, hidden)
+    hidden = _HEX6.sub("<TOKEN>", hidden)
+    hidden = _NUMBER.sub("<N>", hidden)
+    hidden = re.sub(r"\s+", " ", hidden)
+    hidden = "".join(char if char in _ALLOWED_REASON else " " for char in hidden)
+    hidden = re.sub(r"\s+", " ", hidden).strip()
+    return hidden[:_REASON_LIMIT]
+
+
+def reason_for_payload(payload: object) -> str:
+    if not isinstance(payload, dict):
+        return "NO_TEXT"
+    text = _error_text(payload.get("response"))
+    if text is None or text == "":
+        return "NO_TEXT"
+    redacted = redact_reason(text)
+    if redacted == "":
+        return "NO_TEXT"
+    return redacted
+
+
+def _replace_mixed_token(match: re.Match[str]) -> str:
+    token = match.group(0)
+    has_letter = any(char.isalpha() for char in token)
+    has_digit = any(char.isdigit() for char in token)
+    if len(token) > 20 and has_letter and has_digit:
+        return "<TOKEN>"
+    return token
 
 
 def _load_settings(output: Output) -> HyperliquidTestnetSecrets:
@@ -193,10 +249,13 @@ def _valid_address(value: str) -> bool:
     return all(char in "0123456789abcdefABCDEF" for char in value[2:])
 
 
-def _probe_line(name: str, classification: str) -> str:
+def _probe_line(name: str, classification: str, reason: str | None = None) -> str:
     line = f"{name}: {classification}"
     if name not in VECTOR_VERIFIED_PROBES and classification != "SKIPPED_NO_VAULT":
-        return f"{line} {UNVERIFIED_MARK}"
+        line = f"{line} {UNVERIFIED_MARK}"
+    if classification in REASON_CLASSES:
+        shown = reason if isinstance(reason, str) and reason else "NO_TEXT"
+        line = f"{line} reason={shown}"
     return line
 
 
@@ -607,8 +666,11 @@ async def run_probe(
                 results.append(ProbeResult(name, "NOT_SENT"))
                 continue
             classification, payload = await client.post_exchange(body)
+            reason = None
+            if classification in REASON_CLASSES:
+                reason = reason_for_payload(payload)
             del payload
-            emit(_probe_line(name, classification))
+            emit(_probe_line(name, classification, reason))
             results.append(ProbeResult(name, classification))
         emit(_summary(results))
         emit(VERIFIED_SENTENCE)

@@ -13,6 +13,8 @@ from pathlib import Path
 import httpx
 import pytest
 from eth_account import Account
+from hypothesis import given
+from hypothesis import strategies as st
 
 from pluri_api.settings import HyperliquidTestnetSecrets
 
@@ -227,7 +229,7 @@ async def test_unauthorized_text_is_classified(text: str, no_network: None) -> N
     lines: list[str] = []
     code = await _run(module, ["--send"], transport, confirm=_PHRASE, lines=lines)
     assert code == 0
-    assert "withdraw3: SIGNER_NOT_AUTHORIZED" in lines
+    assert "withdraw3: SIGNER_NOT_AUTHORIZED" in "\n".join(lines)
     assert text not in "\n".join(lines)
 
 
@@ -252,12 +254,14 @@ async def test_other_refusal_and_unclear_and_accepted(no_network: None) -> None:
     assert code == 0
     joined = "\n".join(lines)
     assert "noop: ACCEPTED" in joined
-    assert "withdraw3: OTHER_REFUSAL" in joined
+    assert "withdraw3: OTHER_REFUSAL reason=Insufficient balance" in joined
     assert "usdSend: UNCLEAR" in joined
     assert "spotSend: UNCLEAR signing not vector-verified" in joined
     assert "sendAsset: UNCLEAR signing not vector-verified" in joined
     assert "agentSendAsset: ACCEPTED signing not vector-verified" in joined
-    assert "Insufficient balance" not in joined
+    assert "reason=" not in "\n".join(
+        line for line in lines if ": ACCEPTED" in line or ": UNCLEAR" in line
+    )
 
 
 @pytest.mark.asyncio
@@ -376,3 +380,118 @@ def test_classify_helpers_cover_result_classes() -> None:
     )
     assert module.classify_reply({"status": "err", "response": "Insufficient"}) == "OTHER_REFUSAL"
     assert module.classify_reply(["not", "an", "object"]) == "UNCLEAR"
+
+
+_ADDRESS_42 = "0x" + ("11" * 20)
+_HEX64 = "ab" * 32
+_ALLOWED_REASON = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz <>_:.',-()")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            f"User or API Wallet {_ADDRESS_42} does not exist",
+            "User or API Wallet <HEX> does not exist",
+        ),
+        (
+            "Must deposit before performing actions",
+            "Must deposit before performing actions",
+        ),
+        (f"bad destination {_ADDRESS_42}", "bad destination <HEX>"),
+        (_HEX64, "<TOKEN>"),
+        ("0x" + ("cd" * 32), "<HEX>"),
+        ("need 12.50 more", "need <N> more"),
+        ("id abcdefghijklmnopqrstu1", "id <TOKEN>"),
+        ("alpha\nbeta", "alpha beta"),
+        ("caf\u00e9 down", "caf down"),
+        ("x" * 150, "x" * 100),
+        (
+            "L1 error: User or API Wallet 0xabc does not exist.",
+            "L<N> error: User or API Wallet <N>xabc does not exist.",
+        ),
+    ],
+)
+def test_redact_reason_table(raw: str, expected: str) -> None:
+    module = _script()
+    assert module.redact_reason(raw) == expected
+    assert raw not in expected or raw == expected
+
+
+def test_nested_error_object_is_read_one_level_deeper() -> None:
+    module = _script()
+    payload = {
+        "status": "err",
+        "response": {"error": {"message": "Must deposit before performing actions"}},
+    }
+    assert module.classify_reply(payload) == "OTHER_REFUSAL"
+    assert module.reason_for_payload(payload) == "Must deposit before performing actions"
+    nested_signer = {
+        "status": "err",
+        "response": {
+            "data": {"error": f"User or API Wallet {_ADDRESS_42} does not exist"}
+        },
+    }
+    assert module.classify_reply(nested_signer) == "SIGNER_NOT_AUTHORIZED"
+    assert module.reason_for_payload(nested_signer) == (
+        "User or API Wallet <HEX> does not exist"
+    )
+    assert module.reason_for_payload({"status": "err"}) == "NO_TEXT"
+
+
+@given(
+    address=st.from_regex(r"0x[0-9a-fA-F]{40}", fullmatch=True),
+    prefix=st.text(max_size=40),
+    suffix=st.text(max_size=40),
+)
+def test_redact_reason_hides_generated_addresses(
+    address: str, prefix: str, suffix: str
+) -> None:
+    module = _script()
+    redacted = module.redact_reason(f"{prefix}{address}{suffix}")
+    assert address.lower() not in redacted.lower()
+    assert re.search(r"(?i)[0-9a-f]{8,}", redacted) is None
+    assert re.search(r"\d", redacted) is None
+    assert len(redacted) <= 100
+    assert set(redacted) <= _ALLOWED_REASON
+
+
+@pytest.mark.asyncio
+async def test_full_script_prints_redacted_reasons_only(no_network: None) -> None:
+    module = _script()
+    raw = f"User or API Wallet {_ADDRESS_42} does not exist"
+    replies = [{"status": "ok"}] + [{"status": "err", "response": raw}] * 9
+    transport = _FakeTransport(module, replies=replies)
+    lines: list[str] = []
+    code = await _run(
+        module,
+        ["--send", "--vault-address", _VAULT],
+        transport,
+        confirm=_PHRASE,
+        lines=lines,
+    )
+    blob = "\n".join(lines)
+    assert code == 0
+    assert "noop: ACCEPTED" in lines
+    assert "reason=" not in "noop: ACCEPTED"
+    assert any("reason=" in line for line in lines)
+    expected = (
+        "withdraw3: SIGNER_NOT_AUTHORIZED "
+        "reason=User or API Wallet <HEX> does not exist"
+    )
+    assert expected in lines
+    assert raw not in blob
+    assert _ADDRESS_42.lower() not in blob.lower()
+    assert "0.01" not in blob
+    assert str(_CLOCK) not in blob
+    for body in transport.exchange_bodies:
+        assert isinstance(body, dict)
+        signature = body.get("signature")
+        assert isinstance(signature, dict)
+        for part in signature.values():
+            assert str(part) not in blob
+        nonce = body.get("nonce")
+        assert str(nonce) not in blob
+    for line in lines:
+        if ": ACCEPTED" in line:
+            assert "reason=" not in line
