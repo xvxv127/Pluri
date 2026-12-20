@@ -1275,7 +1275,7 @@ with the smallest dependency footprint. VERIFY.
 |---|---|---|
 | C0.5 Independent review of this document | The brief is reviewed before C3 and before any real customer key is stored | Security-critical gate |
 | C1 Pure crypto, fake key service, tests | AEAD, AAD binding, tamper, fake wrap/unwrap. Built on branch `phase-6-c1-crypto`. | Security-critical |
-| C2 Migration and store | Tables, RLS, live-row wrapped-key destroy, append-only audit, restore re-applies revocations | Security-critical |
+| C2 Migration and store | Tables, RLS, live-row wrapped-key destroy, append-only audit, restore re-applies revocations. Built on branch `phase-6-c2-store`. Pause tables stay out of this migration. `schema_name` is stored. `rotated_at` waits for rotation. INVALID and REVOKED both destroy the wrapped key. A DISCONNECTED account does not hold the venue slot. At most one PENDING paste per account. A new version is a new row. Rotation transitions are deliberately not in C2. | Security-critical |
 | C3 Real key-service adapter behind a flag, hand-run check | Wrap/unwrap against AWS KMS with a throwaway key; OIDC trust policy | Security-critical |
 | C4 Session provider | Legs open a session without the executor seeing a secret; mismatch refused | Trading-critical and security-critical |
 | M1 Account-ledger watch | Alert on non-trading ledger movement Pluri did not initiate, and on the agent leaving extraAgents; master address only, no agent key | Security-critical |
