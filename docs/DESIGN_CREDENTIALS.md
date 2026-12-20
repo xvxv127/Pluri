@@ -577,10 +577,13 @@ crypto API.
 3. Write the session-open audit row BEFORE the key is unwrapped, and
    update `last_used_ms` in the same load. If that write fails, the
    session does not open.
-4. Ask the key service to unwrap the data key.
-5. Decrypt with the same associated data. Any mismatch fails closed.
-6. Build `AdapterSession` and yield it to the executor.
-7. When `open()` exits, drop the session. `last_used_ms` is already
+4. After the match checks and the expiry check, get or build the
+   account runtime. If that fails, the key is not unwrapped.
+5. Build the credential context with `context_for_record`, then ask
+   the key service to unwrap the data key.
+6. Decrypt with the same associated data. Any mismatch fails closed.
+7. Map the secrets, build `AdapterSession`, and yield it to the executor.
+8. When `open()` exits, drop the session. `last_used_ms` is already
    updated when the session material is loaded, not when `open()` exits.
 
 The executor already treats a provider failure as `PROVIDER_UNAVAILABLE`
@@ -1297,8 +1300,8 @@ with the smallest dependency footprint. VERIFY.
 | G1 Order guardrails | Max notional and price band inside the OPEN PreflightChecker, before any send | Trading-critical |
 | A1 User authentication and step-up | Mandatory 2FA before connect; step-up for connect, revoke, disconnect, and large orders; short sessions; new-device alert | Security-critical |
 | K1 Kill switch | Global and per-user pause flags checked before every send, including resend and close; fail closed if unreadable; no redeploy | Trading-critical |
-| C5 Write-only API endpoint with two-phase store | Paste once, wrap, `PENDING`, fingerprint only; worker validates; G1 and A1 must already exist before this endpoint goes live | Security-critical |
-| C6 Audit log and alerts | Who/what/when, same-transaction audit, no secrets, anomaly signals, restore drill. Must alert on `AmbiguousActiveCredential`. | Security-critical |
+| C5 Write-only API endpoint with two-phase store | Paste once, wrap, `PENDING`, fingerprint only; worker validates; G1 and A1 must already exist before this endpoint goes live. Sealing must use the shared `context_for_record` helper. | Security-critical |
+| C6 Audit log and alerts | Who/what/when, same-transaction audit, no secrets, anomaly signals, restore drill. Must alert on `AmbiguousActiveCredential`. The trading worker Sentry configuration must turn local-variable capture off, because a failure inside `open()` has the decrypted dict in its frame. VERIFY the exact Sentry option name in the official Sentry docs. | Security-critical |
 | C7 Credential check job | Periodic worker check. Uses the master address and the extraAgents read. Flips an expired or missing agent to INVALID / AUTH_FAILED and warns the user before expiry. No scheduler is built in C4. Required before real money. | Security-critical |
 
 G1 belongs with the real PreflightChecker for OPEN orders. It is
