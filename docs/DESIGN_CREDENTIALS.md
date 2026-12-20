@@ -792,8 +792,9 @@ process. Never the browser. Never a support tool.
 
 Preferred: separate Fly apps, one public API and one trading worker.
 The worker authenticates to AWS with Fly OIDC, not with a long-lived
-Fly secret. Minimum: separate process groups. VERIFY Fly process-group
-OIDC tokens.
+Fly secret. The API and the worker must be two separate Fly apps,
+because the Fly OIDC `sub` claim is `org:app:machine`. A shared app
+would give both processes the same app name in that claim.
 
 Decision: three roles on the one master key.
 
@@ -1353,15 +1354,15 @@ Each item is security-critical. Trading-critical where it can open a
 session. Review before merge. No real money until the last gate.
 
 Decision: `cryptography`, pinned and hash-locked, is approved for C1.
-The KMS SDK choice (boto3 versus a smaller client) is decided in C3
-with the smallest dependency footprint. VERIFY.
+C3 chooses boto3, pinned exactly as the optional extra `aws`. The
+adapter is not wired into the app yet.
 
 | Task | What it proves | Review |
 |---|---|---|
 | C0.5 Independent review of this document | The brief is reviewed before C3 and before any real customer key is stored | Security-critical gate |
 | C1 Pure crypto, fake key service, tests | AEAD, AAD binding, tamper, fake wrap/unwrap. Built on branch `phase-6-c1-crypto`. | Security-critical |
 | C2 Migration and store | Tables, RLS, live-row wrapped-key destroy, append-only audit, restore re-applies revocations. Built on branch `phase-6-c2-store`. Pause tables stay out of this migration. `schema_name` is stored. `rotated_at` waits for rotation. INVALID and REVOKED both destroy the wrapped key. A DISCONNECTED account does not hold the venue slot. At most one PENDING paste per account. A new version is a new row. Rotation transitions are deliberately not in C2. | Security-critical |
-| C3 Real key-service adapter behind a flag, hand-run check | Wrap/unwrap against AWS KMS with a throwaway key; OIDC trust policy | Security-critical |
+| C3 Real key-service adapter behind a flag, hand-run check | Wrap/unwrap against AWS KMS with a throwaway key; OIDC trust policy. Built on branch `phase-6-c3-kms-adapter`. Not wired into the app yet. | Security-critical |
 | C4 Session provider | Legs open a session without the executor seeing a secret; mismatch refused. Built on branch `phase-6-c4-session-provider`. Deliberately does not do the pause check (K1), LIVE accounts, or rotation. | Trading-critical and security-critical |
 | M1 Account-ledger watch | Alert on non-trading ledger movement Pluri did not initiate, and on the agent leaving extraAgents; master address only, no agent key | Security-critical |
 | G1 Order guardrails | Max notional and price band inside the OPEN PreflightChecker, before any send. Built on branch `phase-6-g1-guardrails`. Not wired into the executor yet. | Trading-critical |
@@ -1370,6 +1371,12 @@ with the smallest dependency footprint. VERIFY.
 | C5 Write-only API endpoint with two-phase store | Paste once, wrap, `PENDING`, fingerprint only; worker validates; G1 and A1 must already exist before this endpoint goes live. Sealing must use the shared `context_for_record` helper. | Security-critical |
 | C6 Audit log and alerts | Who/what/when, same-transaction audit, no secrets, anomaly signals, restore drill. Must alert on `AmbiguousActiveCredential`. The trading worker Sentry configuration must turn local-variable capture off, because a failure inside `open()` has the decrypted dict in its frame. VERIFY the exact Sentry option name in the official Sentry docs. | Security-critical |
 | C7 Credential check job | Periodic worker check. Uses the master address and the extraAgents read. Flips an expired or missing agent to INVALID / AUTH_FAILED and warns the user before expiry. No scheduler is built in C4. Required before real money. | Security-critical |
+
+C3 records these KMS choices. boto3 is the SDK. Master-key versions
+map to full KMS key ARNs in config; Decrypt always sends the ARN for
+the stored version. The KMS encryption context is visible in
+CloudTrail, so it holds CredentialContext ids and names only. The
+hand-run check is docs/RUNBOOK_KMS_CHECK.md.
 
 G1 belongs with the real PreflightChecker for OPEN orders. It is
 required before real money. The checker is built on branch
@@ -1515,7 +1522,9 @@ Confirm each item in the official docs before treating it as fact.
     https://fly.io/docs/reference/openid-connect/
 21. Google Cloud workload identity federation, if AWS is not used.
     Official Google Cloud docs.
-22. KMS SDK choice in C3: boto3 versus a smaller client.
+22. KMS SDK choice in C3: boto3, pinned as the optional extra `aws`.
+    VERIFY the pin against the current official boto3 release before
+    a production install.
 23. Done. The remaining unread part of the Hyperliquid exchange-endpoint
     page has now been read by the architect: it lists only
     agentSetAbstraction and agentEnableDexAbstraction as further
