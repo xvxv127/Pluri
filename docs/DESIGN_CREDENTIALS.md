@@ -384,8 +384,10 @@ Whether an agent can be limited to one sub-account is VERIFY.
   usdClassTransfer, staking deposit/delegate, vaultTransfer,
   approveAgent, approveBuilderFee, TWAP, send-to-EVM). For vaults and
   sub-accounts the page says there are no private keys and signing is
-  done by the master account with vaultAddress set. (The architect read
-  the first 100,000 of about 123,889 characters; the rest is unread.)
+  done by the master account with vaultAddress set. The remaining unread
+  part of the exchange-endpoint page has now been read by the architect:
+  it lists only agentSetAbstraction and agentEnableDexAbstraction as
+  further agent-named actions, and gives no signer notes for the rest.
 - UNVERIFIED, the architect's reading of how the official SDKs are
   structured, NOT official documentation: trading-type actions (orders,
   cancels, modifications, updateLeverage, updateIsolatedMargin,
@@ -397,11 +399,13 @@ Whether an agent can be limited to one sub-account is VERIFY.
   possible fund-diversion path until a hands-on test proves otherwise.
 - Consequence for the design: the sentence "cannot withdraw to another
   address" stays VERIFY; the gate before any real money is a HANDS-ON
-  TESTNET TEST by the owner with a throwaway agent wallet: attempt
-  withdraw, usdSend, spotSend, usdClassTransfer, vaultTransfer (deposit
-  into a vault) and a staking deposit with the agent key and record
-  which are refused. This is a hand-run script like the live check,
-  with a throwaway key, never mainnet, never the production key.
+  TESTNET TEST by the owner: attempt withdraw, usdSend, spotSend,
+  usdClassTransfer, vaultTransfer (deposit into a vault) and a staking
+  deposit with the existing testnet agent key and record which are
+  refused. This is a hand-run script like the live check, never
+  mainnet, never the production key. The owner runbook is
+  docs/RUNBOOK_AGENT_PERMISSION_PROBE.md. The probe uses the existing
+  testnet agent and a random throwaway destination.
 
 ---
 
@@ -1257,10 +1261,11 @@ Sketch:
 - Restore drill: restore a backup, re-apply revocations from the
   external audit copy, and prove a revoked key cannot open a session.
 - Hands-on testnet agent-permission test, run by the owner like the
-  live check: throwaway agent wallet, never mainnet, never the
-  production key. Attempt withdraw, usdSend, spotSend, usdClassTransfer,
-  vaultTransfer (deposit into a vault) and a staking deposit with the
-  agent key, and record which are refused.
+  live check: never mainnet, never the production key. Follow
+  docs/RUNBOOK_AGENT_PERMISSION_PROBE.md. Attempt withdraw, usdSend,
+  spotSend, usdClassTransfer, vaultTransfer (deposit into a vault) and
+  a staking deposit with the existing testnet agent key, and record
+  which are refused.
 - Step-up required for connect, revoke, disconnect, and for an order
   above the per-user notional threshold. An expired step-up is refused.
 - Audit failure blocks session open. A crash between a credential
@@ -1330,14 +1335,11 @@ Before real money:
 - Key-compromise drill: leak simulation, venue wallet removal, user
   notice.
 - Lawyer review of GDPR, deletion, and subprocessors.
-- Hands-on testnet agent-permission test with a throwaway agent
-  wallet: attempt withdraw, usdSend, spotSend, usdClassTransfer,
-  vaultTransfer and a staking deposit, and record which are refused.
-  Never mainnet. Never the production key.
+- Hands-on testnet agent-permission test: follow
+  docs/RUNBOOK_AGENT_PERMISSION_PROBE.md. Attempt withdraw, usdSend,
+  spotSend, usdClassTransfer, vaultTransfer and a staking deposit, and
+  record which are refused. Never mainnet. Never the production key.
 - M1 ledger watch running.
-- Confirm from official Hyperliquid docs the remaining unread
-  exchange-endpoint text. See "What a Hyperliquid agent key can sign
-  (state of knowledge)".
 
 ---
 
@@ -1391,6 +1393,7 @@ Confirm each item in the official docs before treating it as fact.
    wallet signature; an agent cannot withdraw to another address.
    Official Hyperliquid docs, exact pages VERIFY.
    https://hyperliquid.gitbook.io/hyperliquid-docs
+   Hands-on testnet check: docs/RUNBOOK_AGENT_PERMISSION_PROBE.md.
 2. Hyperliquid: `extraAgents` request and `validUntil` meaning, and
    what happens if `validUntil` is absent.
    Official Hyperliquid info docs. Already marked VERIFY in the matrix.
@@ -1438,16 +1441,18 @@ Confirm each item in the official docs before treating it as fact.
 21. Google Cloud workload identity federation, if AWS is not used.
     Official Google Cloud docs.
 22. KMS SDK choice in C3: boto3 versus a smaller client.
-23. The unread remainder of the Hyperliquid exchange-endpoint page
-    (about 24 percent; the architect read the first 100,000 of about
-    123,889 characters).
+23. Done. The remaining unread part of the Hyperliquid exchange-endpoint
+    page has now been read by the architect: it lists only
+    agentSetAbstraction and agentEnableDexAbstraction as further
+    agent-named actions, and gives no signer notes for the rest.
     https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint
 24. The exact Hyperliquid info request name and rate cost for
     non-funding ledger updates, used by the account-ledger watch.
     https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint
 25. The hands-on testnet agent-permission test: which of withdraw,
     usdSend, spotSend, usdClassTransfer, vaultTransfer and staking
-    deposit the agent key is refused.
+    deposit the agent key is refused. Runbook:
+    docs/RUNBOOK_AGENT_PERMISSION_PROBE.md.
 26. Supabase Auth: passkeys, TOTP, and step-up / re-authentication.
     Official Supabase Auth docs.
 27. AWS KMS asymmetric key support, and the browser crypto API, for
