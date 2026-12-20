@@ -1299,7 +1299,7 @@ with the smallest dependency footprint. VERIFY.
 | M1 Account-ledger watch | Alert on non-trading ledger movement Pluri did not initiate, and on the agent leaving extraAgents; master address only, no agent key | Security-critical |
 | G1 Order guardrails | Max notional and price band inside the OPEN PreflightChecker, before any send | Trading-critical |
 | A1 User authentication and step-up | Mandatory 2FA before connect; step-up for connect, revoke, disconnect, and large orders; short sessions; new-device alert | Security-critical |
-| K1 Kill switch | Global and per-user pause flags checked before every send, including resend and close; fail closed if unreadable; no redeploy | Trading-critical |
+| K1 Kill switch | Global and per-user pause flags checked before every send, including resend and close; fail closed if unreadable; no redeploy. Built on branch `phase-6-k1-pause`. Deliberately does not decide who may press pause, does not add a UI, does not add a reduce-only exception while paused, and does not wire a scheduler. | Trading-critical |
 | C5 Write-only API endpoint with two-phase store | Paste once, wrap, `PENDING`, fingerprint only; worker validates; G1 and A1 must already exist before this endpoint goes live. Sealing must use the shared `context_for_record` helper. | Security-critical |
 | C6 Audit log and alerts | Who/what/when, same-transaction audit, no secrets, anomaly signals, restore drill. Must alert on `AmbiguousActiveCredential`. The trading worker Sentry configuration must turn local-variable capture off, because a failure inside `open()` has the decrypted dict in its frame. VERIFY the exact Sentry option name in the official Sentry docs. | Security-critical |
 | C7 Credential check job | Periodic worker check. Uses the master address and the extraAgents read. Flips an expired or missing agent to INVALID / AUTH_FAILED and warns the user before expiry. No scheduler is built in C4. Required before real money. | Security-critical |
@@ -1366,6 +1366,9 @@ Before real money:
 3. Which two price sources feed the G1 band? The account holder must
    not be able to move the reference cheaply. VERIFY what Hyperliquid
    offers.
+4. Should a paused user still be allowed to close positions
+   (reduce-only)? K1 blocks every send, including close. No exception
+   is implemented.
 
 ### Open questions for the lawyer
 
