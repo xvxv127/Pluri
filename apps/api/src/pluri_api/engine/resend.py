@@ -104,6 +104,7 @@ class ResendConfig:
     lookup_timeout_s: float = 20
     commit_retries: int = 6
     backoff_s: tuple[float, ...] = (0.2, 0.5, 1, 2, 4, 8)
+    pause_check_timeout_s: float = 2.0
 
 
 class ResendCode(StrEnum):
@@ -174,6 +175,8 @@ class ResendService:
         self._sleeper = sleeper
         self._config = config
         self._pause_gate = pause_gate
+        if self._config.pause_check_timeout_s <= 0:
+            raise ValueError("pause_check_timeout_s must be positive")
 
     async def resend(self, user_id: str, leg_id: UUID) -> ResendResult:
         """Re-send one owned failed leg. Another user's leg raises NotFound."""
@@ -227,7 +230,12 @@ class ResendService:
 
     async def _read_pause(self, user_id: str) -> PauseDecision:
         try:
-            decision = await self._pause_gate.check(user_id)
+            decision = await asyncio.wait_for(
+                self._pause_gate.check(user_id),
+                timeout=self._config.pause_check_timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
         except Exception:
             return PauseDecision(False, "PAUSE_UNREADABLE")
         if not isinstance(decision, PauseDecision):

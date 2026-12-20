@@ -162,6 +162,7 @@ class ExecutorConfig:
     backoff_s: tuple[float, ...] = (0.2, 0.5, 1, 2, 4, 8)
     unclear_margin_ms: int = UNCLEAR_MARGIN_MS
     start_slack_ms: int = START_SLACK_MS
+    pause_check_timeout_s: float = 2.0
 
 
 class ResultCode(StrEnum):
@@ -355,6 +356,8 @@ class Executor:
         self._cancel_all_checker = cancel_all_checker
         self._leverage_checker = leverage_checker
         self._pause_gate = pause_gate
+        if self._config.pause_check_timeout_s <= 0:
+            raise ValueError("pause_check_timeout_s must be positive")
 
     async def execute_stored_action(
         self, user_id: str, request_id: UUID
@@ -861,6 +864,12 @@ class Executor:
             last.attempt_no,
             "AttemptStarted",
         )
+        paused = await self._pre_send_pause(user_id, claimed, last.attempt_no)
+        if paused is not None:
+            return paused
+        # The pause read happens before this guard so a slow read can only
+        # produce StartedTooLate, never a late send. Nothing slow may sit
+        # between this check and the adapter call.
         if self._clock.now_ms() > now + self._config.start_slack_ms:
             late = AdapterNotSent(
                 sequence=claimed.last_sequence + 1,
@@ -873,9 +882,6 @@ class Executor:
                 logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
                 return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
             return LegReport(leg=recorded, result=ResultCode.NOT_SENT_RECORDED)
-        paused = await self._pre_send_pause(user_id, claimed, last.attempt_no)
-        if paused is not None:
-            return paused
         outcome = await self._close_once(adapter, session, spec, derived)
         event = self._event_for_outcome(claimed, last.attempt_no, outcome)
         recorded = await self._commit_outcome(claimed, event)
@@ -953,6 +959,12 @@ class Executor:
             last.attempt_no,
             "AttemptStarted",
         )
+        paused = await self._pre_send_pause(user_id, claimed, last.attempt_no)
+        if paused is not None:
+            return paused
+        # The pause read happens before this guard so a slow read can only
+        # produce StartedTooLate, never a late send. Nothing slow may sit
+        # between this check and the adapter call.
         if self._clock.now_ms() > now + self._config.start_slack_ms:
             late = AdapterNotSent(
                 sequence=claimed.last_sequence + 1,
@@ -965,9 +977,6 @@ class Executor:
                 logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
                 return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
             return LegReport(leg=recorded, result=ResultCode.NOT_SENT_RECORDED)
-        paused = await self._pre_send_pause(user_id, claimed, last.attempt_no)
-        if paused is not None:
-            return paused
         if kind is RequestType.CANCEL:
             outcome = await self._cancel_once(adapter, session, spec)
             event = self._event_for_cancel(claimed, last.attempt_no, outcome)
@@ -1212,6 +1221,12 @@ class Executor:
             last.attempt_no,
             "AttemptStarted",
         )
+        paused = await self._pre_send_pause(user_id, claimed, last.attempt_no)
+        if paused is not None:
+            return paused
+        # The pause read happens before this guard so a slow read can only
+        # produce StartedTooLate, never a late send. Nothing slow may sit
+        # between this check and the adapter call.
         if self._clock.now_ms() > now + self._config.start_slack_ms:
             late = AdapterNotSent(
                 sequence=claimed.last_sequence + 1,
@@ -1224,9 +1239,6 @@ class Executor:
                 logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
                 return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
             return LegReport(leg=recorded, result=ResultCode.NOT_SENT_RECORDED)
-        paused = await self._pre_send_pause(user_id, claimed, last.attempt_no)
-        if paused is not None:
-            return paused
         outcome = await self._place_once(adapter, session, send_intent)
         event = self._event_for_outcome(claimed, last.attempt_no, outcome)
         recorded = await self._commit_outcome(claimed, event)
@@ -1238,7 +1250,12 @@ class Executor:
 
     async def _read_pause(self, user_id: str) -> PauseDecision:
         try:
-            decision = await self._pause_gate.check(user_id)
+            decision = await asyncio.wait_for(
+                self._pause_gate.check(user_id),
+                timeout=self._config.pause_check_timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
         except Exception:
             return PauseDecision(False, "PAUSE_UNREADABLE")
         if not isinstance(decision, PauseDecision):
