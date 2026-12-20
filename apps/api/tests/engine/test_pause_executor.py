@@ -46,7 +46,14 @@ from tests.engine.test_recovery_ops import (
 )
 from tests.engine.test_resend import FakePreflight, _seed_rejected
 from tests.engine.tracking_support import make_tracker, seed_open
-from tests.pause_support import DenyAllGate, FirstAllowThenDenyGate, RaisingGate
+from tests.pause_support import (
+    DenyAllGate,
+    FirstAllowThenDenyGate,
+    FirstAllowThenHangGate,
+    HangGate,
+    RaisingGate,
+    SecondCheckAdvancesClockGate,
+)
 from tests.test_credentials_support import pair
 
 from pluri_api.credentials.context import context_for_record
@@ -62,7 +69,7 @@ from pluri_api.domain.enums import (
 )
 from pluri_api.domain.models import CancelAllResult, ExchangeOrder, LeverageSetting
 from pluri_api.engine.enums import ActorKind, LegStatus, ManualResolution
-from pluri_api.engine.executor import ResultCode
+from pluri_api.engine.executor import ExecutorConfig, ResultCode
 from pluri_api.engine.manual import (
     ManualResolutionCode,
     ManualResolutionConfig,
@@ -412,6 +419,73 @@ async def test_pause_between_check_and_send_is_not_sent(kind: RequestType) -> No
     executor = make_executor(
         repo,
         provider,
+        pause_gate=gate,
+        **_checkers(),  # type: ignore[arg-type]
+    )
+    report = await _send(executor, kind)
+    assert report.result is ResultCode.NOT_SENT_RECORDED
+    stored = await repo.get_leg(USER, LEG)
+    assert stored.status is LegStatus.FAILED_NOT_SENT
+    assert stored.attempts[-1].reason == "Paused"
+    assert adapter.calls == 0
+    assert gate.calls == 2
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_slow_pre_send_pause_read_is_started_too_late(kind: RequestType) -> None:
+    repo = InMemoryEngineRepository()
+    await _store(repo, kind)
+    adapter = _adapter_for(kind, allow_send=True)
+    provider = FakeProvider(default=adapter)  # type: ignore[arg-type]
+    clock = FakeClock(NOW)
+    gate = SecondCheckAdvancesClockGate(clock, ExecutorConfig().start_slack_ms + 1)
+    executor = make_executor(
+        repo,
+        provider,
+        clock=clock,
+        pause_gate=gate,
+        **_checkers(),  # type: ignore[arg-type]
+    )
+    report = await _send(executor, kind)
+    assert report.result is ResultCode.NOT_SENT_RECORDED
+    stored = await repo.get_leg(USER, LEG)
+    assert stored.status is LegStatus.FAILED_NOT_SENT
+    assert stored.attempts[-1].reason == "StartedTooLate"
+    assert adapter.calls == 0
+    assert gate.calls == 2
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_hanging_pre_session_gate_is_paused(kind: RequestType) -> None:
+    repo = InMemoryEngineRepository()
+    await _store(repo, kind)
+    provider = FakeProvider(default=RecordingAdapter())  # type: ignore[arg-type]
+    executor = make_executor(
+        repo,
+        provider,
+        config=ExecutorConfig(pause_check_timeout_s=0.05),
+        pause_gate=HangGate(),
+        **_checkers(),  # type: ignore[arg-type]
+    )
+    before = await repo.list_events(USER, LEG)
+    report = await _send(executor, kind)
+    assert report.result is ResultCode.PAUSED
+    assert (await repo.get_leg(USER, LEG)).status is LegStatus.PENDING
+    assert await repo.list_events(USER, LEG) == before
+    assert provider.opened == []
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_hanging_pre_send_gate_is_not_sent(kind: RequestType) -> None:
+    repo = InMemoryEngineRepository()
+    await _store(repo, kind)
+    adapter = _adapter_for(kind)
+    provider = FakeProvider(default=adapter)  # type: ignore[arg-type]
+    gate = FirstAllowThenHangGate()
+    executor = make_executor(
+        repo,
+        provider,
+        config=ExecutorConfig(pause_check_timeout_s=0.05),
         pause_gate=gate,
         **_checkers(),  # type: ignore[arg-type]
     )
