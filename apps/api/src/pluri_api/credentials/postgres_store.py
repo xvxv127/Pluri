@@ -30,6 +30,7 @@ from pluri_api.credentials.store import (
 )
 from pluri_api.credentials.store_errors import (
     AccountAlreadyConnected,
+    AmbiguousActiveCredential,
     CredentialIntegrityError,
     CredentialNotFound,
     CredentialStorageBusy,
@@ -274,7 +275,8 @@ class PostgresCredentialStore:
             row = await self._lock_credential(conn, credential_id)
             if row is None or row["status"] != "PENDING" or row["wrapped_dek"] is None:
                 raise CredentialNotFound()
-            return self._session_view(row)
+            account = await self._account_for(conn, row["account_id"])
+            return self._session_view(row, account)
 
         return await self._run(_get)
 
@@ -394,6 +396,7 @@ class PostgresCredentialStore:
         account_ref: str,
         exchange_code: str,
         now_ms: int,
+        allowed_environments: frozenset[ExchangeEnvironment],
     ) -> StoredCredentialForSession:
         async def _open(conn: AsyncConnection) -> StoredCredentialForSession:
             result = await conn.execute(
@@ -407,6 +410,8 @@ class PostgresCredentialStore:
             account = await result.fetchone()
             if account is None:
                 raise CredentialNotFound()
+            if ExchangeEnvironment(account["environment"]) not in allowed_environments:
+                raise CredentialUnavailable()
             if account["status"] != "ACTIVE":
                 raise CredentialUnavailable()
             creds = await conn.execute(
@@ -418,7 +423,9 @@ class PostgresCredentialStore:
                 (account["account_id"],),
             )
             rows = await creds.fetchall()
-            if len(rows) != 1 or rows[0]["wrapped_dek"] is None:
+            if len(rows) != 1:
+                raise AmbiguousActiveCredential()
+            if rows[0]["wrapped_dek"] is None:
                 raise CredentialUnavailable()
             row = rows[0]
             await self._audit(
@@ -440,7 +447,7 @@ class PostgresCredentialStore:
                 """,
                 (now_ms, now_ms, row["id"]),
             )
-            return self._session_view(row)
+            return self._session_view(row, account)
 
         return await self._run(_open)
 
@@ -685,7 +692,21 @@ class PostgresCredentialStore:
             ),
         )
 
-    def _session_view(self, row: dict[str, Any]) -> StoredCredentialForSession:
+    async def _account_for(
+        self, conn: AsyncConnection, account_id: UUID
+    ) -> dict[str, Any]:
+        result = await conn.execute(
+            "SELECT * FROM exchange_accounts WHERE account_id = %s",
+            (account_id,),
+        )
+        account = await result.fetchone()
+        if account is None:
+            raise CredentialNotFound()
+        return account
+
+    def _session_view(
+        self, row: dict[str, Any], account: dict[str, Any]
+    ) -> StoredCredentialForSession:
         wrapped = row["wrapped_dek"]
         if wrapped is None:
             raise CredentialUnavailable()
@@ -703,9 +724,13 @@ class PostgresCredentialStore:
             sealed=sealed,
             user_id=row["user_id"],
             account_id=row["account_id"],
+            account_ref=account["account_ref"],
+            external_account_ref=account["external_account_ref"],
             exchange_code=row["exchange_code"],
             environment=ExchangeEnvironment(row["environment"]),
             record_id=row["id"],
+            schema_name=row["schema_name"],
             schema_version=row["schema_version"],
             credential_version=row["credential_version"],
+            agent_valid_until_ms=row["agent_valid_until_ms"],
         )

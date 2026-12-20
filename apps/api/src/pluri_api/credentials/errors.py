@@ -44,3 +44,9 @@ class InvalidContext(CredentialError):
 
 class InvalidKeyMaterial(CredentialError):
     _message = "invalid key material"
+
+
+class SessionUnavailable(CredentialError):
+    """Session open failed for a reason that is not already a credential error."""
+
+    _message = "session unavailable"

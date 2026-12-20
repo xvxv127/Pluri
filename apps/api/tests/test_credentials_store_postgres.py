@@ -22,6 +22,8 @@ from tests.engine.postgres_db import (
 
 from pluri_api.credentials.postgres_store import PostgresCredentialStore
 from pluri_api.credentials.store_errors import (
+    AmbiguousActiveCredential,
+    CredentialUnavailable,
     CredentialVersionMismatch,
     InvalidCredentialTransition,
 )
@@ -376,6 +378,82 @@ async def test_active_to_rotating_sql_fails(credentials_database_url: str) -> No
         conn.close()
 
 
+async def test_postgres_live_refusal_writes_no_session_open(
+    credentials_database_url: str,
+) -> None:
+    store = _store(credentials_database_url)
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.LIVE, None, NOW
+    )
+    record_id = uuid4()
+    await store.put(USER, account_id, record_id, sealed(), SCHEMA, NOW)
+    await store.activate(record_id, None, NOW + 1)
+    psycopg = psycopg_module()
+    conn = psycopg.connect(credentials_database_url)
+    try:
+        before = conn.execute(
+            "SELECT COUNT(*) FROM credential_audit WHERE action = 'SESSION_OPEN'"
+        ).fetchone()
+        with pytest.raises(CredentialUnavailable):
+            await store.open_for_session(
+                USER,
+                "acct-1",
+                "hyperliquid",
+                NOW + 2,
+                frozenset({ExchangeEnvironment.TESTNET}),
+            )
+        after = conn.execute(
+            "SELECT COUNT(*) FROM credential_audit WHERE action = 'SESSION_OPEN'"
+        ).fetchone()
+        assert before is not None and after is not None
+        assert before[0] == 0
+        assert after[0] == 0
+    finally:
+        conn.close()
+
+
+async def test_postgres_zero_active_is_ambiguous(credentials_database_url: str) -> None:
+    store = _store(credentials_database_url)
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.TESTNET, None, NOW
+    )
+    record_id = uuid4()
+    blob = sealed()
+    await store.put(USER, account_id, record_id, blob, SCHEMA, NOW)
+    await store.activate(record_id, None, NOW + 1)
+    psycopg = psycopg_module()
+    conn = psycopg.connect(credentials_database_url)
+    try:
+        conn.execute(
+            "UPDATE exchange_credentials SET status = 'INVALID', wrapped_dek = NULL, "
+            "updated_ms = 3 WHERE id = %s",
+            (record_id,),
+        )
+        conn.execute(
+            "INSERT INTO credential_audit (occurred_ms, actor_kind, action, user_id, "
+            "account_id, credential_id, detail_code) "
+            "VALUES (3, 'WORKER', 'INVALIDATE', %s, %s, %s, 'GATE_FAILED')",
+            (USER, account_id, record_id),
+        )
+        conn.commit()
+        account = conn.execute(
+            "SELECT status FROM exchange_accounts WHERE account_id = %s",
+            (account_id,),
+        ).fetchone()
+        assert account is not None
+        assert account[0] == "ACTIVE"
+    finally:
+        conn.close()
+    with pytest.raises(AmbiguousActiveCredential):
+        await store.open_for_session(
+            USER,
+            "acct-1",
+            "hyperliquid",
+            NOW + 4,
+            frozenset({ExchangeEnvironment.TESTNET}),
+        )
+
+
 async def test_postgres_restore_drill(credentials_database_url: str) -> None:
     skip_without_test_database()
     store = _store(credentials_database_url)
@@ -444,7 +522,13 @@ async def test_postgres_restore_drill(credentials_database_url: str) -> None:
         finally:
             clone_conn.close()
         with pytest.raises(Exception):
-            await clone_store.open_for_session(USER, "acct-1", "hyperliquid", NOW + 4)
+            await clone_store.open_for_session(
+                USER,
+                "acct-1",
+                "hyperliquid",
+                NOW + 4,
+                frozenset({ExchangeEnvironment.TESTNET}),
+            )
         assert used_template or True
     finally:
         admin.close()

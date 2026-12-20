@@ -1,5 +1,7 @@
 """Credential store errors. Messages never carry ids, addresses, or secrets."""
 
+from pluri_api.credentials.errors import CredentialError
+
 
 class CredentialStoreError(Exception):
     """Base store error. The message never contains a value."""
@@ -28,8 +30,17 @@ class AccountAlreadyConnected(CredentialStoreError):
     _message = "account already connected"
 
 
-class CredentialUnavailable(CredentialStoreError):
+class CredentialUnavailable(CredentialStoreError, CredentialError):
     _message = "credential unavailable"
+
+    def __init__(self) -> None:
+        CredentialError.__init__(self)
+
+
+class AmbiguousActiveCredential(CredentialUnavailable):
+    """Zero or more than one ACTIVE row while the account itself is ACTIVE."""
+
+    _message = "ambiguous active credential"
 
 
 class InvalidCredentialTransition(CredentialStoreError):

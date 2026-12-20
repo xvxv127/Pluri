@@ -19,6 +19,7 @@ from pluri_api.credentials.store import (
 )
 from pluri_api.credentials.store_errors import (
     AccountAlreadyConnected,
+    AmbiguousActiveCredential,
     CredentialIntegrityError,
     CredentialNotFound,
     CredentialUnavailable,
@@ -131,6 +132,30 @@ class InMemoryCredentialStore:
     def credential_row(self, credential_id: UUID) -> _Credential | None:
         """TEST ONLY."""
         return self._credentials.get(credential_id)
+
+    def force_zero_active_for_test(self, account_id: UUID) -> None:
+        """TEST ONLY. Leave the account ACTIVE and drop every ACTIVE credential."""
+        account = self._accounts[account_id]
+        account.status = AccountStatus.ACTIVE
+        for row in self._credentials.values():
+            if row.account_id == account_id and row.status == "ACTIVE":
+                row.status = "INVALID"
+                row.wrapped_dek = None
+
+    def force_two_active_for_test(self, account_id: UUID) -> None:
+        """TEST ONLY. Duplicate the ACTIVE row so open sees two ACTIVE credentials."""
+        account = self._accounts[account_id]
+        account.status = AccountStatus.ACTIVE
+        active = [
+            row
+            for row in self._credentials.values()
+            if row.account_id == account_id and row.status == "ACTIVE"
+        ]
+        if len(active) != 1:
+            raise CredentialIntegrityError()
+        clone = copy.deepcopy(active[0])
+        clone.id = uuid4()
+        self._credentials[clone.id] = clone
 
     async def create_account(
         self,
@@ -379,11 +404,14 @@ class InMemoryCredentialStore:
         account_ref: str,
         exchange_code: str,
         now_ms: int,
+        allowed_environments: frozenset[ExchangeEnvironment],
     ) -> StoredCredentialForSession:
         async with self._lock:
             account = self._account_by_ref(user_id, account_ref, exchange_code)
             if account is None or account.user_id != user_id:
                 raise CredentialNotFound()
+            if account.environment not in allowed_environments:
+                raise CredentialUnavailable()
             if account.status is not AccountStatus.ACTIVE:
                 raise CredentialUnavailable()
             active = [
@@ -391,7 +419,9 @@ class InMemoryCredentialStore:
                 for row in self._credentials.values()
                 if row.account_id == account.account_id and row.status == "ACTIVE"
             ]
-            if len(active) != 1 or active[0].wrapped_dek is None:
+            if len(active) != 1:
+                raise AmbiguousActiveCredential()
+            if active[0].wrapped_dek is None:
                 raise CredentialUnavailable()
             row = active[0]
             self._write_audit(
@@ -571,13 +601,18 @@ class InMemoryCredentialStore:
             schema_version=row.schema_version,
             credential_version=row.credential_version,
         )
+        account = self._accounts[row.account_id]
         return StoredCredentialForSession(
             sealed=sealed,
             user_id=row.user_id,
             account_id=row.account_id,
+            account_ref=account.account_ref,
+            external_account_ref=account.external_account_ref,
             exchange_code=row.exchange_code,
             environment=row.environment,
             record_id=row.id,
+            schema_name=row.schema_name,
             schema_version=row.schema_version,
             credential_version=row.credential_version,
+            agent_valid_until_ms=row.agent_valid_until_ms,
         )

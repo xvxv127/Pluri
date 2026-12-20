@@ -39,11 +39,15 @@ class StoredCredentialForSession:
     sealed: SealedSecret
     user_id: str
     account_id: UUID
+    account_ref: str
+    external_account_ref: str
     exchange_code: str
     environment: ExchangeEnvironment
     record_id: UUID
+    schema_name: str
     schema_version: int
     credential_version: int
+    agent_valid_until_ms: int | None
 
     def __repr__(self) -> str:
         return "StoredCredentialForSession()"
@@ -121,6 +125,7 @@ class CredentialWorkerStore(Protocol):
         account_ref: str,
         exchange_code: str,
         now_ms: int,
+        allowed_environments: frozenset[ExchangeEnvironment],
     ) -> StoredCredentialForSession: ...
 
     async def export_revocations(
