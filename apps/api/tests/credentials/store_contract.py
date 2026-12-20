@@ -12,6 +12,7 @@ from pluri_api.credentials.store_errors import (
     AccountAlreadyConnected,
     CredentialNotFound,
     CredentialUnavailable,
+    CredentialVersionMismatch,
     InjectedAuditFailure,
     InvalidCredentialTransition,
 )
@@ -169,6 +170,55 @@ async def check_expire_pending(store) -> None:
     await store.put(OTHER, other, uuid4(), sealed(), SCHEMA, NOW + 60)
 
 
+async def check_reconnect_after_revoke(store) -> None:
+    account_id = await _account(store)
+    first = uuid4()
+    await store.put(USER, account_id, first, sealed(), SCHEMA, NOW)
+    await store.activate(first, None, NOW + 1)
+    await store.revoke(USER, first, NOW + 2, "USER", USER)
+    assert await store.next_credential_version(USER, account_id) == 2
+    second = uuid4()
+    blob = sealed(2)
+    meta = await store.put(USER, account_id, second, blob, SCHEMA, NOW + 3)
+    assert meta.credential_status == "PENDING"
+    assert meta.account_status is AccountStatus.CONNECTING
+    await store.activate(second, None, NOW + 4)
+    opened = await store.open_for_session(USER, "acct-1", "hyperliquid", NOW + 5)
+    assert opened.record_id == second
+    assert opened.credential_version == 2
+    assert opened.sealed.fingerprint == blob.fingerprint
+    assert (await store.list_metadata(USER))[0].account_status is AccountStatus.ACTIVE
+
+
+async def check_reconnect_version_one_refused(store) -> None:
+    account_id = await _account(store)
+    first = uuid4()
+    await store.put(USER, account_id, first, sealed(), SCHEMA, NOW)
+    await store.activate(first, None, NOW + 1)
+    await store.revoke(USER, first, NOW + 2, "USER", USER)
+    with pytest.raises(CredentialVersionMismatch):
+        await store.put(USER, account_id, uuid4(), sealed(1), SCHEMA, NOW + 3)
+    assert (await store.list_metadata(USER))[0].account_status is AccountStatus.DISCONNECTED
+
+
+async def check_invalid_then_next_version(store) -> None:
+    account_id = await _account(store)
+    first = uuid4()
+    await store.put(USER, account_id, first, sealed(), SCHEMA, NOW)
+    await store.invalidate(first, "GATE_FAILED", NOW + 1)
+    assert await store.next_credential_version(USER, account_id) == 2
+    second = uuid4()
+    meta = await store.put(USER, account_id, second, sealed(2), SCHEMA, NOW + 2)
+    assert meta.credential_status == "PENDING"
+    assert meta.credential_id == second
+
+
+async def check_next_version_cross_user(store) -> None:
+    account_id = await _account(store)
+    with pytest.raises(CredentialNotFound):
+        await store.next_credential_version(OTHER, account_id)
+
+
 async def check_memory_audit_failure(store) -> None:
     account_id = await _account(store)
     record_id = uuid4()
@@ -210,6 +260,10 @@ MEMORY_CHECKS = [
     check_open_refuses_non_active,
     check_wrapped_key_destroyed,
     check_expire_pending,
+    check_reconnect_after_revoke,
+    check_reconnect_version_one_refused,
+    check_invalid_then_next_version,
+    check_next_version_cross_user,
     check_memory_audit_failure,
     check_memory_restore_drill,
 ]
@@ -224,4 +278,8 @@ SHARED_CHECKS = [
     check_open_refuses_non_active,
     check_wrapped_key_destroyed,
     check_expire_pending,
+    check_reconnect_after_revoke,
+    check_reconnect_version_one_refused,
+    check_invalid_then_next_version,
+    check_next_version_cross_user,
 ]

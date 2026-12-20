@@ -21,7 +21,10 @@ from tests.engine.postgres_db import (
 )
 
 from pluri_api.credentials.postgres_store import PostgresCredentialStore
-from pluri_api.credentials.store_errors import InvalidCredentialTransition
+from pluri_api.credentials.store_errors import (
+    CredentialVersionMismatch,
+    InvalidCredentialTransition,
+)
 from pluri_api.domain.enums import ExchangeEnvironment
 
 
@@ -67,7 +70,27 @@ async def test_two_simultaneous_puts_have_one_winner(
     losses = [item for item in (first, second) if isinstance(item, Exception)]
     assert len(wins) == 1
     assert len(losses) == 1
-    assert isinstance(losses[0], InvalidCredentialTransition)
+    assert isinstance(losses[0], (InvalidCredentialTransition, CredentialVersionMismatch))
+
+
+async def test_two_simultaneous_puts_same_next_version_have_one_winner(
+    store: PostgresCredentialStore,
+) -> None:
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.TESTNET, None, NOW
+    )
+    version = await store.next_credential_version(USER, account_id)
+    assert version == 1
+    first, second = await asyncio.gather(
+        store.put(USER, account_id, uuid4(), sealed(version), SCHEMA, NOW),
+        store.put(USER, account_id, uuid4(), sealed(version), SCHEMA, NOW),
+        return_exceptions=True,
+    )
+    wins = [item for item in (first, second) if not isinstance(item, Exception)]
+    losses = [item for item in (first, second) if isinstance(item, Exception)]
+    assert len(wins) == 1
+    assert len(losses) == 1
+    assert isinstance(losses[0], (InvalidCredentialTransition, CredentialVersionMismatch))
 
 
 async def test_two_simultaneous_activates_have_one_winner(
@@ -241,6 +264,114 @@ async def test_audit_rows_hold_no_secret_material(
             rendered = " ".join("" if item is None else str(item) for item in row)
             for item in forbidden:
                 assert str(item) not in rendered
+    finally:
+        conn.close()
+
+
+async def test_credential_must_match_account_context(credentials_database_url: str) -> None:
+    store = _store(credentials_database_url)
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.TESTNET, None, NOW
+    )
+    psycopg = psycopg_module()
+    conn = psycopg.connect(credentials_database_url)
+    blob = sealed()
+    insert = (
+        "INSERT INTO exchange_credentials ("
+        "id, user_id, account_id, exchange_code, environment, schema_name, "
+        "schema_version, credential_version, ciphertext, nonce, wrapped_dek, "
+        "master_key_id, master_key_version, fingerprint, status, created_ms, updated_ms"
+        ") VALUES (%s, %s, %s, %s, %s, %s, 1, 1, %s, %s, %s, "
+        "'fake-master', 1, 'abcd1234', 'PENDING', 2, 2)"
+    )
+    try:
+        for user_id, exchange_code, environment in (
+            ("user-2", "hyperliquid", "TESTNET"),
+            (USER, "mexc", "TESTNET"),
+            (USER, "hyperliquid", "LIVE"),
+        ):
+            with pytest.raises(psycopg.Error):
+                conn.execute(
+                    insert,
+                    (
+                        uuid4(),
+                        user_id,
+                        account_id,
+                        exchange_code,
+                        environment,
+                        SCHEMA,
+                        blob.ciphertext,
+                        blob.nonce,
+                        blob.wrapped_dek,
+                    ),
+                )
+            conn.rollback()
+    finally:
+        conn.close()
+
+
+async def test_audit_user_mismatch_cannot_commit(credentials_database_url: str) -> None:
+    store = _store(credentials_database_url)
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.TESTNET, None, NOW
+    )
+    psycopg = psycopg_module()
+    conn = psycopg.connect(credentials_database_url)
+    blob = sealed()
+    record_id = uuid4()
+    try:
+        conn.execute(
+            "INSERT INTO exchange_credentials ("
+            "id, user_id, account_id, exchange_code, environment, schema_name, "
+            "schema_version, credential_version, ciphertext, nonce, wrapped_dek, "
+            "master_key_id, master_key_version, fingerprint, status, created_ms, updated_ms"
+            ") VALUES (%s, %s, %s, 'hyperliquid', 'TESTNET', %s, 1, 1, %s, %s, %s, "
+            "'fake-master', 1, 'abcd1234', 'PENDING', 2, 2)",
+            (
+                record_id,
+                USER,
+                account_id,
+                SCHEMA,
+                blob.ciphertext,
+                blob.nonce,
+                blob.wrapped_dek,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO credential_audit (occurred_ms, actor_kind, action, user_id, "
+            "account_id, credential_id) VALUES (2, 'USER', 'CREATE', %s, %s, %s)",
+            ("user-2", account_id, record_id),
+        )
+        with pytest.raises(psycopg.Error):
+            conn.commit()
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+async def test_active_to_rotating_sql_fails(credentials_database_url: str) -> None:
+    store = _store(credentials_database_url)
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.TESTNET, None, NOW
+    )
+    record_id = uuid4()
+    await store.put(USER, account_id, record_id, sealed(), SCHEMA, NOW)
+    await store.activate(record_id, None, NOW + 1)
+    psycopg = psycopg_module()
+    conn = psycopg.connect(credentials_database_url)
+    try:
+        with pytest.raises(psycopg.Error):
+            conn.execute(
+                "UPDATE exchange_credentials SET status = 'ROTATING', updated_ms = 3 "
+                "WHERE id = %s",
+                (record_id,),
+            )
+        conn.rollback()
+        row = conn.execute(
+            "SELECT status FROM exchange_credentials WHERE id = %s", (record_id,)
+        ).fetchone()
+        assert row is not None
+        assert row[0] == "ACTIVE"
     finally:
         conn.close()
 
