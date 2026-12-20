@@ -365,7 +365,7 @@ move cheaply, for example a mark or oracle price from the exchange
 info API cross-checked against a second independent source. VERIFY
 what Hyperliquid offers. If the reference is stale or the two sources
 disagree, refuse to send. A band is only as strong as its reference.
-The choice of sources is an open decision.
+The G1 sources are recorded in section 13.
 
 **Residual:** This is the real worst case. A stolen trade-capable key
 can lose up to the whole account balance. Guardrails and the ledger
@@ -1302,7 +1302,7 @@ with the smallest dependency footprint. VERIFY.
 | C3 Real key-service adapter behind a flag, hand-run check | Wrap/unwrap against AWS KMS with a throwaway key; OIDC trust policy | Security-critical |
 | C4 Session provider | Legs open a session without the executor seeing a secret; mismatch refused. Built on branch `phase-6-c4-session-provider`. Deliberately does not do the pause check (K1), LIVE accounts, or rotation. | Trading-critical and security-critical |
 | M1 Account-ledger watch | Alert on non-trading ledger movement Pluri did not initiate, and on the agent leaving extraAgents; master address only, no agent key | Security-critical |
-| G1 Order guardrails | Max notional and price band inside the OPEN PreflightChecker, before any send | Trading-critical |
+| G1 Order guardrails | Max notional and price band inside the OPEN PreflightChecker, before any send. Built on branch `phase-6-g1-guardrails`. Not wired into the executor yet. | Trading-critical |
 | A1 User authentication and step-up | Mandatory 2FA before connect; step-up for connect, revoke, disconnect, and large orders; short sessions; new-device alert | Security-critical |
 | K1 Kill switch | Global and per-user pause flags checked before every send, including resend and close; fail closed if unreadable; no redeploy. Built on branch `phase-6-k1-pause`. Deliberately does not decide who may press pause, does not add a UI, does not add a reduce-only exception while paused, and does not wire a scheduler. | Trading-critical |
 | C5 Write-only API endpoint with two-phase store | Paste once, wrap, `PENDING`, fingerprint only; worker validates; G1 and A1 must already exist before this endpoint goes live. Sealing must use the shared `context_for_record` helper. | Security-critical |
@@ -1310,13 +1310,19 @@ with the smallest dependency footprint. VERIFY.
 | C7 Credential check job | Periodic worker check. Uses the master address and the extraAgents read. Flips an expired or missing agent to INVALID / AUTH_FAILED and warns the user before expiry. No scheduler is built in C4. Required before real money. | Security-critical |
 
 G1 belongs with the real PreflightChecker for OPEN orders. It is
-required before real money. The price-band reference must come from a
-source the exchange account holder cannot move cheaply, for example a
-mark or oracle price from the exchange info API cross-checked against
-a second independent source. VERIFY what Hyperliquid offers. If the
-reference is stale or the two sources disagree, refuse to send. A
-band is only as strong as its reference. The choice of sources is an
-open decision. M1 is required before real money, after C4.
+required before real money. The checker is built on branch
+`phase-6-g1-guardrails` and is not wired into the executor yet.
+
+G1 price sources and defaults: the reference price is Hyperliquid
+`oraclePx` from `metaAndAssetCtxs`. The second source is the
+`allMids` book mid. An OPEN order that is not reduce-only is refused
+if either price is missing, older than 15 seconds, or the two differ
+by more than 100 bps. Defaults: max order notional 10000 USD, max
+account notional 50000 USD, max limit distance 500 bps.
+`metaAndAssetCtxs` is cached for 5 seconds. Reduce-only orders skip
+the price checks. A band is only as strong as its reference.
+
+M1 is required before real money, after C4.
 A1 is required before C5 goes live. K1 is required before real money.
 C7 is required before real money.
 
@@ -1365,9 +1371,10 @@ Before real money:
 1. What is the maximum number of connected accounts per subscription
    tier?
 2. Can a Hyperliquid agent be limited to one sub-account? VERIFY.
-3. Which two price sources feed the G1 band? The account holder must
-   not be able to move the reference cheaply. VERIFY what Hyperliquid
-   offers.
+3. Which two price sources feed the G1 band? Recorded on 2026-12-20:
+   `oraclePx` from `metaAndAssetCtxs` is the reference, and the
+   `allMids` book mid is the second source. See the G1 note in
+   section 13.
 4. Should a paused user still be allowed to close positions
    (reduce-only)? K1 blocks every send, including close. No exception
    is implemented.
@@ -1459,5 +1466,7 @@ Confirm each item in the official docs before treating it as fact.
     the future option where the browser encrypts and the API never
     sees plaintext.
 28. Hyperliquid mark or oracle price, and a second independent
-    reference, for the G1 price band.
+    reference, for the G1 price band. G1 uses `oraclePx` from
+    `metaAndAssetCtxs` and the `allMids` book mid. VERIFY those
+    field names against the official info-endpoint page.
     https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint
