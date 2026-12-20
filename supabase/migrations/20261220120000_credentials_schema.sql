@@ -39,7 +39,9 @@ CREATE TABLE exchange_accounts (
         CHECK (label IS NULL OR char_length(label) BETWEEN 1 AND 64),
     CONSTRAINT exchange_accounts_created_ms_nonneg CHECK (created_ms >= 0),
     CONSTRAINT exchange_accounts_updated_ms_nonneg CHECK (updated_ms >= 0),
-    CONSTRAINT exchange_accounts_user_ref_key UNIQUE (user_id, account_ref)
+    CONSTRAINT exchange_accounts_user_ref_key UNIQUE (user_id, account_ref),
+    CONSTRAINT exchange_accounts_context_key
+        UNIQUE (account_id, user_id, exchange_code, environment)
 );
 
 -- A DISCONNECTED account does not hold the venue slot. A dead or abandoned
@@ -71,8 +73,8 @@ CREATE TABLE exchange_credentials (
     last_used_ms bigint NULL,
     revoked_ms bigint NULL,
     CONSTRAINT exchange_credentials_account_fk
-        FOREIGN KEY (account_id)
-        REFERENCES exchange_accounts (account_id)
+        FOREIGN KEY (account_id, user_id, exchange_code, environment)
+        REFERENCES exchange_accounts (account_id, user_id, exchange_code, environment)
         ON DELETE RESTRICT,
     CONSTRAINT exchange_credentials_user_id_len
         CHECK (char_length(user_id) BETWEEN 1 AND 128),
@@ -260,8 +262,9 @@ BEGIN
     IF NEW.status IS DISTINCT FROM OLD.status THEN
         IF NOT (
             (OLD.status = 'PENDING' AND NEW.status IN ('ACTIVE', 'INVALID', 'REVOKED'))
-            OR (OLD.status = 'ACTIVE' AND NEW.status IN ('INVALID', 'REVOKED', 'ROTATING'))
-            OR (OLD.status = 'ROTATING' AND NEW.status = 'REVOKED')
+            OR (OLD.status = 'ACTIVE' AND NEW.status IN ('INVALID', 'REVOKED'))
+            -- A later rotation task adds ACTIVE -> ROTATING and ROTATING -> REVOKED
+            -- together with their audit actions.
             OR (OLD.status = 'INVALID' AND NEW.status = 'REVOKED')
         ) THEN
             RAISE EXCEPTION 'exchange_credentials status transition is not allowed';
@@ -323,6 +326,7 @@ BEGIN
         SELECT 1
           FROM credential_audit
          WHERE account_id = NEW.account_id
+           AND user_id = NEW.user_id
            AND txid = txid_current()
            AND action = 'CREATE_ACCOUNT'
     ) THEN
@@ -363,6 +367,8 @@ BEGIN
         SELECT 1
           FROM credential_audit
          WHERE credential_id = NEW.id
+           AND user_id = NEW.user_id
+           AND account_id = NEW.account_id
            AND txid = txid_current()
            AND action = ANY (expected)
     ) THEN
