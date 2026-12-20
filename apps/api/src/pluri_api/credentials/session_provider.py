@@ -3,6 +3,11 @@
 The public API never uses this module. Nothing here is wired into the app.
 C5, the connect endpoint, must seal hyperliquid.agent.v1 with exactly one
 field named agent_private_key. The master address stays account metadata.
+C5 must also seal through context_for_record so UUID string forms match.
+
+open() order after the store load, match checks, and expiry check:
+build or reuse the runtime, build the context, unwrap and decrypt, map
+the secrets, build the AdapterSession, then yield.
 """
 
 from __future__ import annotations
@@ -18,7 +23,7 @@ from uuid import UUID
 import httpx
 from pydantic import SecretStr
 
-from pluri_api.credentials.context import CredentialContext
+from pluri_api.credentials.context import context_for_record
 from pluri_api.credentials.envelope import EnvelopeOpener
 from pluri_api.credentials.errors import (
     CredentialError,
@@ -144,21 +149,26 @@ class HyperliquidRuntimeFactory:
         exchange = HyperliquidExchangeClient(
             HyperliquidNetwork.TESTNET, transport=self._exchange_transport
         )
+        try:
 
-        async def probe() -> object:
-            return await probe_exchange_clock(http, clock, HyperliquidNetwork.TESTNET)
+            async def probe() -> object:
+                return await probe_exchange_clock(http, clock, HyperliquidNetwork.TESTNET)
 
-        guard = ClockSkewGuard(probe, clock)
-        adapter = HyperliquidAdapter(
-            HyperliquidNetwork.TESTNET,
-            external_account_ref,
-            info,
-            exchange_client=exchange,
-            nonce_manager=NonceManager(clock=clock),
-            skew_guard=guard,
-            ms_clock=clock,
-        )
-        return HyperliquidRuntime(adapter, exchange, http)
+            guard = ClockSkewGuard(probe, clock)
+            adapter = HyperliquidAdapter(
+                HyperliquidNetwork.TESTNET,
+                external_account_ref,
+                info,
+                exchange_client=exchange,
+                nonce_manager=NonceManager(clock=clock),
+                skew_guard=guard,
+                ms_clock=clock,
+            )
+            return HyperliquidRuntime(adapter, exchange, http)
+        except BaseException:
+            await exchange.aclose()
+            await http.aclose()
+            raise
 
     def __repr__(self) -> str:
         return "HyperliquidRuntimeFactory()"
@@ -221,14 +231,15 @@ class CredentialSessionProvider:
             expires = stored.agent_valid_until_ms
             if expires is not None and expires <= now:
                 raise CredentialUnavailable()
-            context = CredentialContext(
-                user_id=stored.user_id,
-                account_id=str(stored.account_id),
-                exchange_code=stored.exchange_code,
-                environment=stored.environment,
-                record_id=str(stored.record_id),
-                schema_version=stored.schema_version,
-                credential_version=stored.credential_version,
+            runtime = await self._runtime_for(stored)
+            context = context_for_record(
+                stored.user_id,
+                stored.account_id,
+                stored.exchange_code,
+                stored.environment,
+                stored.record_id,
+                stored.schema_version,
+                stored.credential_version,
             )
             opened = self._opener.open_secret(stored.sealed, context)
             mapped = self._map_secrets(stored.schema_name, opened)
@@ -238,7 +249,6 @@ class CredentialSessionProvider:
                 environment=stored.environment,
                 secrets=mapped,
             )
-            runtime = await self._runtime_for(stored)
             yielded = True
             yield runtime.adapter, session
         except asyncio.CancelledError:
