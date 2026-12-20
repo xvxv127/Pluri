@@ -1274,7 +1274,7 @@ with the smallest dependency footprint. VERIFY.
 | Task | What it proves | Review |
 |---|---|---|
 | C0.5 Independent review of this document | The brief is reviewed before C3 and before any real customer key is stored | Security-critical gate |
-| C1 Pure crypto, fake key service, tests | AEAD, AAD binding, tamper, fake wrap/unwrap | Security-critical |
+| C1 Pure crypto, fake key service, tests | AEAD, AAD binding, tamper, fake wrap/unwrap. Built on branch `phase-6-c1-crypto`. | Security-critical |
 | C2 Migration and store | Tables, RLS, live-row wrapped-key destroy, append-only audit, restore re-applies revocations | Security-critical |
 | C3 Real key-service adapter behind a flag, hand-run check | Wrap/unwrap against AWS KMS with a throwaway key; OIDC trust policy | Security-critical |
 | C4 Session provider | Legs open a session without the executor seeing a secret; mismatch refused | Trading-critical and security-critical |
