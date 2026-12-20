@@ -54,6 +54,7 @@ from pluri_api.engine.models import (
     PreflightFailed,
     fill_matches_status,
 )
+from pluri_api.engine.pause import PauseDecision, PauseGate
 from pluri_api.engine.presend import CHECK_FAILED, PreSendChecker
 from pluri_api.engine.repository import (
     EngineRepository,
@@ -178,6 +179,7 @@ class ResultCode(StrEnum):
     KIND_NOT_SUPPORTED = "KIND_NOT_SUPPORTED"
     PRESEND_REFUSED = "PRESEND_REFUSED"
     CHECK_UNAVAILABLE = "CHECK_UNAVAILABLE"
+    PAUSED = "PAUSED"
 
 
 class PlaceClass(StrEnum):
@@ -340,6 +342,8 @@ class Executor:
         cancel_checker: PreSendChecker | None = None,
         cancel_all_checker: PreSendChecker | None = None,
         leverage_checker: PreSendChecker | None = None,
+        *,
+        pause_gate: PauseGate,
     ) -> None:
         self._repo = repo
         self._provider = provider
@@ -350,6 +354,7 @@ class Executor:
         self._cancel_checker = cancel_checker
         self._cancel_all_checker = cancel_all_checker
         self._leverage_checker = leverage_checker
+        self._pause_gate = pause_gate
 
     async def execute_stored_action(
         self, user_id: str, request_id: UUID
@@ -486,6 +491,9 @@ class Executor:
         leg = await self._repo.get_leg(user_id, leg_id)
         if leg.status is not LegStatus.PENDING:
             return LegReport(leg=leg, result=ResultCode.SKIPPED_NOT_PENDING)
+        paused = await self._pre_session_pause(user_id, leg)
+        if paused is not None:
+            return paused
 
         blocked = await self._refuse_unless_open(user_id, leg)
         if blocked is not None:
@@ -595,6 +603,9 @@ class Executor:
         leg = await self._repo.get_leg(user_id, leg_id)
         if leg.status is not LegStatus.PENDING:
             return LegReport(leg=leg, result=ResultCode.SKIPPED_NOT_PENDING)
+        paused = await self._pre_session_pause(user_id, leg)
+        if paused is not None:
+            return paused
         if self._presend_checker is None:
             logger.info("leg %s result %s", leg.leg_id, ResultCode.KIND_NOT_SUPPORTED.value)
             return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
@@ -718,6 +729,9 @@ class Executor:
         leg = await self._repo.get_leg(user_id, leg_id)
         if leg.status is not LegStatus.PENDING:
             return LegReport(leg=leg, result=ResultCode.SKIPPED_NOT_PENDING)
+        paused = await self._pre_session_pause(user_id, leg)
+        if paused is not None:
+            return paused
         if checker is None:
             logger.info("leg %s result %s", leg.leg_id, ResultCode.KIND_NOT_SUPPORTED.value)
             return LegReport(leg=leg, result=ResultCode.KIND_NOT_SUPPORTED)
@@ -859,6 +873,9 @@ class Executor:
                 logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
                 return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
             return LegReport(leg=recorded, result=ResultCode.NOT_SENT_RECORDED)
+        paused = await self._pre_send_pause(user_id, claimed, last.attempt_no)
+        if paused is not None:
+            return paused
         outcome = await self._close_once(adapter, session, spec, derived)
         event = self._event_for_outcome(claimed, last.attempt_no, outcome)
         recorded = await self._commit_outcome(claimed, event)
@@ -948,6 +965,9 @@ class Executor:
                 logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
                 return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
             return LegReport(leg=recorded, result=ResultCode.NOT_SENT_RECORDED)
+        paused = await self._pre_send_pause(user_id, claimed, last.attempt_no)
+        if paused is not None:
+            return paused
         if kind is RequestType.CANCEL:
             outcome = await self._cancel_once(adapter, session, spec)
             event = self._event_for_cancel(claimed, last.attempt_no, outcome)
@@ -1204,6 +1224,9 @@ class Executor:
                 logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
                 return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
             return LegReport(leg=recorded, result=ResultCode.NOT_SENT_RECORDED)
+        paused = await self._pre_send_pause(user_id, claimed, last.attempt_no)
+        if paused is not None:
+            return paused
         outcome = await self._place_once(adapter, session, send_intent)
         event = self._event_for_outcome(claimed, last.attempt_no, outcome)
         recorded = await self._commit_outcome(claimed, event)
@@ -1212,6 +1235,40 @@ class Executor:
             logger.info("leg %s error %s", claimed.leg_id, "OUTCOME_NOT_RECORDED")
             return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
         return LegReport(leg=recorded, result=_result_for_event(event))
+
+    async def _read_pause(self, user_id: str) -> PauseDecision:
+        try:
+            decision = await self._pause_gate.check(user_id)
+        except Exception:
+            return PauseDecision(False, "PAUSE_UNREADABLE")
+        if not isinstance(decision, PauseDecision):
+            return PauseDecision(False, "PAUSE_UNREADABLE")
+        return decision
+
+    async def _pre_session_pause(self, user_id: str, leg: Leg) -> LegReport | None:
+        decision = await self._read_pause(user_id)
+        if decision.allowed:
+            return None
+        logger.info("result %s", ResultCode.PAUSED.value)
+        return LegReport(leg=leg, result=ResultCode.PAUSED, error_class=None)
+
+    async def _pre_send_pause(
+        self, user_id: str, claimed: Leg, attempt_no: int
+    ) -> LegReport | None:
+        decision = await self._read_pause(user_id)
+        if decision.allowed:
+            return None
+        paused = AdapterNotSent(
+            sequence=claimed.last_sequence + 1,
+            attempt_no=attempt_no,
+            reason="Paused",
+        )
+        recorded = await self._commit_outcome(claimed, paused)
+        if recorded is None:
+            stored = await self._safe_leg(user_id, claimed.leg_id, claimed)
+            logger.info("error %s", "OUTCOME_NOT_RECORDED")
+            return LegReport(leg=stored, result=ResultCode.OUTCOME_NOT_RECORDED)
+        return LegReport(leg=recorded, result=ResultCode.NOT_SENT_RECORDED)
 
     async def _commit_started(
         self, user_id: str, leg: Leg, event: AttemptStarted

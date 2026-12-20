@@ -213,7 +213,7 @@ class CredentialSessionProvider:
     ) -> AsyncIterator[tuple[object, AdapterSession]]:
         if self._closed:
             raise SessionUnavailable()
-        # K1 will check the global and per-user pause flags here, before step 1.
+        # The pause gate lives in the executor so reads keep working.
         session: AdapterSession | None = None
         opened: dict[str, SecretStr] | None = None
         mapped: dict[str, SecretStr] | None = None

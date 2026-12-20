@@ -28,6 +28,7 @@ from tests.engine.recovery_support import (
 )
 from tests.engine.test_resend import FakePreflight, ResendAdapter
 from tests.engine.tracking_support import make_tracker
+from tests.pause_support import AllowAllGate
 
 from pluri_api.domain.enums import OrderStatus, RequestType
 from pluri_api.engine.enums import LegStatus
@@ -262,6 +263,7 @@ async def test_resend_refuses_a_rejected_close_leg(engine_store) -> None:
         clock,
         FakeSleeper(),
         ResendConfig(),
+        pause_gate=AllowAllGate(),
     )
     before = await repo.list_events(USER, CLOSE_LEG)
     result = await service.resend(USER, CLOSE_LEG)
