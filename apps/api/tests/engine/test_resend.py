@@ -34,6 +34,7 @@ from tests.engine.recovery_support import (
     seed_sending,
     seed_unclear,
 )
+from tests.pause_support import AllowAllGate
 
 from pluri_api.domain.enums import OrderStatus
 from pluri_api.domain.errors import ExchangeDown, ExchangeRejected, RateLimited, UnknownOutcome
@@ -142,6 +143,7 @@ def _service(repo, adapter: ResendAdapter, preflight: FakePreflight | None = Non
         clock,
         sleeper,
         kwargs.get("config") or ResendConfig(),
+        pause_gate=kwargs.get("pause_gate") or AllowAllGate(),
     )
 
 

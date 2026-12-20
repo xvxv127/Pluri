@@ -45,6 +45,7 @@ from pluri_api.engine.executor import (
 )
 from pluri_api.engine.machine import RESENDABLE_STATUSES, IllegalTransition
 from pluri_api.engine.models import Leg, LookupFound, ResendRequested
+from pluri_api.engine.pause import PauseDecision, PauseGate
 from pluri_api.engine.recovery import FoundLookupKind, classify_found_order
 from pluri_api.engine.repository import (
     EngineRepository,
@@ -103,6 +104,7 @@ class ResendConfig:
     lookup_timeout_s: float = 20
     commit_retries: int = 6
     backoff_s: tuple[float, ...] = (0.2, 0.5, 1, 2, 4, 8)
+    pause_check_timeout_s: float = 2.0
 
 
 class ResendCode(StrEnum):
@@ -123,6 +125,7 @@ class ResendCode(StrEnum):
     RESENT_OUTCOME_NOT_RECORDED = "RESENT_OUTCOME_NOT_RECORDED"
     RESENT_CLAIMED_BY_OTHER = "RESENT_CLAIMED_BY_OTHER"
     KIND_NOT_SUPPORTED = "KIND_NOT_SUPPORTED"
+    PAUSED = "PAUSED"
 
 
 @dataclass(frozen=True)
@@ -145,6 +148,7 @@ _EXECUTOR_CODES = {
     ResultCode.INTENT_MISMATCH: ResendCode.WRITE_FAILED,
     ResultCode.UNEXPECTED_ERROR: ResendCode.RESENT_NOT_STARTED,
     ResultCode.KIND_NOT_SUPPORTED: ResendCode.KIND_NOT_SUPPORTED,
+    ResultCode.PAUSED: ResendCode.PAUSED,
 }
 
 
@@ -160,6 +164,8 @@ class ResendService:
         clock: Clock,
         sleeper: Sleeper,
         config: ResendConfig,
+        *,
+        pause_gate: PauseGate,
     ) -> None:
         self._repo = repo
         self._executor = executor
@@ -168,9 +174,17 @@ class ResendService:
         self._clock = clock
         self._sleeper = sleeper
         self._config = config
+        self._pause_gate = pause_gate
+        if self._config.pause_check_timeout_s <= 0:
+            raise ValueError("pause_check_timeout_s must be positive")
 
     async def resend(self, user_id: str, leg_id: UUID) -> ResendResult:
         """Re-send one owned failed leg. Another user's leg raises NotFound."""
+        decision = await self._read_pause(user_id)
+        if not decision.allowed:
+            leg = await self._repo.get_leg(user_id, leg_id)
+            logger.info("result %s", ResendCode.PAUSED.value)
+            return ResendResult(leg, ResendCode.PAUSED)
         leg = await self._repo.get_leg(user_id, leg_id)
         kind_block = await self._refuse_unless_open(user_id, leg)
         if kind_block is not None:
@@ -213,6 +227,20 @@ class ResendService:
         if write_code is not None:
             return self._done(stored, write_code)
         return await self._send(user_id, stored, spec)
+
+    async def _read_pause(self, user_id: str) -> PauseDecision:
+        try:
+            decision = await asyncio.wait_for(
+                self._pause_gate.check(user_id),
+                timeout=self._config.pause_check_timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return PauseDecision(False, "PAUSE_UNREADABLE")
+        if not isinstance(decision, PauseDecision):
+            return PauseDecision(False, "PAUSE_UNREADABLE")
+        return decision
 
     async def _refuse_unless_open(self, user_id: str, leg: Leg) -> ResendResult | None:
         """Fail closed unless the stored action is OPEN. No lookup, session or write."""

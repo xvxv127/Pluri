@@ -45,6 +45,7 @@ from pluri_api.engine.enums import LegStatus  # noqa: E402
 from pluri_api.engine.executor import Executor, ResultCode  # noqa: E402
 from pluri_api.engine.memory_repository import InMemoryEngineRepository  # noqa: E402
 from pluri_api.engine.models import Action, Leg  # noqa: E402
+from pluri_api.engine.pause import StorePauseGate  # noqa: E402
 from pluri_api.engine.presend import (  # noqa: E402
     OPEN_ORDERS,
     POSITION_OPEN,
@@ -90,6 +91,7 @@ from pluri_api.exchanges.hyperliquid.instruments import (  # noqa: E402
 )
 from pluri_api.exchanges.hyperliquid.nonce import NonceManager  # noqa: E402
 from pluri_api.exchanges.session import AdapterSession  # noqa: E402
+from pluri_api.pause_store import MemoryPauseStore  # noqa: E402
 from pluri_api.settings import HyperliquidTestnetSecrets  # noqa: E402
 
 TESTNET_INFO_URL = "https://api.hyperliquid-testnet.xyz/info"
@@ -502,6 +504,7 @@ def _jobs(
         cancel_checker=CancelPreSendChecker(),
         cancel_all_checker=CancelAllPreSendChecker(),
         leverage_checker=SetLeverageChecker(),
+        pause_gate=StorePauseGate(MemoryPauseStore()),
     )
     recovery = RecoveryJob(repo, provider, clock, sleeper)  # type: ignore[arg-type]
     ops = OperationRecoveryJob(repo, provider, clock, sleeper)  # type: ignore[arg-type]

@@ -36,6 +36,7 @@ from tests.engine.recovery_support import (
 from tests.engine.test_executor_crash import _lookup_margin_delays
 from tests.engine.test_resend import FakePreflight, ResendAdapter
 from tests.engine.tracking_support import make_tracker
+from tests.pause_support import AllowAllGate
 
 from pluri_api.domain.enums import (
     ExchangeEnvironment,
@@ -594,6 +595,7 @@ async def test_resend_still_refuses_a_close_leg(engine_store) -> None:
         clock,
         FakeSleeper(),
         ResendConfig(),
+        pause_gate=AllowAllGate(),
     )
     # The retry of a failed close is a new close action, not a re-send.
     result = await service.resend(USER, LEG)

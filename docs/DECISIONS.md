@@ -79,6 +79,11 @@
 - 2026-12-20: A credential row must match its account on account_id, user_id, exchange_code and environment. Those fields are bound into the encryption context, so the foreign key is composite.
 - 2026-12-20: A same-transaction audit row must also carry the same user_id and account_id as the changed account or credential row.
 - 2026-12-20: ACTIVE to ROTATING and ROTATING to REVOKED are not allowed in C2. A later rotation task adds those transitions together with their audit actions. ROTATING stays in the status check.
+- 2026-12-20: Pause is checked in the executor, not in the session provider, so recovery, fill tracking, operations recovery, manual resolution and session open keep working while sends are blocked.
+- 2026-12-20: The executor checks pause twice on every send: once before the session opens, and once immediately before the adapter call. A pause pressed between those checks records AdapterNotSent with reason Paused.
+- 2026-12-20: The pause read happens before the start-slack guard so a slow read can only produce StartedTooLate, never a late send.
+- 2026-12-20: A missing global pause row is unknown. The store raises and the gate fails closed.
+- 2026-12-20: Executor and ResendService take pause_gate as a required constructor argument, so a later wiring cannot omit the kill switch.
 - 2026-12-20: The session provider caches one adapter runtime per account and never caches the secret, the session, or the decrypted dict. Decrypt happens on every open.
 - 2026-12-20: An environment that is not allowed is refused before the SESSION_OPEN audit row is written.
 - 2026-12-20: Schema `hyperliquid.agent.v1` seals exactly one field, `agent_private_key`. The master address stays plaintext account metadata.

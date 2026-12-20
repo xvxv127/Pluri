@@ -11,6 +11,7 @@ from uuid import UUID
 
 from pydantic import SecretStr
 from tests.engine.postgres_db import psycopg_module
+from tests.pause_support import AllowAllGate
 
 from pluri_api.domain.enums import (
     ExchangeEnvironment,
@@ -25,6 +26,7 @@ from pluri_api.domain.models import ExchangeOrder, Instrument, OrderIntent
 from pluri_api.engine.enums import LegStatus
 from pluri_api.engine.executor import Executor, ExecutorConfig
 from pluri_api.engine.models import Action, EngineEvent, Leg
+from pluri_api.engine.pause import PauseGate
 from pluri_api.engine.repository import EngineRepository, StorageBusy
 from pluri_api.engine.specs import (
     CancelAllSpec,
@@ -369,6 +371,7 @@ def make_executor(
     cancel_checker: object | None = None,
     cancel_all_checker: object | None = None,
     leverage_checker: object | None = None,
+    pause_gate: PauseGate | None = None,
 ) -> Executor:
     return Executor(
         repo,
@@ -380,4 +383,5 @@ def make_executor(
         cancel_checker,  # type: ignore[arg-type]
         cancel_all_checker,  # type: ignore[arg-type]
         leverage_checker,  # type: ignore[arg-type]
+        pause_gate=pause_gate or AllowAllGate(),
     )

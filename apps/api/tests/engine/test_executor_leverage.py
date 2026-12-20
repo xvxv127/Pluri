@@ -25,6 +25,7 @@ from tests.engine.executor_support import (
 from tests.engine.recovery_support import fake_exchange
 from tests.engine.test_executor_crash import _lookup_margin_delays
 from tests.engine.test_resend import FakePreflight, ResendAdapter
+from tests.pause_support import AllowAllGate
 
 from pluri_api.domain.enums import (
     ExchangeEnvironment,
@@ -549,6 +550,7 @@ async def test_resend_still_refuses_set_leverage(engine_store) -> None:
         clock,
         FakeSleeper(),
         ResendConfig(),
+        pause_gate=AllowAllGate(),
     )
     result = await service.resend(USER, LEG)
     assert result.code is ResendCode.KIND_NOT_SUPPORTED
