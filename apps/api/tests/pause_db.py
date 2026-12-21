@@ -26,9 +26,20 @@ def pause_schema_file() -> Path:
     return files[0]
 
 
+def watch_schema_file() -> Path:
+    files = sorted(migrations_dir().glob("*_watch_schema.sql"))
+    assert len(files) == 1, "exactly one watch schema migration is required"
+    return files[0]
+
+
 def all_migration_files() -> list[Path]:
-    files = [*engine_schema_files(), credentials_schema_file(), pause_schema_file()]
-    assert files[-1].name.endswith("_pause_flags.sql")
+    files = [
+        *engine_schema_files(),
+        credentials_schema_file(),
+        pause_schema_file(),
+        watch_schema_file(),
+    ]
+    assert files[-1].name.endswith("_watch_schema.sql")
     return files
 
 
