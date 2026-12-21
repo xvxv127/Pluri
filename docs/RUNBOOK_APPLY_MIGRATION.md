@@ -6,7 +6,7 @@ This runbook is for the project owner. Follow it step by step later, after revie
 
 ## What the migrations are
 
-A migration is a SQL file that creates or changes tables in the database. The five files live in `supabase/migrations`. Apply them in the timestamp order below.
+A migration is a SQL file that creates or changes tables in the database. The six files live in `supabase/migrations`. Apply them in the timestamp order below.
 
 | Order | File | What it adds | Tables it creates or changes | Depends on |
 |---|---|---|---|---|
@@ -15,12 +15,13 @@ A migration is a SQL file that creates or changes tables in the database. The fi
 | 3 | `20261219210000_engine_done_status.sql` | Adds the `DONE` status to the existing engine status checks. The file header says it is safe to apply twice. | Changes `engine_legs` and `engine_events`. Creates no new table. | The engine tables from the first file. |
 | 4 | `20261220120000_credentials_schema.sql` | Creates the tables that store exchange accounts, encrypted credentials, and the credential audit log. The file header says it does not depend on the engine tables. | Creates `exchange_accounts`, `exchange_credentials`, and `credential_audit`. | Independent of the engine tables, as the file header says. |
 | 5 | `20261220150000_pause_flags.sql` | Creates the pause flags and the pause audit log, and inserts the initial global "not paused" row. The file header says it does not depend on the engine or credential tables. | Creates `pause_flags` and `pause_events`. | Independent of the engine and credential tables, as the file header says. |
+| 6 | `20261221120000_watch_schema.sql` | Creates the watcher cursor table and the append-only alert log. The file header says it does not depend on the earlier tables. | Creates `watch_cursors` and `watch_alerts`. | Independent of the earlier tables, as the file header says. |
 
 Every table created by these files turns row-level security on and creates no policies. That is default deny: an ordinary role cannot read or write the table. Browser roles `anon` and `authenticated` are revoked if they exist.
 
 ## Rules
 
-- Apply **all five** files, in timestamp order, **once each**.
+- Apply **all six** files, in timestamp order, **once each**.
 - The third file is safe to apply twice, according to its header. Still apply it once, in order, with the others.
 - Never edit a migration that has already been applied.
 - Any later change goes in a **new** migration file.
@@ -62,7 +63,7 @@ WHERE schemaname = 'public'
 ORDER BY tablename;
 ```
 
-These nine tables must all be present, and every one must show row-level security **on**:
+These eleven tables must all be present, and every one must show row-level security **on**:
 
 - `credential_audit`
 - `engine_actions`
@@ -73,6 +74,8 @@ These nine tables must all be present, and every one must show row-level securit
 - `exchange_credentials`
 - `pause_events`
 - `pause_flags`
+- `watch_alerts`
+- `watch_cursors`
 
 If a table is missing, or row-level security is off: **stop**. Change nothing else. Report it.
 
@@ -87,7 +90,7 @@ Browser, `anon`, and `authenticated` roles must have no access to these tables.
 - Never apply to production first.
 - Never paste a database password or connection string into chat or Cursor.
 - Never edit a migration.
-- Never apply only some of the five files.
+- Never apply only some of the six files.
 
 ## Status of applied migrations
 
@@ -98,3 +101,4 @@ Browser, `anon`, and `authenticated` roles must have no access to these tables.
 | `20261219210000_engine_done_status.sql` | Not applied |
 | `20261220120000_credentials_schema.sql` | Not applied |
 | `20261220150000_pause_flags.sql` | Not applied |
+| `20261221120000_watch_schema.sql` | Not applied |
