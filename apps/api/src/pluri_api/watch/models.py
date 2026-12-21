@@ -35,6 +35,7 @@ class WatchKind(StrEnum):
     UNPARSEABLE = "UNPARSEABLE"
     PAGING_STUCK = "PAGING_STUCK"
     PAGING_LIMIT = "PAGING_LIMIT"
+    PAGE_FULL = "PAGE_FULL"
     WATCH_BLIND = "WATCH_BLIND"
 
 
@@ -72,10 +73,6 @@ class PollResult(DomainModel):
     events_emitted: tuple[WatchEvent, ...]
 
 
-def ledger_event_key(hash_text: str, time_ms: int, delta_type: str) -> str:
-    material = f"{hash_text}\n{time_ms}\n{delta_type}".encode()
-    return hashlib.sha256(material).hexdigest()
-
-
 def watcher_event_key(kind: WatchKind, time_ms: int) -> str:
-    return ledger_event_key(kind.value, time_ms, kind.value)
+    material = f"{kind.value}\n{time_ms}\n{kind.value}".encode()
+    return hashlib.sha256(material).hexdigest()

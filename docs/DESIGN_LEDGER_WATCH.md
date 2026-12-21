@@ -16,7 +16,7 @@ blind.
 
 | Kind | Severity |
 |---|---|
-| TRANSFER_OUT, SPOT_TRANSFER_OUT, TRANSFER_UNCLEAR, WITHDRAWAL, VAULT_DEPOSIT, UNKNOWN_TYPE, UNPARSEABLE, PAGING_STUCK, PAGING_LIMIT, WATCH_BLIND | HIGH |
+| TRANSFER_OUT, SPOT_TRANSFER_OUT, TRANSFER_UNCLEAR, WITHDRAWAL, VAULT_DEPOSIT, UNKNOWN_TYPE, UNPARSEABLE, PAGING_STUCK, PAGING_LIMIT, PAGE_FULL, WATCH_BLIND | HIGH |
 | SUB_ACCOUNT_OUT, VAULT_WITHDRAW, LIQUIDATION | MEDIUM |
 | TRANSFER_IN, SPOT_TRANSFER_IN, SUB_ACCOUNT_IN, DEPOSIT, VAULT_OTHER, BOOKKEEPING | LOW |
 
@@ -36,6 +36,23 @@ is decided by comparing this account's address with `user` (the sender) and
 - After three failed reads, the watcher emits one WATCH_BLIND HIGH alert.
 - If paging makes no progress, it emits PAGING_STUCK. If the page cap is
   reached, it emits PAGING_LIMIT.
+- Until ledger reply order is confirmed, any full page emits PAGE_FULL HIGH.
+  A full page may be the oldest or the newest elements, so the watcher fails
+  closed rather than assuming the rest of the history was seen.
+
+## Dedupe
+
+Each ledger event key is the SHA-256 digest of the canonical JSON of the raw
+reply item. Hash, time and delta type are not enough: two different malformed
+items can share an empty hash and type, and two genuine items can share a
+hash, time and type while differing in amount or other fields. Exact
+duplicate items still collapse to one event. The digest is not logged and
+does not appear in an alert except as the event key.
+
+An item with no usable time is reported once. Its digest is remembered in a
+bounded set of 1000 entries; the oldest digest is dropped when the set is
+full. The event time for that item is the watcher clock at poll time, never
+zero. Only items with a known time move the cursor.
 
 ## Cursor
 
@@ -50,7 +67,8 @@ An alert never carries an address, amount, hash, or raw reply.
 ## VERIFY
 
 - Delta type names other than `internalTransfer`
-- Reply order
+- Reply order (`LEDGER_ORDER_CONFIRMED` stays false until a testnet capture
+  shows whether a full page is the oldest or the newest elements)
 - The real 500-element cap and paging behaviour
 - Ledger request weight
 - Whether the ledger shows which key signed an event

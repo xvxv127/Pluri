@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -33,6 +35,9 @@ UNVERIFIED_TYPE_NAMES = frozenset(
     }
 )
 
+# VERIFY by testnet capture: whether a full page is the oldest or the newest elements
+LEDGER_ORDER_CONFIRMED = False
+
 
 class LedgerRecord(DomainModel):
     """One ledger item. parse_ok False means the item could not be read safely."""
@@ -45,6 +50,8 @@ class LedgerRecord(DomainModel):
     destination: str | None = None
     vault: str | None = None
     parse_ok: bool
+    item_digest: str
+    time_known: bool
 
     @field_validator("time_ms", mode="before")
     @classmethod
@@ -68,20 +75,32 @@ def parse_ledger_reply(raw: object) -> list[LedgerRecord]:
     return [_parse_item(item) for item in raw]
 
 
+def item_digest(item: object) -> str:
+    """SHA-256 of the canonical raw item. The digest is never logged."""
+    try:
+        canonical = json.dumps(item, sort_keys=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        canonical = f"unserializable:{type(item).__name__}"
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 def _parse_item(item: object) -> LedgerRecord:
+    digest = item_digest(item)
     if not isinstance(item, dict):
-        return _bad_record()
+        return _bad_record(digest)
     time_ms = item.get("time")
+    time_known = not isinstance(time_ms, bool) and isinstance(time_ms, int)
+    known_time = time_ms if time_known else 0
     delta = item.get("delta")
-    if isinstance(time_ms, bool) or not isinstance(time_ms, int):
-        return _bad_record()
+    if not time_known:
+        return _bad_record(digest, time_known=False)
     if not isinstance(delta, dict) or not isinstance(delta.get("type"), str) or delta["type"] == "":
-        return _bad_record(time_ms=time_ms)
+        return _bad_record(digest, time_ms=known_time, time_known=True)
     hash_value = item.get("hash")
     hash_text = hash_value if isinstance(hash_value, str) else ""
     usdc, amount_ok = _parse_amount(delta)
     return LedgerRecord(
-        time_ms=time_ms,
+        time_ms=known_time,
         hash=hash_text,
         delta_type=delta["type"],
         usdc=usdc,
@@ -89,10 +108,12 @@ def _parse_item(item: object) -> LedgerRecord:
         destination=_lower_text(delta.get("destination")),
         vault=_lower_text(delta.get("vault")),
         parse_ok=amount_ok,
+        item_digest=digest,
+        time_known=True,
     )
 
 
-def _bad_record(time_ms: int = 0) -> LedgerRecord:
+def _bad_record(digest: str, time_ms: int = 0, time_known: bool = False) -> LedgerRecord:
     return LedgerRecord(
         time_ms=time_ms,
         hash="",
@@ -102,6 +123,8 @@ def _bad_record(time_ms: int = 0) -> LedgerRecord:
         destination=None,
         vault=None,
         parse_ok=False,
+        item_digest=digest,
+        time_known=time_known,
     )
 
 
