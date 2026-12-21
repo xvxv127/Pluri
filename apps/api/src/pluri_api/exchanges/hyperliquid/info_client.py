@@ -65,6 +65,8 @@ ALLOWED_INFO_TYPES = frozenset(
         # list and 20 to all others. activeAssetData is not confirmed on that
         # short list, so 20 is the conservative value. VERIFY.
         "activeAssetData",
+        # Read-only. Weight is not named on the official page, assumed 20, VERIFY.
+        "userNonFundingLedgerUpdates",
     }
 )
 
