@@ -1,4 +1,4 @@
-# Web MFA (A1-b1 / A1-b2)
+# Web MFA (A1-b1 / A1-b2 / A1-b3)
 
 Required authenticator-app second factor for signed-in access to the
 terminal. Two verified TOTP factors are required before the (app) shell
@@ -60,13 +60,27 @@ Flow:
    are never logged or put in URLs.
 
 Enroll / backup on load: `listFactors`, unenroll this user's unverified
-TOTP leftovers, then `enroll`. Show the QR with `<img src={qr_code}>`
-(never `dangerouslySetInnerHTML`) and the secret as plain text. Submit
-runs `challenge` then `verify`. A wrong code stays on the page with the
-generic MFA message and clears the field.
+TOTP leftovers, then `enroll`. If enroll fails (for example a friendly-name
+conflict from a double or concurrent render), list again, unenroll every
+unverified TOTP only, and retry enroll once. Show the QR with
+`<img src={qr_code}>` (never `dangerouslySetInnerHTML`) and the secret as
+plain text. Submit runs `challenge` then `verify`. A wrong code stays on
+the page with the generic MFA message and clears the field. On success the
+browser does a full navigation (`window.location.assign`) to the safe next
+path so the proxy and server layouts see the new aal2 cookies.
 
 Once a user already has a verified factor, further enroll / unenroll
 calls need an aal2 session (Supabase official).
+
+## Hand-test notes (2026-12-21)
+
+- After verify the page could hang on "Checking..." until reload; fixed
+  with full-page navigation instead of `router.refresh` / `router.push`.
+- The backup page could show "Something went wrong" from a setup-page
+  race that enrolled the same friendly name twice; fixed by cleaning
+  unverified leftovers and retrying enroll once.
+- The owner confirmed by hand that a backup authenticator logs in when
+  the first authenticator is unavailable.
 
 ## Second lock ((app) layout)
 
@@ -87,19 +101,21 @@ A missing or unexpected assurance level must never open the terminal.
 Redirecting to verify (or staying on verify when levels are unknown)
 keeps the session away from trading UI until MFA state is clear.
 
-## Lost both devices
+## Not built yet
 
-Nothing is built for this. Before real customers, write an operator
-procedure: a manual identity check, then an admin unenroll / reset path.
-Do not invent a self-serve bypass in the product.
+- A security settings page to remove a lost authenticator and add a
+  replacement.
+- A way to deal with a user who has lost both authenticators. Before
+  real customers, write an operator procedure: a manual identity check,
+  then an admin unenroll / reset path. Do not invent a self-serve
+  bypass in the product.
 
 ## VERIFY
 
 - The Supabase dashboard must have authenticator-app MFA enabled (owner
   must confirm).
-- After a successful verify, confirm the session token refreshes to
-  `aal2` (we call `router.refresh()` then navigate; confirm on a real
-  project).
+- After a successful verify, confirm the session is `aal2` on the next
+  full request (navigation uses `window.location.assign`).
 - Any project cap on how many TOTP factors one user may enroll.
 - Installed `@supabase/auth-js` types say `totp.qr_code` may need a
   `data:image/svg+xml;utf-8,` prefix for `<img src>`, while this task
@@ -107,6 +123,6 @@ Do not invent a self-serve bypass in the product.
   live API returns before shipping.
 - `listFactors().totp` is typed as verified TOTP factors only; confirm
   that matches the live reply used for the second-factor count.
-- The enroll / backup setup page creates a fresh factor on every render,
-  so a double render could invalidate the first QR code. The owner must
-  try the flow by hand.
+- The enroll / backup setup page still creates a fresh factor on every
+  render; a double render can still invalidate the first QR even with
+  the one enroll retry.

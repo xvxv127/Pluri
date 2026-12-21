@@ -18,6 +18,13 @@ type ListedTotpFactor = {
   friendly_name?: string;
 };
 
+type ListedFactor = {
+  id: string;
+  factor_type: string;
+  status: string;
+  friendly_name?: string;
+};
+
 /** Count verified authenticator-app factors from listFactors(). */
 export function countVerifiedTotpFactors(listed: {
   totp: ReadonlyArray<unknown>;
@@ -46,9 +53,54 @@ export function verifiedTotpChoices(listed: {
   });
 }
 
+/** Ids of unverified TOTP factors only. Never includes verified factors. */
+export function unverifiedTotpFactorIds(listed: {
+  all: ReadonlyArray<ListedFactor>;
+}): string[] {
+  return listed.all
+    .filter(
+      (factor) =>
+        factor.factor_type === "totp" && factor.status === "unverified",
+    )
+    .map((factor) => factor.id);
+}
+
+async function unenrollUnverifiedTotp(
+  supabase: ServerSupabase,
+  listed: { all: ReadonlyArray<ListedFactor> },
+): Promise<boolean> {
+  for (const factorId of unverifiedTotpFactorIds(listed)) {
+    const { error } = await supabase.auth.mfa.unenroll({ factorId });
+    if (error) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function enrollTotp(
+  supabase: ServerSupabase,
+  friendlyName: string,
+): Promise<TotpEnrollment | null> {
+  const { data, error } = await supabase.auth.mfa.enroll({
+    factorType: "totp",
+    friendlyName,
+  });
+  if (error || !data?.totp) {
+    return null;
+  }
+  return {
+    factorId: data.id,
+    qrCode: data.totp.qr_code,
+    secret: data.totp.secret,
+  };
+}
+
 /**
  * Drop abandoned unverified TOTP factors, then enroll a fresh one.
- * Never logs factor ids, QR data, or secrets.
+ * On enroll failure, clean unverified leftovers again and retry once
+ * (covers a double-render name conflict). Never logs errors, factor ids,
+ * QR data, or secrets. Never unenrolls a verified factor.
  */
 export async function prepareTotpEnrollment(
   supabase: ServerSupabase,
@@ -60,30 +112,23 @@ export async function prepareTotpEnrollment(
     return null;
   }
 
-  const leftovers = listed.all.filter(
-    (factor) =>
-      factor.factor_type === "totp" && factor.status === "unverified",
-  );
-  for (const factor of leftovers) {
-    const { error } = await supabase.auth.mfa.unenroll({
-      factorId: factor.id,
-    });
-    if (error) {
-      return null;
-    }
-  }
-
-  const { data, error } = await supabase.auth.mfa.enroll({
-    factorType: "totp",
-    friendlyName,
-  });
-  if (error || !data?.totp) {
+  if (!(await unenrollUnverifiedTotp(supabase, listed))) {
     return null;
   }
 
-  return {
-    factorId: data.id,
-    qrCode: data.totp.qr_code,
-    secret: data.totp.secret,
-  };
+  const first = await enrollTotp(supabase, friendlyName);
+  if (first) {
+    return first;
+  }
+
+  const { data: again, error: againError } =
+    await supabase.auth.mfa.listFactors();
+  if (againError || !again) {
+    return null;
+  }
+  if (!(await unenrollUnverifiedTotp(supabase, again))) {
+    return null;
+  }
+
+  return enrollTotp(supabase, friendlyName);
 }
