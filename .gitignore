@@ -13,3 +13,5 @@ dist/
 *.key
 coverage/
 apps/api/captures_raw/
+apps/api/build/
+apps/api/src/pluri_api.egg-info/

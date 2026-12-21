@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 import time
 from datetime import UTC, datetime
@@ -39,6 +40,21 @@ _LEDGER_NAMES = frozenset(
 # VERIFY: userVaultEquities, delegations, delegatorSummary and delegatorHistory
 # against the official Hyperliquid docs. A rejection or unexpected reply is saved
 # and the script continues.
+_FAKE_HASH = re.compile(r"(?i)0x0{60}([0-9a-fA-F]{4})")
+
+
+def placeholder_hashes(value: Any) -> Any:
+    """Replace sanitizer fake hashes with <hash-NNNN>. Walks keys and values."""
+    if isinstance(value, str):
+        return _FAKE_HASH.sub(lambda match: f"<hash-{match.group(1).lower()}>", value)
+    if isinstance(value, list):
+        return [placeholder_hashes(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            placeholder_hashes(key) if isinstance(key, str) else key: placeholder_hashes(item)
+            for key, item in value.items()
+        }
+    return value
 
 
 def ledger_requests(user: str, start_ms: int) -> list[tuple[str, dict[str, Any]]]:
@@ -167,7 +183,9 @@ def main() -> None:
     names = [name for name, _, _, _, _ in captured]
     payloads = [payload for _, _, _, payload, _ in captured]
     bodies = [body for _, body, _, _, _ in captured]
-    sanitized_payloads = account_capture.sanitize_account_payload(payloads, master, set())
+    sanitized_payloads = placeholder_hashes(
+        account_capture.sanitize_account_payload(payloads, master, set())
+    )
     sanitized_bodies = account_capture.sanitize_account_payload(bodies, master, set())
     rendered = [json.dumps(payload, indent=2) + "\n" for payload in sanitized_payloads]
     captured_at = datetime.now(UTC).isoformat()

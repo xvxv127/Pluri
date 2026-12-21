@@ -1,0 +1,78 @@
+{
+  "captures": [
+    {
+      "request_type": "userNonFundingLedgerUpdates_all",
+      "request_body": {
+        "type": "userNonFundingLedgerUpdates",
+        "user": "0x1111111111111111111111111111111111111111",
+        "startTime": 0
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-21T18:35:57.536746+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "userNonFundingLedgerUpdates_all.json"
+    },
+    {
+      "request_type": "userNonFundingLedgerUpdates_30d",
+      "request_body": {
+        "type": "userNonFundingLedgerUpdates",
+        "user": "0x1111111111111111111111111111111111111111",
+        "startTime": 1795286145958
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-21T18:35:57.536746+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "userNonFundingLedgerUpdates_30d.json"
+    },
+    {
+      "request_type": "userVaultEquities",
+      "request_body": {
+        "type": "userVaultEquities",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-21T18:35:57.536746+00:00",
+      "item_count": 0,
+      "wrapped": false,
+      "file": "userVaultEquities.json"
+    },
+    {
+      "request_type": "delegations",
+      "request_body": {
+        "type": "delegations",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-21T18:35:57.536746+00:00",
+      "item_count": 0,
+      "wrapped": false,
+      "file": "delegations.json"
+    },
+    {
+      "request_type": "delegatorSummary",
+      "request_body": {
+        "type": "delegatorSummary",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-21T18:35:57.536746+00:00",
+      "item_count": 1,
+      "wrapped": false,
+      "file": "delegatorSummary.json"
+    },
+    {
+      "request_type": "delegatorHistory",
+      "request_body": {
+        "type": "delegatorHistory",
+        "user": "0x1111111111111111111111111111111111111111"
+      },
+      "http_status": 200,
+      "captured_at": "2026-12-21T18:35:57.536746+00:00",
+      "item_count": 0,
+      "wrapped": false,
+      "file": "delegatorHistory.json"
+    }
+  ]
+}
