@@ -96,6 +96,24 @@ class _Positions:
         return list(self.items)
 
 
+class _OpenOrders:
+    async def get_open_orders(self, session: AdapterSession):
+        del session
+        return []
+
+
+class _Instruments:
+    async def list_instruments(self, session: AdapterSession):
+        del session
+        return [fake_instrument()]
+
+
+class _Inflight:
+    async def list_inflight_open_legs(self, exchange_code: str, account_ref: str):
+        del exchange_code, account_ref
+        return []
+
+
 class RecordingOpenChecker:
     """TEST ONLY. Records the spec and returns a scripted pre-send result."""
 
@@ -191,6 +209,9 @@ def _guard(
             prices or _Prices(),
             positions or _Positions(),
             clock=clock or _Clock(),
+            open_orders=_OpenOrders(),
+            instruments=_Instruments(),
+            inflight=_Inflight(),
         )
     )
 
@@ -423,7 +444,14 @@ async def test_two_legs_one_refused_one_sent(engine_store) -> None:
 
 async def test_wrapper_non_order_spec_is_check_failed() -> None:
     checker = GuardrailPreSendChecker(
-        GuardrailPreflightChecker(_Prices(), _Positions(), clock=_Clock())
+        GuardrailPreflightChecker(
+            _Prices(),
+            _Positions(),
+            clock=_Clock(),
+            open_orders=_OpenOrders(),
+            instruments=_Instruments(),
+            inflight=_Inflight(),
+        )
     )
     spec = CancelSpec(instrument=fake_instrument(), target_order_ref="target1")
     result = await checker.check(object(), spec, _session(), object())  # type: ignore[arg-type]
@@ -478,7 +506,14 @@ async def test_wrapper_cancelled_error_propagates() -> None:
 
 async def test_wrapper_maps_ok_and_refusal_codes() -> None:
     ok = GuardrailPreSendChecker(
-        GuardrailPreflightChecker(_Prices(), _Positions(), clock=_Clock())
+        GuardrailPreflightChecker(
+            _Prices(),
+            _Positions(),
+            clock=_Clock(),
+            open_orders=_OpenOrders(),
+            instruments=_Instruments(),
+            inflight=_Inflight(),
+        )
     )
     passed = await ok.check(
         object(),  # type: ignore[arg-type]
@@ -559,7 +594,14 @@ async def test_resend_guardrail_refuses_too_large_and_allows_reduce_only(
     repo = engine_store.repo
     too_large = OrderSpec.from_intent(_intent(quantity=_TOO_LARGE_QTY))
     adapter = await _seed_rejected_with_spec(repo, too_large, _TOO_LARGE_QTY)
-    preflight = GuardrailPreflightChecker(_Prices(), _Positions(), clock=_Clock())
+    preflight = GuardrailPreflightChecker(
+        _Prices(),
+        _Positions(),
+        clock=_Clock(),
+        open_orders=_OpenOrders(),
+        instruments=_Instruments(),
+        inflight=_Inflight(),
+    )
     result = await _resend(repo, adapter, preflight).resend(USER, LEG)
     assert result.code is ResendCode.PREFLIGHT_REFUSED
     assert result.reason_code == ORDER_TOO_LARGE
@@ -571,7 +613,14 @@ async def test_resend_guardrail_refuses_too_large_and_allows_reduce_only(
     )
     prices = _Prices()
     positions = _Positions()
-    reduce_preflight = GuardrailPreflightChecker(prices, positions, clock=_Clock())
+    reduce_preflight = GuardrailPreflightChecker(
+        prices,
+        positions,
+        clock=_Clock(),
+        open_orders=_OpenOrders(),
+        instruments=_Instruments(),
+        inflight=_Inflight(),
+    )
     reduce_result = await _resend(repo, adapter2, reduce_preflight).resend(USER, LEG3)
     assert reduce_result.code is not ResendCode.PREFLIGHT_REFUSED
     assert adapter2.calls == []

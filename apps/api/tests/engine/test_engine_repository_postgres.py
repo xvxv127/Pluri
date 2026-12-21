@@ -12,6 +12,7 @@ from tests.engine.helpers import (
     LEG_ID,
     OTHER_LEG_ID,
     REQUEST_ID,
+    cancel_spec,
     pending_leg,
     specs_for_action,
     with_leg_id,
@@ -47,6 +48,7 @@ from pluri_api.engine.repository import (
     StorageIntegrityError,
 )
 from pluri_api.engine.serialization import event_from_payload
+from pluri_api.engine.specs import spec_to_payload
 
 
 def _connect_factory(url: str):
@@ -283,6 +285,38 @@ async def test_postgres_legs_return_in_position_order(
     assert [leg.leg_id for leg in stored.legs] == [LEG_ID, OTHER_LEG_ID]
 
 
+async def test_postgres_inflight_skips_a_non_order_spec(
+    repo: PostgresEngineRepository,
+    migrated_database_url: str,
+) -> None:
+    await repo.create_action(
+        USER,
+        Action(request_id=REQUEST_ID, legs=(pending_leg(),)),
+        RequestType.OPEN,
+        FINGERPRINT,
+        NOW,
+        specs_for_action(Action(request_id=REQUEST_ID, legs=(pending_leg(),))),
+    )
+    await repo.apply_event(
+        LEG_ID,
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
+        NOW,
+    )
+    psycopg = psycopg_module()
+    conn = await psycopg.AsyncConnection.connect(
+        migrated_database_url, prepare_threshold=None
+    )
+    try:
+        await conn.execute(
+            "UPDATE engine_leg_orders SET spec = %s WHERE leg_id = %s",
+            (psycopg.types.json.Jsonb(spec_to_payload(cancel_spec())), LEG_ID),
+        )
+        await conn.commit()
+    finally:
+        await conn.close()
+    assert await repo.list_inflight_open_legs("hyperliquid", "acct-1") == []
+
+
 async def test_postgres_lock_timeout_raises_storage_busy(
     migrated_database_url: str,
 ) -> None:
@@ -426,6 +460,9 @@ async def _call_public_method(repo: PostgresEngineRepository, method: str) -> No
     if method == "list_open_attempts_for_recovery":
         await repo.list_open_attempts_for_recovery()
         return
+    if method == "list_inflight_open_legs":
+        await repo.list_inflight_open_legs("hyperliquid", "acct-1")
+        return
     await repo.list_open_legs_for_tracking()
 
 
@@ -449,6 +486,7 @@ async def _call_public_method(repo: PostgresEngineRepository, method: str) -> No
         "get_order_specs",
         "list_open_attempts_for_recovery",
         "list_open_legs_for_tracking",
+        "list_inflight_open_legs",
     ],
 )
 async def test_postgres_connect_failure_raises_storage_busy(exc: str, method: str) -> None:

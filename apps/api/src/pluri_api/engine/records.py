@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from typing import Any
 from uuid import UUID
 
@@ -99,3 +101,20 @@ class TrackedLeg(DomainModel):
         if isinstance(value, str):
             return UUID(value)
         raise ValueError("request_id must be a UUID")
+
+
+class InflightOpenLeg(DomainModel):
+    """One OPEN-kind leg that may not yet be visible on the exchange."""
+
+    user_id: Text
+    leg: Leg
+    spec: Any
+
+    @field_validator("spec")
+    @classmethod
+    def spec_is_an_order(cls, value: object) -> object:
+        from pluri_api.engine.specs import OrderSpec
+
+        if isinstance(value, OrderSpec):
+            return value
+        return OrderSpec.model_validate(value)

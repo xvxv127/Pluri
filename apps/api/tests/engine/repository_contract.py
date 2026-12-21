@@ -19,6 +19,7 @@ from tests.engine.helpers import (
     attempt,
     cancel_all_spec,
     cancel_spec,
+    close_spec,
     default_spec,
     leg_in,
     leverage_spec,
@@ -39,6 +40,7 @@ from pluri_api.engine.models import (
     AttemptStarted,
     CancelConfirmed,
     FillUpdate,
+    Leg,
     LookupFound,
     LookupNotFound,
     LookupRejected,
@@ -532,6 +534,70 @@ async def check_tracking_returns_owner_and_follows_events(
     assert await repo.list_open_legs_for_tracking() == []
 
 
+async def check_inflight_open_legs_filters(repo: EngineRepository) -> None:
+    counted = {LegStatus.SENDING, LegStatus.UNCLEAR, LegStatus.NEEDS_REVIEW}
+    expected: set = set()
+    for index, status in enumerate(LegStatus):
+        request_id = REQUEST_ID.__class__(int=3000 + index)
+        leg_id = REQUEST_ID.__class__(int=4000 + index)
+        await _store_leg(repo, user=USER, request_id=request_id, leg_id=leg_id)
+        await _drive_leg(repo, leg_id, status)
+        stored = await repo.get_leg(USER, leg_id)
+        assert stored.status is status
+        if status in counted:
+            expected.add(leg_id)
+    other_user_request = REQUEST_ID.__class__(int=5001)
+    other_user_leg = REQUEST_ID.__class__(int=5002)
+    await _store_leg(
+        repo, user=OTHER_USER, request_id=other_user_request, leg_id=other_user_leg
+    )
+    await _drive_leg(repo, other_user_leg, LegStatus.SENDING)
+    expected.add(other_user_leg)
+    other_account_request = REQUEST_ID.__class__(int=5003)
+    other_account_leg = REQUEST_ID.__class__(int=5004)
+    other_leg = Leg(
+        request_id=other_account_request,
+        leg_id=other_account_leg,
+        account_ref="acct-2",
+        exchange_code="hyperliquid",
+        quantity=pending_leg().quantity,
+        status=LegStatus.PENDING,
+        filled_quantity=pending_leg().filled_quantity,
+    )
+    other_action = Action(request_id=other_account_request, legs=(other_leg,))
+    await repo.create_action(
+        USER,
+        other_action,
+        RequestType.OPEN,
+        FINGERPRINT,
+        NOW,
+        specs_for_action(other_action),
+    )
+    await _drive_leg(repo, other_account_leg, LegStatus.SENDING)
+    close_request = REQUEST_ID.__class__(int=5005)
+    close_leg_id = REQUEST_ID.__class__(int=5006)
+    close_leg = pending_leg(request_id=close_request, leg_id=close_leg_id)
+    close_action = Action(request_id=close_request, legs=(close_leg,))
+    await repo.create_action(
+        USER,
+        close_action,
+        RequestType.CLOSE,
+        FINGERPRINT,
+        NOW,
+        {close_leg_id: close_spec()},
+    )
+    await _drive_leg(repo, close_leg_id, LegStatus.SENDING)
+    found = await repo.list_inflight_open_legs("hyperliquid", "acct-1")
+    assert {item.leg.leg_id for item in found} == expected
+    assert OTHER_USER in {item.user_id for item in found}
+    assert all(item.spec.quantity == item.leg.quantity for item in found)
+    assert await repo.list_inflight_open_legs("hyperliquid", "acct-2") != []
+    assert [
+        item.leg.leg_id
+        for item in await repo.list_inflight_open_legs("hyperliquid", "acct-2")
+    ] == [other_account_leg]
+
+
 async def check_open_attempts_for_recovery(repo: EngineRepository) -> None:
     await _create(repo)
     await repo.apply_event(
@@ -996,6 +1062,7 @@ CONTRACT_CHECKS = (
     check_tracking_empty_store,
     check_tracking_lists_only_resting_placed,
     check_tracking_returns_owner_and_follows_events,
+    check_inflight_open_legs_filters,
     check_read_user_scoping,
     check_create_refuses_non_fresh_legs,
     check_create_refuses_reused_leg_id,

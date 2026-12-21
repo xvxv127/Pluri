@@ -512,7 +512,9 @@ class _SimulatedPrices:
         return ReferencePrices(mid, mid, time.time())
 
 
-def _open_checker(runtime: EngineRuntime) -> GuardrailPreSendChecker:
+def _open_checker(
+    runtime: EngineRuntime, repo: InMemoryEngineRepository
+) -> GuardrailPreSendChecker:
     if runtime.simulated:
         prices: object = _SimulatedPrices(runtime.read_mid)
     else:
@@ -520,7 +522,13 @@ def _open_checker(runtime: EngineRuntime) -> GuardrailPreSendChecker:
             raise SystemExit("price source is missing")
         prices = HyperliquidReferencePriceSource(runtime.info)  # type: ignore[arg-type]
     return GuardrailPreSendChecker(
-        GuardrailPreflightChecker(prices, runtime.adapter)  # type: ignore[arg-type]
+        GuardrailPreflightChecker(
+            prices,  # type: ignore[arg-type]
+            runtime.adapter,  # type: ignore[arg-type]
+            open_orders=runtime.adapter,  # type: ignore[arg-type]
+            instruments=runtime.adapter,  # type: ignore[arg-type]
+            inflight=repo,
+        )
     )
 
 
@@ -541,7 +549,7 @@ def _jobs(
         cancel_all_checker=CancelAllPreSendChecker(),
         leverage_checker=SetLeverageChecker(),
         pause_gate=StorePauseGate(MemoryPauseStore()),
-        open_checker=_open_checker(runtime),
+        open_checker=_open_checker(runtime, repo),
     )
     recovery = RecoveryJob(repo, provider, clock, sleeper)  # type: ignore[arg-type]
     ops = OperationRecoveryJob(repo, provider, clock, sleeper)  # type: ignore[arg-type]

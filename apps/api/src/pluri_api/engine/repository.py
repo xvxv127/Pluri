@@ -5,7 +5,13 @@ from uuid import UUID
 from pluri_api.domain.enums import RequestType
 from pluri_api.domain.errors import TradingError
 from pluri_api.engine.models import Action, EngineEvent, Leg
-from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt, TrackedLeg
+from pluri_api.engine.records import (
+    ActionRecord,
+    EventRecord,
+    InflightOpenLeg,
+    OpenAttempt,
+    TrackedLeg,
+)
 from pluri_api.engine.specs import LegSpec, OrderSpec
 
 
@@ -151,4 +157,12 @@ class EngineRepository(Protocol):
         """Tracking only. OPEN or PARTIALLY_FILLED legs whose last attempt is PLACED.
 
         System-level, all users, with owner. Ordered by leg_id.
+        """
+
+    async def list_inflight_open_legs(
+        self, exchange_code: str, account_ref: str
+    ) -> list[InflightOpenLeg]:
+        """OPEN-kind SENDING, UNCLEAR or NEEDS_REVIEW legs for one account.
+
+        System-level, all users. A stored spec that is not an OrderSpec is skipped.
         """
