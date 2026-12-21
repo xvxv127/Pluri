@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { verifiedTotpChoices } from "./mfa-setup";
+import { unverifiedTotpFactorIds, verifiedTotpChoices } from "./mfa-setup";
 
 describe("verifiedTotpChoices", () => {
   it("returns an empty list when there are no factors", () => {
@@ -56,5 +56,81 @@ describe("verifiedTotpChoices", () => {
         expect(choice.label.includes(factor.id)).toBe(false);
       }
     }
+  });
+});
+
+describe("unverifiedTotpFactorIds", () => {
+  it("returns none when the list is empty", () => {
+    expect(unverifiedTotpFactorIds({ all: [] })).toEqual([]);
+  });
+
+  it("returns one unverified TOTP id", () => {
+    expect(
+      unverifiedTotpFactorIds({
+        all: [
+          {
+            id: "u1",
+            factor_type: "totp",
+            status: "unverified",
+          },
+        ],
+      }),
+    ).toEqual(["u1"]);
+  });
+
+  it("keeps only unverified TOTP when mixed with verified", () => {
+    expect(
+      unverifiedTotpFactorIds({
+        all: [
+          {
+            id: "verified-1",
+            factor_type: "totp",
+            status: "verified",
+            friendly_name: "authenticator",
+          },
+          {
+            id: "unverified-1",
+            factor_type: "totp",
+            status: "unverified",
+            friendly_name: "backup",
+          },
+          {
+            id: "verified-2",
+            factor_type: "totp",
+            status: "verified",
+            friendly_name: "backup",
+          },
+        ],
+      }),
+    ).toEqual(["unverified-1"]);
+  });
+
+  it("ignores non-totp factors and never includes verified totp", () => {
+    const ids = unverifiedTotpFactorIds({
+      all: [
+        {
+          id: "phone-unverified",
+          factor_type: "phone",
+          status: "unverified",
+        },
+        {
+          id: "totp-verified",
+          factor_type: "totp",
+          status: "verified",
+        },
+        {
+          id: "totp-unverified",
+          factor_type: "totp",
+          status: "unverified",
+        },
+        {
+          id: "webauthn-unverified",
+          factor_type: "webauthn",
+          status: "unverified",
+        },
+      ],
+    });
+    expect(ids).toEqual(["totp-unverified"]);
+    expect(ids.includes("totp-verified")).toBe(false);
   });
 });

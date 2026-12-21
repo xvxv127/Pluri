@@ -1,6 +1,5 @@
 "use client";
 
-import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { AuthShell } from "@/components/auth/auth-shell";
 import { LogoutButton } from "@/components/auth/logout-button";
@@ -21,7 +20,6 @@ export function MfaVerifyForm({
 }: {
   choices: VerifiedTotpChoice[];
 }) {
-  const router = useRouter();
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [code, setCode] = useState("");
   const [codeError, setCodeError] = useState<string | null>(null);
@@ -85,8 +83,10 @@ export function MfaVerifyForm({
     const next = safeRedirectPath(
       new URLSearchParams(window.location.search).get("next"),
     );
-    router.refresh();
-    router.push(next);
+    // Full navigation so the proxy and server layouts see the new aal2
+    // session cookies; client router.refresh/push can leave this page hung.
+    // Keep pending true while navigating.
+    window.location.assign(next);
   }
 
   return (
