@@ -106,8 +106,8 @@ does not silently adapt.
 
 8. **Fourth migration.** Three engine migrations already exist under
    `supabase/migrations/`. Credential tables are the planned fourth
-   migration. `docs/RUNBOOK_APPLY_MIGRATION.md` still mentions only the
-   first two files. That runbook is stale; this design does not edit it.
+   migration. `docs/RUNBOOK_APPLY_MIGRATION.md` now lists all five
+   migrations as a draft.
 
 ---
 
