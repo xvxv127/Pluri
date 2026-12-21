@@ -43,6 +43,11 @@ from pluri_api.domain.models import Instrument, Position  # noqa: E402
 from pluri_api.engine.close_plan import NO_POSITION, build_close_spec  # noqa: E402
 from pluri_api.engine.enums import LegStatus  # noqa: E402
 from pluri_api.engine.executor import Executor, ResultCode  # noqa: E402
+from pluri_api.engine.guardrails import (  # noqa: E402
+    GuardrailPreflightChecker,
+    GuardrailPreSendChecker,
+    ReferencePrices,
+)
 from pluri_api.engine.memory_repository import InMemoryEngineRepository  # noqa: E402
 from pluri_api.engine.models import Action, Leg  # noqa: E402
 from pluri_api.engine.pause import StorePauseGate  # noqa: E402
@@ -90,6 +95,9 @@ from pluri_api.exchanges.hyperliquid.instruments import (  # noqa: E402
     round_price,
 )
 from pluri_api.exchanges.hyperliquid.nonce import NonceManager  # noqa: E402
+from pluri_api.exchanges.hyperliquid.reference_price import (  # noqa: E402
+    HyperliquidReferencePriceSource,
+)
 from pluri_api.exchanges.session import AdapterSession  # noqa: E402
 from pluri_api.pause_store import MemoryPauseStore  # noqa: E402
 from pluri_api.settings import HyperliquidTestnetSecrets  # noqa: E402
@@ -114,7 +122,8 @@ MIN_NOTIONAL = Decimal("10")
 # Refuse any single order whose notional is above this.
 MAX_NOTIONAL = Decimal("25")
 SLIPPAGE_BPS = 100
-FAR_FRACTION = Decimal("0.50")
+# Keep the resting BUY inside the G1 500 bps limit-distance cap.
+FAR_FRACTION = Decimal("0.96")
 RAW_ROOT = _API_ROOT / "captures_raw"
 _OX_HEX = re.compile(r"(?i)0x[0-9a-f]+")
 _LONG_DIGITS = re.compile(r"\d{6,}")
@@ -258,6 +267,7 @@ class EngineRuntime:
     close: Callable[[], Awaitable[None]]
     simulated: bool = False
     capture_dir: Path | None = None
+    info: object | None = None
 
 
 @dataclass
@@ -400,6 +410,7 @@ async def build_live_runtime(
         close=close,
         simulated=False,
         capture_dir=folder,
+        info=info,
     )
 
 
@@ -489,11 +500,36 @@ async def _eth_open_orders(runtime: EngineRuntime, instrument: Instrument) -> in
     )
 
 
+class _SimulatedPrices:
+    """TEST ONLY. Oracle and mid both come from the simulated mid reader."""
+
+    def __init__(self, read_mid: Callable[[], Awaitable[Decimal]]) -> None:
+        self._read_mid = read_mid
+
+    async def prices_for(self, instrument: Instrument) -> ReferencePrices:
+        del instrument
+        mid = await self._read_mid()
+        return ReferencePrices(mid, mid, time.time())
+
+
+def _open_checker(runtime: EngineRuntime) -> GuardrailPreSendChecker:
+    if runtime.simulated:
+        prices: object = _SimulatedPrices(runtime.read_mid)
+    else:
+        if runtime.info is None:
+            raise SystemExit("price source is missing")
+        prices = HyperliquidReferencePriceSource(runtime.info)  # type: ignore[arg-type]
+    return GuardrailPreSendChecker(
+        GuardrailPreflightChecker(prices, runtime.adapter)  # type: ignore[arg-type]
+    )
+
+
 def _jobs(
     repo: InMemoryEngineRepository,
     provider: DevLegSessionProvider,
     clock: object,
     sleeper: object,
+    runtime: EngineRuntime,
 ) -> tuple[Executor, RecoveryJob, OperationRecoveryJob, FillTracker]:
     executor = Executor(
         repo,
@@ -505,6 +541,7 @@ def _jobs(
         cancel_all_checker=CancelAllPreSendChecker(),
         leverage_checker=SetLeverageChecker(),
         pause_gate=StorePauseGate(MemoryPauseStore()),
+        open_checker=_open_checker(runtime),
     )
     recovery = RecoveryJob(repo, provider, clock, sleeper)  # type: ignore[arg-type]
     ops = OperationRecoveryJob(repo, provider, clock, sleeper)  # type: ignore[arg-type]
@@ -634,7 +671,7 @@ async def run_stage1(
 ) -> None:
     adapter = CountingAdapter(runtime.adapter)
     provider = DevLegSessionProvider(adapter, runtime.session)
-    executor, recovery, ops, tracker = _jobs(repo, provider, clock, sleeper)
+    executor, recovery, ops, tracker = _jobs(repo, provider, clock, sleeper, runtime)
     instrument = await _instrument(runtime)
     _request_id, leg_id, report = await _open_market(
         runtime, repo, executor, clock, instrument, log
@@ -667,7 +704,7 @@ async def run_stage2(
 ) -> None:
     adapter = CountingAdapter(runtime.adapter)
     provider = DevLegSessionProvider(adapter, runtime.session)
-    executor, _recovery, _ops, tracker = _jobs(repo, provider, clock, sleeper)
+    executor, _recovery, _ops, tracker = _jobs(repo, provider, clock, sleeper, runtime)
     instrument = await _instrument(runtime)
     open_request, open_leg, report = await _open_far_limit(
         runtime, repo, executor, clock, instrument
@@ -738,7 +775,7 @@ async def run_stage3(
 ) -> None:
     adapter = CountingAdapter(runtime.adapter)
     provider = DevLegSessionProvider(adapter, runtime.session)
-    executor, _recovery, _ops, tracker = _jobs(repo, provider, clock, sleeper)
+    executor, _recovery, _ops, tracker = _jobs(repo, provider, clock, sleeper, runtime)
     instrument = await _instrument(runtime)
     _open_request, open_leg, report = await _open_far_limit(
         runtime, repo, executor, clock, instrument
@@ -850,7 +887,7 @@ async def run_stage4(
 ) -> None:
     adapter = CountingAdapter(runtime.adapter)
     provider = DevLegSessionProvider(adapter, runtime.session)
-    executor, _recovery, _ops, _tracker = _jobs(repo, provider, clock, sleeper)
+    executor, _recovery, _ops, _tracker = _jobs(repo, provider, clock, sleeper, runtime)
     instrument = await _instrument(runtime)
     position = await _eth_position(runtime, instrument)
     open_count = await _eth_open_orders(runtime, instrument)
@@ -977,7 +1014,7 @@ async def run_stage5(
 ) -> None:
     adapter = CountingAdapter(runtime.adapter)
     provider = DevLegSessionProvider(adapter, runtime.session)
-    executor, recovery, ops, tracker = _jobs(repo, provider, clock, sleeper)
+    executor, recovery, ops, tracker = _jobs(repo, provider, clock, sleeper, runtime)
     instrument = await _instrument(runtime)
     position = await _eth_position(runtime, instrument)
     if position is None:
