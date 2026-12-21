@@ -67,6 +67,9 @@ ALLOWED_INFO_TYPES = frozenset(
         "activeAssetData",
         # Read-only. Weight is not named on the official page, assumed 20, VERIFY.
         "userNonFundingLedgerUpdates",
+        # Read-only. Weight is not named on the official page, assumed 20, VERIFY.
+        "delegatorSummary",
+        "userVaultEquities",
     }
 )
 

@@ -1,4 +1,4 @@
-"""Read-only ledger fetch for the watcher. Failures become ExchangeDown."""
+"""Read-only ledger and account-state fetch for the watchers. Failures become ExchangeDown."""
 
 from __future__ import annotations
 
@@ -30,3 +30,27 @@ class HyperliquidLedgerReader:
             raise
         except Exception:
             raise ExchangeDown("ledger read failed") from None
+
+
+class HyperliquidStateReader:
+    """Fetch extraAgents, delegatorSummary and userVaultEquities. CancelledError is left alone."""
+
+    def __init__(self, info: _InfoClient) -> None:
+        self._info = info
+
+    async def fetch_agents(self, address: str) -> object:
+        return await self._fetch("extraAgents", address)
+
+    async def fetch_staking(self, address: str) -> object:
+        return await self._fetch("delegatorSummary", address)
+
+    async def fetch_vaults(self, address: str) -> object:
+        return await self._fetch("userVaultEquities", address)
+
+    async def _fetch(self, request_type: str, address: str) -> object:
+        try:
+            return await self._info.post_info(request_type, user=address)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise ExchangeDown("state read failed") from None

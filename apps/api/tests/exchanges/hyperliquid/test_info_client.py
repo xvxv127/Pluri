@@ -40,6 +40,8 @@ _WEIGHT_TWENTY = (
     "extraAgents",
     "subAccounts",
     "userAbstraction",
+    "delegatorSummary",
+    "userVaultEquities",
 )
 
 
