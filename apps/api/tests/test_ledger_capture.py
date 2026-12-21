@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -98,8 +99,8 @@ def test_request_builders_match_the_planned_bodies() -> None:
 
 def test_sanitizer_replaces_addresses_and_hashes_and_the_guard_accepts() -> None:
     module = _script()
-    sanitized = module.account_capture.sanitize_account_payload(
-        _full_ledger(), _MASTER, set()
+    sanitized = module.placeholder_hashes(
+        module.account_capture.sanitize_account_payload(_full_ledger(), _MASTER, set())
     )
     rendered = json.dumps(sanitized)
     assert _MASTER.lower() not in rendered.lower()
@@ -111,6 +112,30 @@ def test_sanitizer_replaces_addresses_and_hashes_and_the_guard_accepts() -> None
     assert module.account_capture.forbidden_tokens(rendered, _MASTER) == []
     assert module.account_capture.final_guard_finds_secret(rendered, _MASTER) is False
     assert {item["delta"]["type"] for item in sanitized} == set(_DELTA_TYPES)
+    assert re.search(r"(?i)0x[0-9a-f]{64}", rendered) is None
+
+
+def test_placeholder_hashes_are_stable_and_cover_keys() -> None:
+    module = _script()
+    first = "0x" + ("0" * 60) + "00ab"
+    second = "0x" + ("0" * 60) + "00cd"
+    payload = {
+        first.upper(): first,
+        "again": first.lower(),
+        "other": second,
+        "nested": [{"hash": first}],
+    }
+    replaced = module.placeholder_hashes(payload)
+    assert "<hash-00ab>" in replaced
+    assert replaced["<hash-00ab>"] == "<hash-00ab>"
+    assert replaced["again"] == "<hash-00ab>"
+    assert replaced["other"] == "<hash-00cd>"
+    assert replaced["nested"][0]["hash"] == "<hash-00ab>"
+    rendered = json.dumps(replaced)
+    assert re.search(r"(?i)0x[0-9a-f]{64}", rendered) is None
+    assert module.account_capture.final_guard_finds_secret(rendered, _MASTER) is False
+    assert module.account_capture.final_guard_finds_secret(_MASTER, _MASTER) is True
+    assert module.account_capture.final_guard_finds_secret("0x" + ("ab" * 32), _MASTER) is True
 
 
 def test_writer_refuses_a_payload_that_still_holds_a_real_address(tmp_path: Path) -> None:
