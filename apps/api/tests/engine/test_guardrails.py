@@ -15,11 +15,12 @@ from pluri_api.domain.enums import (
     ExchangeEnvironment,
     MarginMode,
     OrderSide,
+    OrderStatus,
     OrderType,
     PositionSide,
     TimeInForce,
 )
-from pluri_api.domain.models import Instrument, Position
+from pluri_api.domain.models import ExchangeOrder, Instrument, Position
 from pluri_api.engine.guardrails import (
     ACCOUNT_EXPOSURE_TOO_LARGE,
     LIMIT_PRICE_TOO_FAR,
@@ -33,6 +34,7 @@ from pluri_api.engine.guardrails import (
     ReferencePrices,
 )
 from pluri_api.engine.presend import CHECK_FAILED
+from pluri_api.engine.records import InflightOpenLeg
 from pluri_api.engine.specs import OrderSpec
 from pluri_api.exchanges.session import AdapterSession
 
@@ -71,6 +73,36 @@ class _Positions:
         self.calls += 1
         if self.fail:
             raise RuntimeError("positions unavailable")
+        return list(self.items)
+
+
+class _OpenOrders:
+    def __init__(self, items: list | None = None, *, fail: bool = False) -> None:
+        self.items = items or []
+        self.fail = fail
+
+    async def get_open_orders(self, session: AdapterSession):
+        del session
+        if self.fail:
+            raise RuntimeError("open orders unavailable")
+        return list(self.items)
+
+
+class _Instruments:
+    def __init__(self, items: list[Instrument] | None = None) -> None:
+        self.items = items if items is not None else [default_instrument()]
+
+    async def list_instruments(self, session: AdapterSession) -> list[Instrument]:
+        del session
+        return list(self.items)
+
+
+class _Inflight:
+    def __init__(self, items: list | None = None) -> None:
+        self.items = items or []
+
+    async def list_inflight_open_legs(self, exchange_code: str, account_ref: str):
+        del exchange_code, account_ref
         return list(self.items)
 
 
@@ -128,13 +160,83 @@ def _checker(
     positions: _Positions | None = None,
     clock: _Clock | None = None,
     config: GuardrailConfig | None = None,
+    open_orders: _OpenOrders | None = None,
+    instruments: _Instruments | None = None,
+    inflight: _Inflight | None = None,
 ) -> GuardrailPreflightChecker:
     return GuardrailPreflightChecker(
         prices or _Prices(),
         positions or _Positions(),
         config,
         clock or _Clock(),
+        open_orders=open_orders or _OpenOrders(),
+        instruments=instruments or _Instruments(),
+        inflight=inflight or _Inflight(),
     )
+
+
+_CAP = GuardrailConfig(
+    max_order_notional_usd=Decimal("50000"),
+    max_account_notional_usd=Decimal("50000"),
+)
+
+
+def _open_order(
+    *,
+    quantity: Decimal,
+    filled: Decimal = Decimal("0"),
+    limit_price: Decimal | None = Decimal("100"),
+    reduce_only: bool = False,
+    symbol: str = "BTC-USD",
+) -> ExchangeOrder:
+    status = OrderStatus.PARTIALLY_FILLED if filled > 0 else OrderStatus.OPEN
+    return ExchangeOrder.model_validate(
+        {
+            "exchange_order_id": "oid-rest",
+            "client_order_id": "resting1",
+            "instrument_symbol": symbol,
+            "order_side": OrderSide.BUY,
+            "order_type": OrderType.LIMIT if limit_price is not None else OrderType.MARKET,
+            "reduce_only": reduce_only,
+            "limit_price": limit_price,
+            "time_in_force": TimeInForce.GTC if limit_price is not None else TimeInForce.IOC,
+            "status": status,
+            "quantity": quantity,
+            "filled_quantity": filled,
+            "raw_status": status.value,
+        }
+    )
+
+
+def _eth_instrument() -> Instrument:
+    payload = default_instrument().model_dump()
+    payload["canonical_symbol"] = "ETH-USD"
+    payload["venue_symbol"] = "ETH"
+    return Instrument.model_validate(payload)
+
+
+def _inflight_leg(
+    quantity: Decimal = Decimal("200"),
+    instrument: Instrument | None = None,
+) -> InflightOpenLeg:
+    from uuid import UUID
+
+    from pluri_api.engine.enums import LegStatus
+    from pluri_api.engine.models import Leg
+
+    spec = _spec(quantity=quantity)
+    if instrument is not None:
+        spec = OrderSpec.model_validate({**spec.model_dump(), "instrument": instrument})
+    leg = Leg(
+        request_id=UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+        leg_id=UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
+        account_ref="acct-1",
+        exchange_code="fake",
+        quantity=quantity,
+        status=LegStatus.PENDING,
+        filled_quantity=Decimal("0"),
+    )
+    return InflightOpenLeg(user_id="user-1", leg=leg, spec=spec)
 
 
 @pytest.mark.asyncio
@@ -247,3 +349,77 @@ def test_order_above_cap_never_passes(quantity: Decimal) -> None:
     result = asyncio.run(checker.check(_spec(quantity=quantity), _session()))
     assert result.ok is False
     assert result.reason_code == ORDER_TOO_LARGE
+
+
+@pytest.mark.asyncio
+async def test_resting_order_counts_toward_account_cap() -> None:
+    resting = _OpenOrders([_open_order(quantity=Decimal("400"))])
+    refused = await _checker(config=_CAP, open_orders=resting).check(
+        _spec(quantity=Decimal("200")), _session()
+    )
+    allowed = await _checker(
+        config=_CAP,
+        open_orders=_OpenOrders([_open_order(quantity=Decimal("400"), reduce_only=True)]),
+    ).check(_spec(quantity=Decimal("200")), _session())
+    assert refused.ok is False
+    assert refused.reason_code == ACCOUNT_EXPOSURE_TOO_LARGE
+    assert allowed.ok is True
+
+
+@pytest.mark.asyncio
+async def test_partly_filled_resting_order_counts_remaining_only() -> None:
+    # Remaining 400 * 100 = 40000. A 10000 order sits on the 50000 cap.
+    # Counting the original 500 would be 60000 and refuse.
+    resting = _OpenOrders(
+        [_open_order(quantity=Decimal("500"), filled=Decimal("100"))]
+    )
+    allowed = await _checker(config=_CAP, open_orders=resting).check(
+        _spec(quantity=Decimal("100")), _session()
+    )
+    refused = await _checker(config=_CAP, open_orders=resting).check(
+        _spec(quantity=Decimal("200")), _session()
+    )
+    assert allowed.ok is True
+    assert refused.ok is False
+    assert refused.reason_code == ACCOUNT_EXPOSURE_TOO_LARGE
+
+
+@pytest.mark.asyncio
+async def test_unpriceable_resting_order_fails_closed() -> None:
+    missing_price = await _checker(
+        open_orders=_OpenOrders([_open_order(quantity=Decimal("1"), limit_price=None)])
+    ).check(_spec(), _session())
+    unknown = await _checker(
+        open_orders=_OpenOrders([_open_order(quantity=Decimal("1"), symbol="NOPE")])
+    ).check(_spec(), _session())
+    unreadable = await _checker(open_orders=_OpenOrders(fail=True)).check(
+        _spec(), _session()
+    )
+    assert missing_price.reason_code == CHECK_FAILED
+    assert unknown.reason_code == CHECK_FAILED
+    assert unreadable.reason_code == CHECK_FAILED
+    assert missing_price.ok is False
+    assert unknown.ok is False
+    assert unreadable.ok is False
+
+
+@pytest.mark.asyncio
+async def test_inflight_leg_counts_and_bad_price_fails_closed() -> None:
+    counted = await _checker(
+        config=_CAP, inflight=_Inflight([_inflight_leg(Decimal("400"))])
+    ).check(_spec(quantity=Decimal("200")), _session())
+    missing_prices = _Prices()
+    missing_prices.by_symbol["ETH"] = ReferencePrices(None, _MID, _NOW)
+    missing = await _checker(
+        prices=missing_prices,
+        inflight=_Inflight([_inflight_leg(instrument=_eth_instrument())]),
+    ).check(_spec(), _session())
+    stale_prices = _Prices()
+    stale_prices.by_symbol["ETH"] = ReferencePrices(_ORACLE, _MID, _NOW - 20)
+    stale = await _checker(
+        prices=stale_prices,
+        inflight=_Inflight([_inflight_leg(instrument=_eth_instrument())]),
+    ).check(_spec(), _session())
+    assert counted.reason_code == ACCOUNT_EXPOSURE_TOO_LARGE
+    assert missing.reason_code == PRICE_UNAVAILABLE
+    assert stale.reason_code == PRICE_STALE

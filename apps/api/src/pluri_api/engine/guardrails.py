@@ -13,10 +13,11 @@ from decimal import Decimal
 from typing import Protocol
 
 from pluri_api.domain.enums import OrderType
-from pluri_api.domain.models import Instrument, Position
+from pluri_api.domain.models import ExchangeOrder, Instrument, Position
 from pluri_api.domain.money import actual_notional
 from pluri_api.engine.models import Leg
 from pluri_api.engine.presend import CHECK_FAILED, READ_TIMEOUT_S, PreSendResult
+from pluri_api.engine.records import InflightOpenLeg
 from pluri_api.engine.resend import PreflightResult
 from pluri_api.engine.specs import LegSpec, OrderSpec
 from pluri_api.exchanges.session import AdapterSession
@@ -60,6 +61,23 @@ class PositionReader(Protocol):
         """Read current positions. This port cannot place or cancel."""
 
 
+class OpenOrderReader(Protocol):
+    async def get_open_orders(self, session: AdapterSession) -> list[ExchangeOrder]:
+        """Read resting orders. This port cannot place or cancel."""
+
+
+class InstrumentReader(Protocol):
+    async def list_instruments(self, session: AdapterSession) -> list[Instrument]:
+        """Read instruments. This port cannot place or cancel."""
+
+
+class InflightLegReader(Protocol):
+    async def list_inflight_open_legs(
+        self, exchange_code: str, account_ref: str
+    ) -> list[InflightOpenLeg]:
+        """Read OPEN legs that may not yet be visible on the exchange."""
+
+
 class GuardrailPreflightChecker:
     """Refuse an OPEN order that is too big or whose price is not sane."""
 
@@ -69,9 +87,16 @@ class GuardrailPreflightChecker:
         positions: PositionReader,
         config: GuardrailConfig | None = None,
         clock: Clock | None = None,
+        *,
+        open_orders: OpenOrderReader,
+        instruments: InstrumentReader,
+        inflight: InflightLegReader,
     ) -> None:
         self._prices = prices
         self._positions = positions
+        self._open_orders = open_orders
+        self._instruments = instruments
+        self._inflight = inflight
         self._config = config if config is not None else GuardrailConfig()
         self._clock = clock if clock is not None else time.time
 
@@ -139,6 +164,75 @@ class GuardrailPreflightChecker:
                 return reference
             total += actual_notional(
                 item.size, reference, item.instrument.contract_multiplier
+            )
+        orders = await self._resting_notional(session)
+        if isinstance(orders, PreflightResult):
+            return orders
+        inflight = await self._inflight_notional(session)
+        if isinstance(inflight, PreflightResult):
+            return inflight
+        # Conservative: a live order may also appear as a resting order or a
+        # position. Counting it twice can refuse a send; missing it cannot.
+        return total + orders + inflight
+
+    async def _resting_notional(
+        self, session: AdapterSession
+    ) -> Decimal | PreflightResult:
+        try:
+            orders = await self._open_orders.get_open_orders(session)
+            instruments = await self._instruments.list_instruments(session)
+        except Exception:
+            return PreflightResult(ok=False, reason_code=CHECK_FAILED)
+        if not isinstance(orders, list) or not isinstance(instruments, list):
+            return PreflightResult(ok=False, reason_code=CHECK_FAILED)
+        by_symbol: dict[str, Instrument] = {}
+        for item in instruments:
+            if not isinstance(item, Instrument):
+                return PreflightResult(ok=False, reason_code=CHECK_FAILED)
+            if item.canonical_symbol in by_symbol:
+                return PreflightResult(ok=False, reason_code=CHECK_FAILED)
+            by_symbol[item.canonical_symbol] = item
+        total = Decimal("0")
+        for order in orders:
+            if not isinstance(order, ExchangeOrder):
+                return PreflightResult(ok=False, reason_code=CHECK_FAILED)
+            if order.reduce_only:
+                continue
+            if order.limit_price is None:
+                return PreflightResult(ok=False, reason_code=CHECK_FAILED)
+            instrument = by_symbol.get(order.instrument_symbol)
+            if instrument is None:
+                return PreflightResult(ok=False, reason_code=CHECK_FAILED)
+            remaining = order.quantity - order.filled_quantity
+            if remaining < 0:
+                return PreflightResult(ok=False, reason_code=CHECK_FAILED)
+            total += actual_notional(
+                remaining, order.limit_price, instrument.contract_multiplier
+            )
+        return total
+
+    async def _inflight_notional(
+        self, session: AdapterSession
+    ) -> Decimal | PreflightResult:
+        try:
+            legs = await self._inflight.list_inflight_open_legs(
+                session.exchange_code, session.account_ref
+            )
+        except Exception:
+            return PreflightResult(ok=False, reason_code=CHECK_FAILED)
+        if not isinstance(legs, list):
+            return PreflightResult(ok=False, reason_code=CHECK_FAILED)
+        total = Decimal("0")
+        for item in legs:
+            if not isinstance(item, InflightOpenLeg):
+                return PreflightResult(ok=False, reason_code=CHECK_FAILED)
+            reference = await self._fresh_prices(item.spec.instrument)
+            if isinstance(reference, PreflightResult):
+                return reference
+            total += actual_notional(
+                item.spec.quantity,
+                reference,
+                item.spec.instrument.contract_multiplier,
             )
         return total
 

@@ -163,6 +163,7 @@ class ExecutorConfig:
     unclear_margin_ms: int = UNCLEAR_MARGIN_MS
     start_slack_ms: int = START_SLACK_MS
     pause_check_timeout_s: float = 2.0
+    account_lock_timeout_s: float = 30
 
 
 class ResultCode(StrEnum):
@@ -329,6 +330,61 @@ def _session_matches_leg(session: AdapterSession, leg: Leg) -> bool:
     return session.account_ref == leg.account_ref and session.exchange_code == leg.exchange_code
 
 
+class _AccountLockSlot:
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.users = 0
+
+
+class _AccountLockTable:
+    """In-process OPEN send locks keyed by exchange and account. Dropped when idle."""
+
+    def __init__(self) -> None:
+        self._slots: dict[tuple[str, str], _AccountLockSlot] = {}
+        self._table = asyncio.Lock()
+
+    def __len__(self) -> int:
+        return len(self._slots)
+
+    async def acquire(self, exchange_code: str, account_ref: str, timeout_s: float) -> None:
+        key = (exchange_code, account_ref)
+        async with self._table:
+            slot = self._slots.get(key)
+            if slot is None:
+                slot = _AccountLockSlot()
+                self._slots[key] = slot
+            slot.users += 1
+        waiter = asyncio.create_task(slot.lock.acquire())
+        try:
+            await asyncio.wait_for(asyncio.shield(waiter), timeout=timeout_s)
+        except BaseException:
+            if not waiter.done():
+                waiter.cancel()
+                try:
+                    await waiter
+                except asyncio.CancelledError:
+                    pass
+            if waiter.done() and not waiter.cancelled() and waiter.exception() is None:
+                slot.lock.release()
+            await self._drop_user(key, slot)
+            raise
+
+    async def release(self, exchange_code: str, account_ref: str) -> None:
+        key = (exchange_code, account_ref)
+        async with self._table:
+            slot = self._slots.get(key)
+        if slot is None:
+            return
+        slot.lock.release()
+        await self._drop_user(key, slot)
+
+    async def _drop_user(self, key: tuple[str, str], slot: _AccountLockSlot) -> None:
+        async with self._table:
+            slot.users -= 1
+            if slot.users <= 0 and self._slots.get(key) is slot:
+                self._slots.pop(key, None)
+
+
 class Executor:
     """Send PENDING opening, closing, cancel and leverage legs. Edits only through apply_event."""
 
@@ -360,6 +416,9 @@ class Executor:
         self._open_checker = open_checker
         if self._config.pause_check_timeout_s <= 0:
             raise ValueError("pause_check_timeout_s must be positive")
+        if self._config.account_lock_timeout_s <= 0:
+            raise ValueError("account_lock_timeout_s must be positive")
+        self._account_locks = _AccountLockTable()
 
     async def execute_stored_action(
         self, user_id: str, request_id: UUID
@@ -532,12 +591,26 @@ class Executor:
                 spec = OrderSpec.from_intent(intent)
             except Exception:
                 return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
-            checked = await self._run_presend(
-                user_id, leg, spec, adapter, session, checker=self._open_checker
-            )
-            if checked is not None:
-                return checked
-            return await self._claim_and_send(user_id, leg, intent, adapter, session)
+            held = False
+            try:
+                try:
+                    await self._account_locks.acquire(
+                        leg.exchange_code,
+                        leg.account_ref,
+                        self._config.account_lock_timeout_s,
+                    )
+                    held = True
+                except TimeoutError:
+                    return LegReport(leg=leg, result=ResultCode.CHECK_UNAVAILABLE)
+                checked = await self._run_presend(
+                    user_id, leg, spec, adapter, session, checker=self._open_checker
+                )
+                if checked is not None:
+                    return checked
+                return await self._claim_and_send(user_id, leg, intent, adapter, session)
+            finally:
+                if held:
+                    await self._account_locks.release(leg.exchange_code, leg.account_ref)
         finally:
             try:
                 await session_cm.__aexit__(None, None, None)

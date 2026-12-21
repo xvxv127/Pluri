@@ -20,7 +20,13 @@ from pluri_api.domain.errors import TradingError
 from pluri_api.engine.freshness import is_fresh_leg
 from pluri_api.engine.machine import apply
 from pluri_api.engine.models import Action, EngineEvent, Leg
-from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt, TrackedLeg
+from pluri_api.engine.records import (
+    ActionRecord,
+    EventRecord,
+    InflightOpenLeg,
+    OpenAttempt,
+    TrackedLeg,
+)
 from pluri_api.engine.repository import (
     EventConflict,
     InjectedTestFailure,
@@ -422,6 +428,41 @@ class PostgresEngineRepository:
                         user_id=row["user_id"],
                         request_id=row["request_id"],
                         leg=_leg_from_stored(row["leg"]),
+                    )
+                )
+            return found
+
+        return await self._run(_list)
+
+    async def list_inflight_open_legs(
+        self, exchange_code: str, account_ref: str
+    ) -> list[InflightOpenLeg]:
+        async def _list(conn: AsyncConnection) -> list[InflightOpenLeg]:
+            result = await conn.execute(
+                """
+                SELECT l.user_id, l.leg, o.spec
+                FROM engine_legs AS l
+                JOIN engine_actions AS a
+                  ON a.user_id = l.user_id AND a.request_id = l.request_id
+                JOIN engine_leg_orders AS o ON o.leg_id = l.leg_id
+                WHERE l.exchange_code = %s
+                  AND l.account_ref = %s
+                  AND l.status IN ('SENDING', 'UNCLEAR', 'NEEDS_REVIEW')
+                  AND a.kind = 'OPEN'
+                ORDER BY l.leg_id
+                """,
+                (exchange_code, account_ref),
+            )
+            found: list[InflightOpenLeg] = []
+            for row in await result.fetchall():
+                spec = _leg_spec_from_stored(row["spec"])
+                if not isinstance(spec, OrderSpec):
+                    continue
+                found.append(
+                    InflightOpenLeg(
+                        user_id=row["user_id"],
+                        leg=_leg_from_stored(row["leg"]),
+                        spec=spec,
                     )
                 )
             return found

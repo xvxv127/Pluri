@@ -8,7 +8,13 @@ from pluri_api.engine.enums import AttemptState, LegStatus
 from pluri_api.engine.freshness import is_fresh_leg
 from pluri_api.engine.machine import apply
 from pluri_api.engine.models import Action, EngineEvent, Leg
-from pluri_api.engine.records import ActionRecord, EventRecord, OpenAttempt, TrackedLeg
+from pluri_api.engine.records import (
+    ActionRecord,
+    EventRecord,
+    InflightOpenLeg,
+    OpenAttempt,
+    TrackedLeg,
+)
 from pluri_api.engine.repository import (
     EventConflict,
     InjectedTestFailure,
@@ -26,6 +32,9 @@ from pluri_api.engine.specs import LegSpec, OrderSpec, require_kind_specs
 
 _OPEN_ATTEMPTS = frozenset({AttemptState.SENDING, AttemptState.UNCLEAR})
 _TRACKED_STATUSES = frozenset({LegStatus.OPEN, LegStatus.PARTIALLY_FILLED})
+_INFLIGHT_OPEN_STATUSES = frozenset(
+    {LegStatus.SENDING, LegStatus.UNCLEAR, LegStatus.NEEDS_REVIEW}
+)
 
 
 class InMemoryEngineRepository:
@@ -264,6 +273,32 @@ class InMemoryEngineRepository:
                         leg=_copy_leg(leg),
                     )
                 )
+        found.sort(key=lambda item: item.leg.leg_id)
+        return found
+
+    async def list_inflight_open_legs(
+        self, exchange_code: str, account_ref: str
+    ) -> list[InflightOpenLeg]:
+        found: list[InflightOpenLeg] = []
+        for leg_id, leg in self._legs.items():
+            if leg.status not in _INFLIGHT_OPEN_STATUSES:
+                continue
+            if leg.exchange_code != exchange_code or leg.account_ref != account_ref:
+                continue
+            user_id = self._leg_owners[leg_id]
+            record = self._actions.get((user_id, leg.request_id))
+            if record is None or record.kind is not RequestType.OPEN:
+                continue
+            spec = self._specs.get(leg_id)
+            if not isinstance(spec, OrderSpec):
+                continue
+            found.append(
+                InflightOpenLeg(
+                    user_id=user_id,
+                    leg=_copy_leg(leg),
+                    spec=_copy_spec(spec),  # type: ignore[arg-type]
+                )
+            )
         found.sort(key=lambda item: item.leg.leg_id)
         return found
 

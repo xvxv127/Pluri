@@ -2,6 +2,7 @@ import pytest
 from tests.engine.helpers import (
     LEG_ID,
     REQUEST_ID,
+    cancel_spec,
     default_spec,
     pending_leg,
     specs_for_action,
@@ -70,3 +71,22 @@ async def test_snapshot_restore_keeps_committed_sending_leg(
     with pytest.raises(NotFound):
         await restarted.get_action("other", REQUEST_ID)
     assert await restarted.get_order_spec(USER, LEG_ID) == default_spec()
+
+
+async def test_inflight_skips_a_non_order_spec(repo: InMemoryEngineRepository) -> None:
+    action = Action(request_id=REQUEST_ID, legs=(pending_leg(),))
+    await repo.create_action(
+        USER,
+        action,
+        RequestType.OPEN,
+        FINGERPRINT,
+        NOW,
+        specs_for_action(action),
+    )
+    await repo.apply_event(
+        LEG_ID,
+        AttemptStarted(sequence=1, attempt_no=1, not_before_lookup_ms=50, claim_id="claim1"),
+        NOW,
+    )
+    repo._specs[LEG_ID] = cancel_spec()
+    assert await repo.list_inflight_open_legs("hyperliquid", "acct-1") == []

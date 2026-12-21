@@ -426,6 +426,9 @@ async def _call_public_method(repo: PostgresEngineRepository, method: str) -> No
     if method == "list_open_attempts_for_recovery":
         await repo.list_open_attempts_for_recovery()
         return
+    if method == "list_inflight_open_legs":
+        await repo.list_inflight_open_legs("hyperliquid", "acct-1")
+        return
     await repo.list_open_legs_for_tracking()
 
 
@@ -449,6 +452,7 @@ async def _call_public_method(repo: PostgresEngineRepository, method: str) -> No
         "get_order_specs",
         "list_open_attempts_for_recovery",
         "list_open_legs_for_tracking",
+        "list_inflight_open_legs",
     ],
 )
 async def test_postgres_connect_failure_raises_storage_busy(exc: str, method: str) -> None:
