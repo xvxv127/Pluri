@@ -1,5 +1,10 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
+import {
+  decideGate,
+  isMfaPath,
+  isProtectedPath,
+} from "@/lib/auth/mfa-gate";
 import { safeRedirectPath } from "@/lib/auth/safe-redirect";
 
 export async function updateSession(request: NextRequest) {
@@ -44,17 +49,44 @@ export async function updateSession(request: NextRequest) {
   const { data } = await supabase.auth.getClaims();
   const signedIn = Boolean(data?.claims);
   const { pathname } = request.nextUrl;
+  const requiresSignIn = isProtectedPath(pathname) || isMfaPath(pathname);
 
   if (signedIn && (pathname === "/login" || pathname === "/signup")) {
     return redirectWithSession(request, supabaseResponse, "/dashboard");
   }
 
-  if (!signedIn && isProtectedPath(pathname)) {
+  if (!signedIn && requiresSignIn) {
     const url = request.nextUrl.clone();
     url.pathname = "/login";
     url.search = "";
     url.searchParams.set("next", safeRedirectPath(pathname));
     return finishRedirect(supabaseResponse, url);
+  }
+
+  if (signedIn && requiresSignIn) {
+    const { data: aalData, error: aalError } =
+      await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+    const currentLevel = aalError ? null : (aalData?.currentLevel ?? null);
+    const nextLevel = aalError ? null : (aalData?.nextLevel ?? null);
+    const decision = decideGate({
+      signedIn,
+      pathname,
+      currentLevel,
+      nextLevel,
+    });
+
+    if (decision.action === "redirect") {
+      const url = request.nextUrl.clone();
+      url.pathname = decision.to;
+      url.search = "";
+      if (decision.to === "/mfa/enroll" || decision.to === "/mfa/verify") {
+        url.searchParams.set(
+          "next",
+          mfaNextPath(request, pathname),
+        );
+      }
+      return finishRedirect(supabaseResponse, url);
+    }
   }
 
   // IMPORTANT: You *must* return the supabaseResponse object as it is. If you're
@@ -73,23 +105,15 @@ export async function updateSession(request: NextRequest) {
   return supabaseResponse;
 }
 
-const PROTECTED_PREFIXES = [
-  "/dashboard",
-  "/terminal",
-  "/positions",
-  "/orders",
-  "/analytics",
-  "/accounts",
-  "/settings",
-];
-
-function isProtectedPath(pathname: string): boolean {
-  return (
-    pathname === "/reset-password" ||
-    PROTECTED_PREFIXES.some(
-      (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
-    )
-  );
+function mfaNextPath(request: NextRequest, pathname: string): string {
+  const existing = request.nextUrl.searchParams.get("next");
+  if (existing) {
+    return safeRedirectPath(existing);
+  }
+  if (isProtectedPath(pathname)) {
+    return safeRedirectPath(pathname);
+  }
+  return safeRedirectPath("/dashboard");
 }
 
 function redirectWithSession(
