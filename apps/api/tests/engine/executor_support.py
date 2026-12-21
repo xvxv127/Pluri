@@ -27,6 +27,7 @@ from pluri_api.engine.enums import LegStatus
 from pluri_api.engine.executor import Executor, ExecutorConfig
 from pluri_api.engine.models import Action, EngineEvent, Leg
 from pluri_api.engine.pause import PauseGate
+from pluri_api.engine.presend import PreSendResult
 from pluri_api.engine.repository import EngineRepository, StorageBusy
 from pluri_api.engine.specs import (
     CancelAllSpec,
@@ -43,6 +44,23 @@ NOW = 1_000_000
 FINGERPRINT = "fp-exec"
 PRICE = Decimal("12.5")
 QUANTITY = Decimal("1")
+
+
+class AllowAllOpenChecker:
+    """TEST ONLY. Lets existing executor tests keep sending OPEN orders."""
+
+    def __repr__(self) -> str:
+        return "AllowAllOpenChecker()"
+
+    async def check(
+        self,
+        leg: object,
+        spec: object,
+        session: object,
+        adapter: object,
+    ) -> PreSendResult:
+        del leg, spec, session, adapter
+        return PreSendResult(ok=True, reason_code="")
 
 
 class CrashNow(BaseException):
@@ -372,6 +390,7 @@ def make_executor(
     cancel_all_checker: object | None = None,
     leverage_checker: object | None = None,
     pause_gate: PauseGate | None = None,
+    open_checker: object | None = None,
 ) -> Executor:
     return Executor(
         repo,
@@ -384,4 +403,5 @@ def make_executor(
         cancel_all_checker,  # type: ignore[arg-type]
         leverage_checker,  # type: ignore[arg-type]
         pause_gate=pause_gate or AllowAllGate(),
+        open_checker=open_checker or AllowAllOpenChecker(),  # type: ignore[arg-type]
     )

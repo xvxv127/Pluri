@@ -5,6 +5,7 @@ Reason codes only. Prices, sizes, and ids are never logged.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,9 +15,10 @@ from typing import Protocol
 from pluri_api.domain.enums import OrderType
 from pluri_api.domain.models import Instrument, Position
 from pluri_api.domain.money import actual_notional
-from pluri_api.engine.presend import CHECK_FAILED
+from pluri_api.engine.models import Leg
+from pluri_api.engine.presend import CHECK_FAILED, READ_TIMEOUT_S, PreSendResult
 from pluri_api.engine.resend import PreflightResult
-from pluri_api.engine.specs import OrderSpec
+from pluri_api.engine.specs import LegSpec, OrderSpec
 from pluri_api.exchanges.session import AdapterSession
 
 PRICE_UNAVAILABLE = "PRICE_UNAVAILABLE"
@@ -139,6 +141,39 @@ class GuardrailPreflightChecker:
                 item.size, reference, item.instrument.contract_multiplier
             )
         return total
+
+
+class GuardrailPreSendChecker:
+    """Adapt the OPEN guardrail checker to the executor pre-send protocol."""
+
+    def __init__(
+        self,
+        checker: GuardrailPreflightChecker,
+        read_timeout_s: float = READ_TIMEOUT_S,
+    ) -> None:
+        self._checker = checker
+        self._read_timeout_s = read_timeout_s
+
+    async def check(
+        self,
+        leg: Leg,
+        spec: LegSpec,
+        session: AdapterSession,
+        adapter: object,
+    ) -> PreSendResult:
+        del leg, adapter
+        if not isinstance(spec, OrderSpec):
+            return PreSendResult(ok=False, reason_code=CHECK_FAILED)
+        try:
+            result = await asyncio.wait_for(
+                self._checker.check(spec, session),
+                timeout=self._read_timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return PreSendResult(ok=False, reason_code=CHECK_FAILED)
+        return PreSendResult(ok=result.ok, reason_code=result.reason_code)
 
 
 def _positive(value: Decimal | None) -> bool:

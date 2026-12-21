@@ -345,6 +345,7 @@ class Executor:
         leverage_checker: PreSendChecker | None = None,
         *,
         pause_gate: PauseGate,
+        open_checker: PreSendChecker,
     ) -> None:
         self._repo = repo
         self._provider = provider
@@ -356,6 +357,7 @@ class Executor:
         self._cancel_all_checker = cancel_all_checker
         self._leverage_checker = leverage_checker
         self._pause_gate = pause_gate
+        self._open_checker = open_checker
         if self._config.pause_check_timeout_s <= 0:
             raise ValueError("pause_check_timeout_s must be positive")
 
@@ -524,6 +526,17 @@ class Executor:
         try:
             if not _session_matches_leg(session, leg):
                 return LegReport(leg=leg, result=ResultCode.PROVIDER_UNAVAILABLE)
+            if intent.reduce_only:
+                return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
+            try:
+                spec = OrderSpec.from_intent(intent)
+            except Exception:
+                return LegReport(leg=leg, result=ResultCode.INTENT_MISMATCH)
+            checked = await self._run_presend(
+                user_id, leg, spec, adapter, session, checker=self._open_checker
+            )
+            if checked is not None:
+                return checked
             return await self._claim_and_send(user_id, leg, intent, adapter, session)
         finally:
             try:
