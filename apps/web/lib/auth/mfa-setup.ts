@@ -8,11 +8,42 @@ export type TotpEnrollment = {
   secret: string;
 };
 
+export type VerifiedTotpChoice = {
+  id: string;
+  label: string;
+};
+
+type ListedTotpFactor = {
+  id: string;
+  friendly_name?: string;
+};
+
 /** Count verified authenticator-app factors from listFactors(). */
 export function countVerifiedTotpFactors(listed: {
   totp: ReadonlyArray<unknown>;
 }): number {
   return listed.totp.length;
+}
+
+/**
+ * Labels for verified TOTP factors from listFactors().totp, in reply order.
+ * Labels never include the factor id.
+ */
+export function verifiedTotpChoices(listed: {
+  totp: ReadonlyArray<ListedTotpFactor>;
+}): VerifiedTotpChoice[] {
+  let unnamedIndex = 0;
+  return listed.totp.map((factor) => {
+    const name = factor.friendly_name;
+    if (name === "authenticator") {
+      return { id: factor.id, label: "Authenticator app" };
+    }
+    if (name === "backup") {
+      return { id: factor.id, label: "Backup authenticator" };
+    }
+    unnamedIndex += 1;
+    return { id: factor.id, label: `Authenticator ${unnamedIndex}` };
+  });
 }
 
 /**

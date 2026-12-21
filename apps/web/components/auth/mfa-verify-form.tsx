@@ -12,18 +12,44 @@ import {
   mfaVerifyErrorMessage,
 } from "@/lib/auth/messages";
 import { normalizeTotpCode, validateTotpCode } from "@/lib/auth/mfa-code";
+import type { VerifiedTotpChoice } from "@/lib/auth/mfa-setup";
 import { safeRedirectPath } from "@/lib/auth/safe-redirect";
 import { createClient } from "@/lib/supabase/client";
 
-export function MfaVerifyForm({ factorId }: { factorId: string }) {
+export function MfaVerifyForm({
+  choices,
+}: {
+  choices: VerifiedTotpChoice[];
+}) {
   const router = useRouter();
+  const [selectedIndex, setSelectedIndex] = useState(0);
   const [code, setCode] = useState("");
   const [codeError, setCodeError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
+  const selected = choices[selectedIndex] ?? choices[0];
+  const otherIndex =
+    choices.length > 1 ? (selectedIndex + 1) % choices.length : null;
+  const otherLabel =
+    otherIndex === null ? null : choices[otherIndex]?.label ?? null;
+
+  function switchAuthenticator() {
+    if (otherIndex === null) {
+      return;
+    }
+    setSelectedIndex(otherIndex);
+    setCode("");
+    setCodeError(null);
+    setFormError(null);
+  }
+
   async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!selected) {
+      return;
+    }
+
     const nextCodeError = validateTotpCode(code);
     setCodeError(nextCodeError);
     setFormError(null);
@@ -34,6 +60,7 @@ export function MfaVerifyForm({ factorId }: { factorId: string }) {
     setPending(true);
     const supabase = createClient();
     const normalized = normalizeTotpCode(code);
+    const factorId = selected.id;
 
     const { data: challenge, error: challengeError } =
       await supabase.auth.mfa.challenge({ factorId });
@@ -83,6 +110,15 @@ export function MfaVerifyForm({ factorId }: { factorId: string }) {
             <p className="text-[12px] text-short">{codeError}</p>
           ) : null}
         </div>
+        {otherLabel ? (
+          <button
+            type="button"
+            className="self-start text-[13px] text-accent"
+            onClick={switchAuthenticator}
+          >
+            Use {otherLabel} instead
+          </button>
+        ) : null}
         {formError ? (
           <p className="text-[13px] text-short">{formError}</p>
         ) : null}

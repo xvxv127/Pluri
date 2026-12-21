@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { AuthShell } from "@/components/auth/auth-shell";
 import { MfaVerifyForm } from "@/components/auth/mfa-verify-form";
+import { verifiedTotpChoices } from "@/lib/auth/mfa-setup";
 import { createClient } from "@/lib/supabase/server";
 
 export default function MfaVerifyPage() {
@@ -21,10 +22,10 @@ export default function MfaVerifyPage() {
 async function MfaVerifyContent() {
   const supabase = await createClient();
   const { data, error } = await supabase.auth.mfa.listFactors();
-  const factor = !error ? data?.totp[0] : undefined;
-  if (!factor) {
+  const choices = !error && data ? verifiedTotpChoices(data) : [];
+  if (choices.length === 0) {
     redirect("/mfa/enroll");
   }
 
-  return <MfaVerifyForm factorId={factor.id} />;
+  return <MfaVerifyForm choices={choices} />;
 }

@@ -44,7 +44,7 @@ cannot redirect into itself.
 | Path | Role |
 | --- | --- |
 | `/mfa/enroll` | First authenticator (`friendlyName` `authenticator`) |
-| `/mfa/verify` | Login second step against the first verified TOTP factor |
+| `/mfa/verify` | Login second step; user can switch between verified authenticators (that is how the backup is used) |
 | `/mfa/backup` | Required second authenticator (`friendlyName` `backup`) |
 
 Flow:
@@ -107,3 +107,6 @@ Do not invent a self-serve bypass in the product.
   live API returns before shipping.
 - `listFactors().totp` is typed as verified TOTP factors only; confirm
   that matches the live reply used for the second-factor count.
+- The enroll / backup setup page creates a fresh factor on every render,
+  so a double render could invalidate the first QR code. The owner must
+  try the flow by hand.
