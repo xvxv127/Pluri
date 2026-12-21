@@ -9,6 +9,16 @@ export type DecideGateInput = {
   nextLevel: string | null;
 };
 
+export type AppLayoutGateDecision =
+  | { action: "allow" }
+  | { action: "redirect"; to: "/mfa/enroll" | "/mfa/verify" | "/mfa/backup" };
+
+export type DecideAppLayoutGateInput = {
+  currentLevel: string | null;
+  nextLevel: string | null;
+  verifiedFactorCount: number;
+};
+
 const MFA_ENROLL = "/mfa/enroll";
 const MFA_VERIFY = "/mfa/verify";
 
@@ -109,6 +119,29 @@ export function decideGate(input: DecideGateInput): GateDecision {
 
   if (onProtected) {
     return protectedPathDecision(currentLevel, nextLevel);
+  }
+
+  return { action: "allow" };
+}
+
+/**
+ * Second lock for the signed-in (app) layout: aal2 plus two verified
+ * TOTP factors. Redirect targets stay outside the (app) route group.
+ */
+export function decideAppLayoutGate(
+  input: DecideAppLayoutGateInput,
+): AppLayoutGateDecision {
+  const { currentLevel, nextLevel, verifiedFactorCount } = input;
+
+  if (currentLevel !== "aal2") {
+    if (nextLevel === "aal1") {
+      return { action: "redirect", to: MFA_ENROLL };
+    }
+    return { action: "redirect", to: MFA_VERIFY };
+  }
+
+  if (verifiedFactorCount < 2) {
+    return { action: "redirect", to: "/mfa/backup" };
   }
 
   return { action: "allow" };

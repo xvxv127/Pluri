@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  decideAppLayoutGate,
   decideGate,
   isMfaPath,
   isProtectedPath,
@@ -258,6 +259,87 @@ describe("path helpers", () => {
     expect(isMfaPath("/mfa")).toBe(true);
     expect(isMfaPath("/mfa/enroll")).toBe(true);
     expect(isMfaPath("/dashboard")).toBe(false);
+  });
+});
+
+describe("decideAppLayoutGate", () => {
+  const levels = ["aal1", "aal2", null, "garbage"] as const;
+  const counts = [0, 1, 2, 3] as const;
+  const appPaths = [
+    "/dashboard",
+    "/terminal",
+    "/positions",
+    "/orders",
+    "/analytics",
+    "/accounts",
+    "/settings",
+    "/reset-password",
+  ];
+
+  it("allows only aal2 with two or more verified factors", () => {
+    for (const currentLevel of levels) {
+      for (const nextLevel of levels) {
+        for (const verifiedFactorCount of counts) {
+          const decision = decideAppLayoutGate({
+            currentLevel,
+            nextLevel,
+            verifiedFactorCount,
+          });
+
+          const shouldAllow =
+            currentLevel === "aal2" && verifiedFactorCount >= 2;
+
+          if (shouldAllow) {
+            expect(decision).toEqual({ action: "allow" });
+          } else {
+            expect(decision.action).toBe("redirect");
+            if (decision.action === "redirect") {
+              expect(verifiedFactorCount < 2 || currentLevel !== "aal2").toBe(
+                true,
+              );
+              expect(appPaths.some((path) => decision.to === path)).toBe(
+                false,
+              );
+              expect(decision.to.startsWith("/mfa/")).toBe(true);
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it("sends aal1 without a factor to enroll and other incomplete sessions to verify", () => {
+    expect(
+      decideAppLayoutGate({
+        currentLevel: "aal1",
+        nextLevel: "aal1",
+        verifiedFactorCount: 0,
+      }),
+    ).toEqual({ action: "redirect", to: "/mfa/enroll" });
+
+    expect(
+      decideAppLayoutGate({
+        currentLevel: "aal1",
+        nextLevel: "aal2",
+        verifiedFactorCount: 1,
+      }),
+    ).toEqual({ action: "redirect", to: "/mfa/verify" });
+
+    expect(
+      decideAppLayoutGate({
+        currentLevel: null,
+        nextLevel: null,
+        verifiedFactorCount: 0,
+      }),
+    ).toEqual({ action: "redirect", to: "/mfa/verify" });
+
+    expect(
+      decideAppLayoutGate({
+        currentLevel: "aal2",
+        nextLevel: "aal2",
+        verifiedFactorCount: 1,
+      }),
+    ).toEqual({ action: "redirect", to: "/mfa/backup" });
   });
 });
 
