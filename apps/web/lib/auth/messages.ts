@@ -11,6 +11,9 @@ const WRONG_CREDENTIALS = "Email or password is incorrect.";
 const EMAIL_NOT_CONFIRMED =
   "Confirm your email before signing in. Check your inbox.";
 const GENERIC = "Something went wrong. Try again.";
+const MFA_INVALID_CODE =
+  "That code did not work. Check the code and try again.";
+const MFA_GENERIC = "Something went wrong. Try again.";
 
 export function isRateLimited(error: AuthFailure): boolean {
   return error.status === 429 || (error.code ?? "").includes("rate_limit");
@@ -49,4 +52,14 @@ export function resetErrorMessage(error: AuthFailure): string | "sent" {
   return GENERIC;
 }
 
-export { CHECK_EMAIL, RESET_SENT };
+/** Never echo server error text for MFA failures. */
+export function mfaVerifyErrorMessage(): string {
+  return MFA_INVALID_CODE;
+}
+
+/** Never echo server error text for MFA failures. */
+export function mfaGenericErrorMessage(): string {
+  return MFA_GENERIC;
+}
+
+export { CHECK_EMAIL, RESET_SENT, MFA_INVALID_CODE, MFA_GENERIC };
