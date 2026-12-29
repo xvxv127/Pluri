@@ -1,6 +1,7 @@
 type AuthFailure = {
   code?: string;
   status?: number;
+  name?: string;
 };
 
 const CHECK_EMAIL = "Check your email to confirm your account.";
@@ -14,12 +15,22 @@ const GENERIC = "Something went wrong. Try again.";
 const MFA_INVALID_CODE =
   "That code did not work. Check the code and try again.";
 const MFA_GENERIC = "Something went wrong. Try again.";
+const CONNECTION =
+  "We could not reach the sign-in service. Check your connection and try again.";
 
 export function isRateLimited(error: AuthFailure): boolean {
   return error.status === 429 || (error.code ?? "").includes("rate_limit");
 }
 
+/** True only for a missing reply (status 0) or AuthRetryableFetchError. */
+export function isConnectionFailure(error: AuthFailure): boolean {
+  return error.status === 0 || error.name === "AuthRetryableFetchError";
+}
+
 export function loginErrorMessage(error: AuthFailure): string {
+  if (isConnectionFailure(error)) {
+    return CONNECTION;
+  }
   if (isRateLimited(error)) {
     return RATE_LIMIT;
   }
@@ -30,6 +41,9 @@ export function loginErrorMessage(error: AuthFailure): string {
 }
 
 export function signupErrorMessage(error: AuthFailure): string | "check-email" {
+  if (isConnectionFailure(error)) {
+    return CONNECTION;
+  }
   if (
     error.code === "email_exists" ||
     error.code === "user_already_exists"
@@ -43,6 +57,9 @@ export function signupErrorMessage(error: AuthFailure): string | "check-email" {
 }
 
 export function resetErrorMessage(error: AuthFailure): string | "sent" {
+  if (isConnectionFailure(error)) {
+    return CONNECTION;
+  }
   if (isRateLimited(error)) {
     return RATE_LIMIT;
   }
@@ -62,4 +79,21 @@ export function mfaGenericErrorMessage(): string {
   return MFA_GENERIC;
 }
 
-export { CHECK_EMAIL, RESET_SENT, MFA_INVALID_CODE, MFA_GENERIC };
+/** Connection failures use the shared message; otherwise keep the fallback. */
+export function mfaConnectionAwareMessage(
+  error: AuthFailure | null | undefined,
+  fallback: string,
+): string {
+  if (error && isConnectionFailure(error)) {
+    return CONNECTION;
+  }
+  return fallback;
+}
+
+export {
+  CHECK_EMAIL,
+  RESET_SENT,
+  MFA_INVALID_CODE,
+  MFA_GENERIC,
+  CONNECTION,
+};

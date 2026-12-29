@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
+  mfaConnectionAwareMessage,
   mfaGenericErrorMessage,
   mfaVerifyErrorMessage,
 } from "@/lib/auth/messages";
@@ -48,7 +49,9 @@ export function MfaEnrollForm({
     const { data: challenge, error: challengeError } =
       await supabase.auth.mfa.challenge({ factorId });
     if (challengeError || !challenge) {
-      setFormError(mfaGenericErrorMessage());
+      setFormError(
+        mfaConnectionAwareMessage(challengeError, mfaGenericErrorMessage()),
+      );
       setPending(false);
       return;
     }
@@ -59,7 +62,9 @@ export function MfaEnrollForm({
       code: normalized,
     });
     if (verifyError) {
-      setFormError(mfaVerifyErrorMessage());
+      setFormError(
+        mfaConnectionAwareMessage(verifyError, mfaVerifyErrorMessage()),
+      );
       setCode("");
       setPending(false);
       return;
@@ -80,6 +85,15 @@ export function MfaEnrollForm({
         {note ? (
           <p className="text-[13px] text-muted-foreground">{note}</p>
         ) : null}
+        <p className="text-[13px] text-muted-foreground">
+          Scan this code with your authenticator app, then type the 6-digit
+          code below. Do not reload or leave this page: reloading creates a
+          new code and the one you scanned stops working.
+        </p>
+        <p className="text-[12px] text-muted-foreground">
+          Name the entry so you can tell the two apart (for example Pluri
+          main and Pluri backup).
+        </p>
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
           src={qrCode}
