@@ -74,6 +74,9 @@ class JwkSet:
     def get(self, kid: str) -> PublicKey | None:
         return self._keys.get(kid)
 
+    def is_empty(self) -> bool:
+        return len(self._keys) == 0
+
 
 def _parse_jwk(item: object) -> PublicKey:
     if not isinstance(item, dict):

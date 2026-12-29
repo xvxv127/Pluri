@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import threading
 
 import httpx
 import pytest
@@ -270,3 +271,108 @@ def test_session_route_status_codes() -> None:
     blob = missing.text + aal1.text + aal2.text
     assert "user-one" not in blob
     assert "@" not in blob
+
+
+def test_two_threads_share_one_download() -> None:
+    ec_key = _Ec()
+    state = _JwksState({"keys": [ec_key.jwk]})
+    started = threading.Barrier(2)
+    release = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        state.calls += 1
+        release.wait(timeout=2)
+        return httpx.Response(200, json=state.body)
+
+    source = JwksSource(
+        _JWKS_URL,
+        clock=_Clock(),
+        transport=httpx.MockTransport(handler),
+    )
+    results: list[object] = []
+
+    def worker() -> None:
+        started.wait(timeout=2)
+        results.append(source.keys_for("ec-1"))
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    release.set()
+    for thread in threads:
+        thread.join(timeout=3)
+    assert state.calls == 1
+    assert len(results) == 2
+    assert results[0] is results[1]
+    assert results[0].get("ec-1") is not None  # type: ignore[union-attr]
+
+
+def test_failed_download_backs_off_for_30_seconds() -> None:
+    ec_key = _Ec()
+    state = _JwksState({"keys": [ec_key.jwk]})
+    clock = _Clock()
+    source = JwksSource(_JWKS_URL, clock=clock, transport=state.transport())
+    source.keys_for("ec-1")
+    assert state.calls == 1
+    state.status = 500
+    clock.now_s += 700
+    kept = source.keys_for("ec-1")
+    assert kept.get("ec-1") is not None
+    assert state.calls == 2
+    for _ in range(10):
+        clock.now_s += 2
+        again = source.keys_for("ec-1")
+        assert again.get("ec-1") is not None
+    assert state.calls == 2
+    clock.now_s += 10
+    source.keys_for("ec-1")
+    assert state.calls == 3
+
+
+def test_hour_of_failed_downloads_fails_closed() -> None:
+    ec_key = _Ec()
+    state = _JwksState({"keys": [ec_key.jwk]})
+    clock = _Clock()
+    source = JwksSource(_JWKS_URL, clock=clock, transport=state.transport())
+    source.keys_for("ec-1")
+    state.status = 500
+    clock.now_s += 3600
+    with pytest.raises(RuntimeError, match="jwks unavailable"):
+        source.keys_for("ec-1")
+
+
+def test_empty_key_list_keeps_previous_keys() -> None:
+    ec_key = _Ec()
+    state = _JwksState({"keys": [ec_key.jwk]})
+    clock = _Clock()
+    source = JwksSource(_JWKS_URL, clock=clock, transport=state.transport())
+    source.keys_for("ec-1")
+    state.body = {"keys": []}
+    clock.now_s += 700
+    kept = source.keys_for("ec-1")
+    assert kept.get("ec-1") is not None
+
+
+def test_empty_key_list_with_no_cache_raises() -> None:
+    state = _JwksState({"keys": []})
+    source = JwksSource(_JWKS_URL, clock=_Clock(), transport=state.transport())
+    with pytest.raises(RuntimeError, match="jwks unavailable"):
+        source.keys_for("ec-1")
+
+
+def test_success_after_failure_works_again() -> None:
+    ec_key = _Ec()
+    state = _JwksState({"keys": [ec_key.jwk]})
+    clock = _Clock()
+    source = JwksSource(_JWKS_URL, clock=clock, transport=state.transport())
+    source.keys_for("ec-1")
+    state.status = 500
+    clock.now_s += 700
+    source.keys_for("ec-1")
+    state.status = 200
+    clock.now_s += 30
+    restored = source.keys_for("ec-1")
+    assert restored.get("ec-1") is not None
+    assert state.calls == 3
+
