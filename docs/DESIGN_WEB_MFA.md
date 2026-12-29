@@ -1,4 +1,4 @@
-# Web MFA (A1-b1 / A1-b2 / A1-b3 / A1-b4)
+# Web MFA (A1-b1 / A1-b2 / A1-b3 / A1-b4 / A1-c)
 
 Required authenticator-app second factor for signed-in access to the
 terminal. Two verified TOTP factors are required before the (app) shell
@@ -45,7 +45,7 @@ cannot redirect into itself.
 | --- | --- |
 | `/mfa/enroll` | First authenticator (`friendlyName` `authenticator`) |
 | `/mfa/verify` | Login second step; user can switch between verified authenticators (that is how the backup is used) |
-| `/mfa/backup` | Required second authenticator (`friendlyName` `backup`) |
+| `/mfa/backup` | Required second or replacement authenticator (friendly name chosen so it does not collide) |
 
 Flow:
 
@@ -126,10 +126,41 @@ A missing or unexpected assurance level must never open the terminal.
 Redirecting to verify (or staying on verify when levels are unknown)
 keeps the session away from trading UI until MFA state is clear.
 
+## Security settings (A1-c)
+
+`/settings/security` lists verified authenticators with labels only
+(no factor ids). The last remaining authenticator cannot be removed.
+The UI disables Remove in that case, and the server action refuses it
+as well. The UI is not enough: a client-supplied factor id is never
+trusted.
+
+Removal is a server action. Each check fails closed:
+
+1. Factor id must be a string of 1 to 64 characters.
+2. Session must be `aal2` (`getAuthenticatorAssuranceLevel`).
+3. The access-token `amr` claim must contain a fresh TOTP timestamp
+   (at most 5 minutes old, TOTP method only). Password and other
+   methods never count.
+4. The id must belong to this user's factor list. An unknown id is
+   `not_found` and `unenroll` is never called.
+5. A verified TOTP can be removed only when at least two verified
+   TOTP factors exist.
+6. Only then `unenroll` runs.
+
+The client asks for a code from a **different** authenticator, then
+calls the action. Success navigates to `/mfa/backup` so a replacement
+can be added.
+
+## Replacement naming
+
+`/mfa/backup` no longer always enrolls as `backup`. After a lost
+`authenticator` is removed, `backup` is often still taken. The page
+lists existing friendly names and enrolls with `nextFriendlyName`:
+`authenticator`, else `backup`, else `extra-2`, `extra-3`, and so on.
+
 ## Not built yet
 
-- A security settings page to remove a lost authenticator and add a
-  replacement.
+- Adding a third authenticator without first removing one.
 - A way to deal with a user who has lost both authenticators. Before
   real customers, write an operator procedure: a manual identity check,
   then an admin unenroll / reset path. Do not invent a self-serve
@@ -151,3 +182,12 @@ keeps the session away from trading UI until MFA state is clear.
 - The enroll / backup setup page still creates a fresh factor on every
   render; a double render can still invalidate the first QR even with
   the one enroll retry.
+- Installed `@supabase/auth-js` 2.120.0 types `amr` as either
+  `string[]` or `{ method, timestamp }[]`. Known method names include
+  both `totp` and `mfa/totp`. This task counts only method exactly
+  `totp` with an integer timestamp. Confirm on a live project which
+  method string a successful TOTP verify writes, and that verify adds
+  a new `amr` entry.
+- Whether the Supabase dashboard can send security notification emails
+  when an authenticator is added or removed (Authentication > Emails).
+  The owner will check and switch it on. No code for this.

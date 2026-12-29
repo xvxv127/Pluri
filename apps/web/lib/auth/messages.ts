@@ -17,6 +17,8 @@ const MFA_INVALID_CODE =
 const MFA_GENERIC = "Something went wrong. Try again.";
 const CONNECTION =
   "We could not reach the sign-in service. Check your connection and try again.";
+const SECURITY_STALE = "Enter a fresh code and try again.";
+const SECURITY_REMOVE_FAILED = "Something went wrong. Try again.";
 
 export function isRateLimited(error: AuthFailure): boolean {
   return error.status === 429 || (error.code ?? "").includes("rate_limit");
@@ -79,6 +81,14 @@ export function mfaGenericErrorMessage(): string {
   return MFA_GENERIC;
 }
 
+export function securityStaleMessage(): string {
+  return SECURITY_STALE;
+}
+
+export function securityRemoveFailedMessage(): string {
+  return SECURITY_REMOVE_FAILED;
+}
+
 /** Connection failures use the shared message; otherwise keep the fallback. */
 export function mfaConnectionAwareMessage(
   error: AuthFailure | null | undefined,
@@ -96,4 +106,6 @@ export {
   MFA_INVALID_CODE,
   MFA_GENERIC,
   CONNECTION,
+  SECURITY_STALE,
+  SECURITY_REMOVE_FAILED,
 };

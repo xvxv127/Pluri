@@ -1,5 +1,7 @@
 import { Suspense } from "react";
+import Link from "next/link";
 import { PageFrame } from "@/components/shell/page-frame";
+import { buttonVariants } from "@/components/ui/button";
 import { getUserEmail } from "@/lib/auth/user-email";
 
 export default function SettingsPage() {
@@ -8,6 +10,12 @@ export default function SettingsPage() {
       <Suspense fallback={<p className="font-mono text-foreground">—</p>}>
         <AccountEmail />
       </Suspense>
+      <Link
+        href="/settings/security"
+        className={buttonVariants({ variant: "secondary" })}
+      >
+        Security
+      </Link>
     </PageFrame>
   );
 }
