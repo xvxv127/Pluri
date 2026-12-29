@@ -44,6 +44,22 @@ describe("verifiedTotpChoices", () => {
     ]);
   });
 
+  it("labels extra-N and other names by position", () => {
+    expect(
+      verifiedTotpChoices({
+        totp: [
+          { id: "factor-a", friendly_name: "backup" },
+          { id: "factor-b", friendly_name: "extra-2" },
+          { id: "factor-c", friendly_name: "authenticator" },
+        ],
+      }),
+    ).toEqual([
+      { id: "factor-a", label: "Backup authenticator" },
+      { id: "factor-b", label: "Authenticator 1" },
+      { id: "factor-c", label: "Authenticator app" },
+    ]);
+  });
+
   it("never puts a factor id in a label", () => {
     const factors = [
       { id: "secret-factor-uuid-1", friendly_name: "authenticator" },

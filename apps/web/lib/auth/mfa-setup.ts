@@ -34,6 +34,8 @@ export function countVerifiedTotpFactors(listed: {
 
 /**
  * Labels for verified TOTP factors from listFactors().totp, in reply order.
+ * "authenticator" and "backup" keep fixed labels. extra-N and any other
+ * name become "Authenticator N" by position among those other names.
  * Labels never include the factor id.
  */
 export function verifiedTotpChoices(listed: {

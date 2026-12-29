@@ -9,6 +9,7 @@ import {
   countVerifiedTotpFactors,
   prepareTotpEnrollment,
 } from "@/lib/auth/mfa-setup";
+import { nextFriendlyName } from "@/lib/auth/security-rules";
 import { safeRedirectPath } from "@/lib/auth/safe-redirect";
 import { createClient } from "@/lib/supabase/server";
 
@@ -43,7 +44,11 @@ async function MfaBackupContent({
     redirect(safeRedirectPath(params.next));
   }
 
-  const enrollment = await prepareTotpEnrollment(supabase, "backup");
+  const names = (listed?.all ?? []).map((factor) => factor.friendly_name);
+  const enrollment = await prepareTotpEnrollment(
+    supabase,
+    nextFriendlyName(names),
+  );
   if (!enrollment) {
     return <MfaSetupError title="Backup authenticator" />;
   }
