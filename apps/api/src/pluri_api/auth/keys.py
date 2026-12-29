@@ -47,6 +47,30 @@ class JwkSet:
             found[parsed.kid] = parsed
         return cls(found)
 
+    @classmethod
+    def from_json_for_cache(cls, obj: object) -> JwkSet:
+        """Keep only ES256 and RS256 public keys. Skip anything else."""
+        if not isinstance(obj, dict):
+            raise ValueError(_INVALID)
+        raw_keys = obj.get("keys")
+        if not isinstance(raw_keys, list) or len(raw_keys) > _MAX_KEYS:
+            raise ValueError(_INVALID)
+        found: dict[str, PublicKey] = {}
+        for item in raw_keys:
+            if not isinstance(item, dict):
+                continue
+            alg = item.get("alg")
+            if alg not in {"ES256", "RS256"}:
+                continue
+            try:
+                parsed = _parse_jwk(item)
+            except ValueError:
+                continue
+            if parsed.kid in found:
+                continue
+            found[parsed.kid] = parsed
+        return cls(found)
+
     def get(self, kid: str) -> PublicKey | None:
         return self._keys.get(kid)
 

@@ -1,9 +1,15 @@
 import logging
+import time
+from collections.abc import Callable
 
+import httpx
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from pluri_api.auth.guards import build_auth_dependencies, install_auth_handlers
+from pluri_api.auth.jwks import JwksSource
+from pluri_api.auth.settings import require_https_auth_settings
 from pluri_api.config import Settings
 from pluri_api.request_context import (
     REQUEST_ID_HEADER,
@@ -11,6 +17,9 @@ from pluri_api.request_context import (
     resolve_request_id,
 )
 from pluri_api.routers.health import health_router
+from pluri_api.routers.session import session_router
+
+_AUDIENCE = "authenticated"
 
 
 def configure_logging() -> None:
@@ -18,9 +27,30 @@ def configure_logging() -> None:
     logging.getLogger("pluri_api.request").setLevel(logging.INFO)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    jwks_transport: httpx.BaseTransport | None = None,
+    clock: Callable[[], int] | None = None,
+) -> FastAPI:
     configure_logging()
     settings = settings or Settings()
+    require_https_auth_settings(
+        settings.pluri_supabase_issuer,
+        settings.pluri_supabase_jwks_url,
+    )
+    now = clock or (lambda: int(time.time()))
+    keys = JwksSource(
+        settings.pluri_supabase_jwks_url,
+        clock=now,
+        transport=jwks_transport,
+    )
+    deps = build_auth_dependencies(
+        keys.keys_for,
+        settings.pluri_supabase_issuer,
+        _AUDIENCE,
+        now,
+    )
     app = FastAPI(title="Pluri API", version=settings.app_version, debug=False)
     app.add_middleware(RequestContextMiddleware)
     app.add_middleware(
@@ -28,8 +58,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=settings.allowed_origins,
         allow_credentials=False,
         allow_methods=["GET", "OPTIONS"],
-        allow_headers=["Accept", "Content-Type", "X-Request-ID"],
+        allow_headers=["Accept", "Authorization", "Content-Type", "X-Request-ID"],
     )
+
+    install_auth_handlers(app)
 
     @app.exception_handler(Exception)
     async def unhandled_exception(request: Request, _exc: Exception) -> JSONResponse:
@@ -41,6 +73,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     app.include_router(health_router(settings))
+    app.include_router(session_router(deps))
     return app
 
 

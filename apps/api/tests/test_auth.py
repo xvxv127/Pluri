@@ -42,6 +42,8 @@ _SOURCE_FILES = (
     Path(__file__).resolve().parents[1] / "src" / "pluri_api" / "auth" / "keys.py",
     Path(__file__).resolve().parents[1] / "src" / "pluri_api" / "auth" / "verify.py",
     Path(__file__).resolve().parents[1] / "src" / "pluri_api" / "auth" / "guards.py",
+    Path(__file__).resolve().parents[1] / "src" / "pluri_api" / "auth" / "jwks.py",
+    Path(__file__).resolve().parents[1] / "src" / "pluri_api" / "auth" / "settings.py",
 )
 
 
@@ -382,7 +384,7 @@ def test_guards() -> None:
 
 
 def _app(keys: JwkSet, provider_error: bool = False) -> FastAPI:
-    def provider() -> JwkSet:
+    def provider(_kid: str | None = None) -> JwkSet:
         if provider_error:
             raise RuntimeError("keys unavailable")
         return keys

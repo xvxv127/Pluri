@@ -1,7 +1,9 @@
-"""Assurance guards and FastAPI dependencies. Not registered in the real app."""
+"""Assurance guards and FastAPI dependencies for verified access tokens."""
 
 from __future__ import annotations
 
+import base64
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -17,7 +19,7 @@ from pluri_api.auth.models import (
 )
 from pluri_api.auth.verify import verify_access_token
 
-KeysProvider = Callable[[], JwkSet]
+KeysProvider = Callable[[str | None], JwkSet]
 Clock = Callable[[], int]
 
 
@@ -65,7 +67,7 @@ def build_auth_dependencies(
     def current_user(request: Request) -> AuthenticatedUser:
         token = _bearer_token(request)
         try:
-            keys = keys_provider()
+            keys = keys_provider(_unverified_kid(token))
         except Exception:
             raise AuthFailed() from None
         return verify_access_token(
@@ -94,7 +96,7 @@ def build_auth_dependencies(
 
 
 def install_auth_handlers(app: FastAPI) -> None:
-    """Map auth errors to fixed HTTP bodies. The real app does not call this."""
+    """Map auth errors to fixed HTTP bodies."""
 
     @app.exception_handler(AuthFailed)
     async def _unauthorized(_request: Request, _exc: AuthFailed) -> JSONResponse:
@@ -111,6 +113,25 @@ def install_auth_handlers(app: FastAPI) -> None:
     @app.exception_handler(RecentLoginRequired)
     async def _recent(_request: Request, _exc: RecentLoginRequired) -> JSONResponse:
         return JSONResponse(status_code=403, content={"error": "recent_login_required"})
+
+
+def _unverified_kid(token: str) -> str | None:
+    """Read kid from the token header for cache lookup only. Never trusted."""
+    parts = token.split(".")
+    if len(parts) != 3 or parts[0] == "":
+        return None
+    pad = (-len(parts[0])) % 4
+    try:
+        raw = base64.urlsafe_b64decode(parts[0] + ("=" * pad))
+        header = json.loads(raw.decode("utf-8"))
+    except (ValueError, TypeError, UnicodeDecodeError):
+        return None
+    if not isinstance(header, dict):
+        return None
+    kid = header.get("kid")
+    if isinstance(kid, str) and kid != "":
+        return kid
+    return None
 
 
 def _bearer_token(request: Request) -> str:

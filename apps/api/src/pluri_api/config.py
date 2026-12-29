@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     cors_origins: str = "http://localhost:3000"
     # development, test, or production. Production refuses the fake exchange.
     environment: Literal["development", "test", "production"] = "development"
+    # Supabase JWT issuer and JWKS URL. Both must be https. Audience is fixed.
+    pluri_supabase_issuer: str = ""
+    pluri_supabase_jwks_url: str = ""
 
     @property
     def allowed_origins(self) -> list[str]:
