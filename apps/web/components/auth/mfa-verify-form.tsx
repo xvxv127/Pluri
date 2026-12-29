@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
+  mfaConnectionAwareMessage,
   mfaGenericErrorMessage,
   mfaVerifyErrorMessage,
 } from "@/lib/auth/messages";
@@ -63,7 +64,9 @@ export function MfaVerifyForm({
     const { data: challenge, error: challengeError } =
       await supabase.auth.mfa.challenge({ factorId });
     if (challengeError || !challenge) {
-      setFormError(mfaGenericErrorMessage());
+      setFormError(
+        mfaConnectionAwareMessage(challengeError, mfaGenericErrorMessage()),
+      );
       setPending(false);
       return;
     }
@@ -74,7 +77,9 @@ export function MfaVerifyForm({
       code: normalized,
     });
     if (verifyError) {
-      setFormError(mfaVerifyErrorMessage());
+      setFormError(
+        mfaConnectionAwareMessage(verifyError, mfaVerifyErrorMessage()),
+      );
       setCode("");
       setPending(false);
       return;

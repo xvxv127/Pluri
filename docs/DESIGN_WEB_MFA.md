@@ -1,4 +1,4 @@
-# Web MFA (A1-b1 / A1-b2 / A1-b3)
+# Web MFA (A1-b1 / A1-b2 / A1-b3 / A1-b4)
 
 Required authenticator-app second factor for signed-in access to the
 terminal. Two verified TOTP factors are required before the (app) shell
@@ -64,10 +64,35 @@ TOTP leftovers, then `enroll`. If enroll fails (for example a friendly-name
 conflict from a double or concurrent render), list again, unenroll every
 unverified TOTP only, and retry enroll once. Show the QR with
 `<img src={qr_code}>` (never `dangerouslySetInnerHTML`) and the secret as
-plain text. Submit runs `challenge` then `verify`. A wrong code stays on
-the page with the generic MFA message and clears the field. On success the
-browser does a full navigation (`window.location.assign`) to the safe next
-path so the proxy and server layouts see the new aal2 cookies.
+plain text. Above the QR the setup form tells the user to scan, then type
+the 6-digit code, and not to reload or leave the page, because a reload
+creates a new code and the scanned one stops working. A smaller line asks
+them to name the entry so the two authenticators can be told apart (for
+example Pluri main and Pluri backup). The backup page still shows the
+different-device note as well. Submit runs `challenge` then `verify`. A
+wrong code stays on the page with the generic MFA message and clears the
+field. On success the browser does a full navigation
+(`window.location.assign`) to the safe next path so the proxy and server
+layouts see the new aal2 cookies.
+
+## Connection failures (A1-b4)
+
+Installed `@supabase/supabase-js` 2.120.0 re-exports `@supabase/auth-js`
+2.120.0. Auth errors carry `name`, `status`, and `code`. A fetch that
+fails before a reply (offline, refused, CORS, and similar) is returned as
+`AuthRetryableFetchError` with `status` `0` and no `code`. The same class
+is also used for HTTP 5xx replies, with that HTTP status.
+
+Login, sign-up, reset, and the MFA challenge / verify steps now show
+"We could not reach the sign-in service. Check your connection and try
+again." when `status === 0` or `name === "AuthRetryableFetchError"`.
+A 429, invalid credentials, or unconfirmed email is not a connection
+failure. Messages never include server text, a host name, or the project
+address.
+
+VERIFY: that a paused Supabase project always yields `status` `0` on
+these client calls. The installed fetch helper uses `0` when there is no
+HTTP reply; this was not observed against a live paused project.
 
 Once a user already has a verified factor, further enroll / unenroll
 calls need an aal2 session (Supabase official).
