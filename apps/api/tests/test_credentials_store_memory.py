@@ -146,3 +146,26 @@ async def test_memory_get_pending_audit_failure_returns_nothing() -> None:
     assert stored.status == "PENDING"
     pending = await store.get_pending(record_id)
     assert pending.record_id == record_id
+
+
+async def test_memory_list_methods_write_no_audit() -> None:
+    store = InMemoryCredentialStore()
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.TESTNET, None, NOW
+    )
+    record_id = uuid4()
+    await store.put(USER, account_id, record_id, sealed(), SCHEMA, NOW)
+    await store.activate(record_id, NOW + 10_000, NOW + 1)
+    pending_account = await store.create_account(
+        USER, "acct-2", "hyperliquid", "venue-2", ExchangeEnvironment.TESTNET, None, NOW + 2
+    )
+    await store.put(USER, pending_account, uuid4(), sealed(), SCHEMA, NOW + 2)
+    before = list(store.audit_rows())
+    pending_ids = await store.list_pending_ids(10)
+    expiries = await store.list_active_expiries(10)
+    assert pending_ids
+    assert expiries
+    assert store.audit_rows() == before
+    for item in expiries:
+        assert repr(item) == "ActiveExpiry()"
+        assert str(item) == "ActiveExpiry()"

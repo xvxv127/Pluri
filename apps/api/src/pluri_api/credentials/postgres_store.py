@@ -25,9 +25,11 @@ from psycopg.rows import dict_row
 
 from pluri_api.credentials.envelope import SealedSecret
 from pluri_api.credentials.store import (
+    ActiveExpiry,
     CredentialMetadata,
     RevocationExport,
     StoredCredentialForSession,
+    check_list_limit,
 )
 from pluri_api.credentials.store_errors import (
     AccountAlreadyConnected,
@@ -401,6 +403,49 @@ class PostgresCredentialStore:
             return count
 
         return await self._run(_expire)
+
+    async def list_pending_ids(self, limit: int) -> list[UUID]:
+        check_list_limit(limit)
+
+        async def _list(conn: AsyncConnection) -> list[UUID]:
+            result = await conn.execute(
+                """
+                SELECT id FROM exchange_credentials
+                 WHERE status = 'PENDING' AND wrapped_dek IS NOT NULL
+                 ORDER BY created_ms, id
+                 LIMIT %s
+                """,
+                (limit,),
+            )
+            return [row["id"] for row in await result.fetchall()]
+
+        return await self._run(_list)
+
+    async def list_active_expiries(self, limit: int) -> list[ActiveExpiry]:
+        check_list_limit(limit)
+
+        async def _list(conn: AsyncConnection) -> list[ActiveExpiry]:
+            result = await conn.execute(
+                """
+                SELECT id, account_id, user_id, agent_valid_until_ms
+                  FROM exchange_credentials
+                 WHERE status = 'ACTIVE'
+                 ORDER BY agent_valid_until_ms ASC NULLS LAST, id
+                 LIMIT %s
+                """,
+                (limit,),
+            )
+            return [
+                ActiveExpiry(
+                    credential_id=row["id"],
+                    account_id=row["account_id"],
+                    user_id=row["user_id"],
+                    agent_valid_until_ms=row["agent_valid_until_ms"],
+                )
+                for row in await result.fetchall()
+            ]
+
+        return await self._run(_list)
 
     async def open_for_session(
         self,

@@ -261,6 +261,112 @@ async def check_live_environment_refused_before_audit(store) -> None:
     assert opened.environment is ExchangeEnvironment.LIVE
 
 
+async def _put_pending(store, ref: str, venue: str, now: int, user: str = USER):
+    account_id = await store.create_account(
+        user,
+        ref,
+        "hyperliquid",
+        venue,
+        ExchangeEnvironment.TESTNET,
+        "main",
+        now,
+    )
+    record_id = uuid4()
+    blob = sealed()
+    await store.put(user, account_id, record_id, blob, SCHEMA, now)
+    return account_id, record_id, blob
+
+
+async def check_list_empty(store) -> None:
+    assert await store.list_pending_ids(1) == []
+    assert await store.list_active_expiries(1) == []
+    assert await store.list_pending_ids(500) == []
+    assert await store.list_active_expiries(500) == []
+
+
+async def check_list_pending_order_limit_and_status(store) -> None:
+    _, first, _ = await _put_pending(store, "acct-p1", "venue-p1", NOW)
+    _, second, _ = await _put_pending(store, "acct-p2", "venue-p2", NOW + 1)
+    _, third, _ = await _put_pending(store, "acct-p3", "venue-p3", NOW + 2, OTHER)
+    assert await store.list_pending_ids(10) == [first, second, third]
+    assert await store.list_pending_ids(2) == [first, second]
+    await store.activate(first, NOW + 10_000, NOW + 3)
+    assert first not in await store.list_pending_ids(10)
+    assert await store.list_pending_ids(10) == [second, third]
+    await store.invalidate(second, "GATE_FAILED", NOW + 4)
+    assert await store.list_pending_ids(10) == [third]
+    await store.revoke(OTHER, third, NOW + 5, "USER", OTHER)
+    assert await store.list_pending_ids(10) == []
+
+
+async def check_list_active_expiry_order_and_status(store) -> None:
+    _, pending, pending_blob = await _put_pending(store, "acct-a0", "venue-a0", NOW)
+    later_account, later, later_blob = await _put_pending(
+        store, "acct-a1", "venue-a1", NOW + 1
+    )
+    sooner_account, sooner, sooner_blob = await _put_pending(
+        store, "acct-a2", "venue-a2", NOW + 2
+    )
+    none_account, none_id, none_blob = await _put_pending(
+        store, "acct-a3", "venue-a3", NOW + 3
+    )
+    _, invalid_id, _ = await _put_pending(store, "acct-a4", "venue-a4", NOW + 4)
+    _, revoked_id, _ = await _put_pending(store, "acct-a5", "venue-a5", NOW + 5)
+    await store.activate(later, NOW + 30_000, NOW + 10)
+    await store.activate(sooner, NOW + 20_000, NOW + 11)
+    await store.activate(none_id, None, NOW + 12)
+    await store.activate(invalid_id, NOW + 15_000, NOW + 13)
+    await store.invalidate(invalid_id, "GATE_FAILED", NOW + 14)
+    await store.activate(revoked_id, NOW + 16_000, NOW + 15)
+    await store.revoke(USER, revoked_id, NOW + 16, "USER", USER)
+    found = await store.list_active_expiries(10)
+    assert [item.credential_id for item in found] == [sooner, later, none_id]
+    assert found[0].account_id == sooner_account
+    assert found[0].user_id == USER
+    assert found[0].agent_valid_until_ms == NOW + 20_000
+    assert found[1].account_id == later_account
+    assert found[1].agent_valid_until_ms == NOW + 30_000
+    assert found[2].account_id == none_account
+    assert found[2].agent_valid_until_ms is None
+    limited = await store.list_active_expiries(2)
+    assert [item.credential_id for item in limited] == [sooner, later]
+    active_ids = {item.credential_id for item in found}
+    assert pending not in active_ids
+    assert invalid_id not in active_ids
+    assert revoked_id not in active_ids
+    blobs = (pending_blob, later_blob, sooner_blob, none_blob)
+    for item in found:
+        rendered = repr(item) + str(item)
+        assert rendered == "ActiveExpiry()ActiveExpiry()"
+        assert str(item.credential_id) not in rendered
+        assert str(item.account_id) not in rendered
+        assert item.user_id not in rendered
+        assert not hasattr(item, "ciphertext")
+        assert not hasattr(item, "nonce")
+        assert not hasattr(item, "wrapped_dek")
+        assert not hasattr(item, "external_account_ref")
+        assert set(item.__dataclass_fields__) == {
+            "credential_id",
+            "account_id",
+            "user_id",
+            "agent_valid_until_ms",
+        }
+        for blob in blobs:
+            assert blob.ciphertext.hex() not in rendered
+            assert blob.nonce.hex() not in rendered
+            assert blob.wrapped_dek.hex() not in rendered
+            assert "venue-a" not in rendered
+    assert "venue-a0" not in repr(found) + str(found)
+
+
+async def check_list_rejects_bad_limits(store) -> None:
+    for bad in (0, -1, 501, True, False):
+        with pytest.raises(ValueError):
+            await store.list_pending_ids(bad)
+        with pytest.raises(ValueError):
+            await store.list_active_expiries(bad)
+
+
 async def check_memory_audit_failure(store) -> None:
     account_id = await _account(store)
     record_id = uuid4()
@@ -307,6 +413,10 @@ MEMORY_CHECKS = [
     check_invalid_then_next_version,
     check_next_version_cross_user,
     check_live_environment_refused_before_audit,
+    check_list_empty,
+    check_list_pending_order_limit_and_status,
+    check_list_active_expiry_order_and_status,
+    check_list_rejects_bad_limits,
     check_memory_audit_failure,
     check_memory_restore_drill,
 ]
@@ -326,4 +436,8 @@ SHARED_CHECKS = [
     check_invalid_then_next_version,
     check_next_version_cross_user,
     check_live_environment_refused_before_audit,
+    check_list_empty,
+    check_list_pending_order_limit_and_status,
+    check_list_active_expiry_order_and_status,
+    check_list_rejects_bad_limits,
 ]

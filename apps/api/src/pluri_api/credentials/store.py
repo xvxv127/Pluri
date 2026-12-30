@@ -66,6 +66,36 @@ class RevocationExport:
         return "RevocationExport()"
 
 
+_LIST_LIMIT_MAX = 500
+
+
+def check_list_limit(limit: int) -> None:
+    """Reject a list limit outside 1..500. The message never carries a value."""
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit < 1
+        or limit > _LIST_LIMIT_MAX
+    ):
+        raise ValueError("limit must be between 1 and 500")
+
+
+@dataclass(frozen=True)
+class ActiveExpiry:
+    """ACTIVE credential expiry metadata. No secrets, addresses, or ciphertext."""
+
+    credential_id: UUID
+    account_id: UUID
+    user_id: str
+    agent_valid_until_ms: int | None
+
+    def __repr__(self) -> str:
+        return "ActiveExpiry()"
+
+    def __str__(self) -> str:
+        return "ActiveExpiry()"
+
+
 class CredentialWriterStore(Protocol):
     """What the public API may use. No session open and no activate."""
 
@@ -118,6 +148,10 @@ class CredentialWorkerStore(Protocol):
     ) -> None: ...
 
     async def expire_pending(self, now_ms: int, max_age_ms: int) -> int: ...
+
+    async def list_pending_ids(self, limit: int) -> list[UUID]: ...
+
+    async def list_active_expiries(self, limit: int) -> list[ActiveExpiry]: ...
 
     async def open_for_session(
         self,
