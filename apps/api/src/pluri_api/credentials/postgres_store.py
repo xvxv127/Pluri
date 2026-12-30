@@ -6,6 +6,7 @@ opaque bytes. Errors carry class names only.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from typing import Any
@@ -276,6 +277,17 @@ class PostgresCredentialStore:
             if row is None or row["status"] != "PENDING" or row["wrapped_dek"] is None:
                 raise CredentialNotFound()
             account = await self._account_for(conn, row["account_id"])
+            await self._audit(
+                conn,
+                _now_ms(),
+                "WORKER",
+                None,
+                "SESSION_OPEN",
+                row["user_id"],
+                row["account_id"],
+                credential_id,
+                None,
+            )
             return self._session_view(row, account)
 
         return await self._run(_get)
@@ -734,3 +746,7 @@ class PostgresCredentialStore:
             credential_version=row["credential_version"],
             agent_valid_until_ms=row["agent_valid_until_ms"],
         )
+
+
+def _now_ms() -> int:
+    return time.time_ns() // 1_000_000

@@ -18,12 +18,14 @@ the venue LIMIT/Ioc order.
 """
 
 import asyncio
+import math
 import re
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from enum import StrEnum
 from typing import Protocol
 
 from eth_account import Account
@@ -75,6 +77,7 @@ from pluri_api.exchanges.hyperliquid.account import (
     AccountMode,
     ActiveAssetLeverage,
     BookSide,
+    ExtraAgent,
     LeverageType,
     PositionDirection,
     VenueOrder,
@@ -251,8 +254,33 @@ _AGENT_MISSING = "hyperliquid agent key is not approved"
 _AGENT_EXPIRED = "hyperliquid agent key is expired"
 _AGENT_BAD = "hyperliquid agent key is invalid"
 _AGENT_OK = "hyperliquid agent key is approved"
+_EXTRA_AGENTS_UNREADABLE = "hyperliquid extraAgents response could not be read"
 _DAY_SECONDS = 86_400
 _WARN_DAYS = 14
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+class AgentApprovalOutcome(StrEnum):
+    APPROVED = "APPROVED"
+    NOT_LISTED = "NOT_LISTED"
+    EXPIRED = "EXPIRED"
+    NO_EXPIRY_INFO = "NO_EXPIRY_INFO"
+    ACCOUNT_MODE_UNSUPPORTED = "ACCOUNT_MODE_UNSUPPORTED"
+    KEY_UNUSABLE = "KEY_UNUSABLE"
+
+
+@dataclass(frozen=True)
+class AgentApproval:
+    """Agent approval check. Repr never shows an address, key, or reply."""
+
+    outcome: AgentApprovalOutcome
+    valid_until_ms: int | None = None
+
+    def __repr__(self) -> str:
+        return "AgentApproval()"
+
+    def __str__(self) -> str:
+        return "AgentApproval()"
 
 
 class InfoClient(Protocol):
@@ -362,43 +390,66 @@ class HyperliquidAdapter(ExchangeAdapter):
     def rate_limits(self) -> RateLimitConfig:
         return self._rate_limits
 
+    async def check_agent_approval(self, session: AdapterSession) -> AgentApproval:
+        """Return the agent approval outcome. Messages never include secrets."""
+        self._session(session)
+        if not self._trading:
+            raise NotSupported("validate_credentials")
+        secret = session.secrets.get(AGENT_SECRET_NAME)
+        if not isinstance(secret, SecretStr):
+            return AgentApproval(AgentApprovalOutcome.KEY_UNUSABLE)
+        try:
+            agent_address = _agent_address(secret)
+        except ValidationFailed:
+            return AgentApproval(AgentApprovalOutcome.KEY_UNUSABLE)
+        try:
+            await self._require_unified_account()
+        except ValidationFailed as exc:
+            if exc.message == _ACCOUNT_MODE_MESSAGE:
+                return AgentApproval(AgentApprovalOutcome.ACCOUNT_MODE_UNSUPPORTED)
+            raise
+        raw = await self._post("extraAgents", user=self._master_address)
+        try:
+            agents = parse_extra_agents(raw)
+        except (ValidationFailed, ValueError):
+            if _agent_missing_valid_until(raw, agent_address):
+                return AgentApproval(AgentApprovalOutcome.NO_EXPIRY_INFO)
+            raise ValidationFailed(_EXTRA_AGENTS_UNREADABLE) from None
+        match = next(
+            (item for item in agents if item.address.lower() == agent_address.lower()),
+            None,
+        )
+        if match is None:
+            return AgentApproval(AgentApprovalOutcome.NOT_LISTED)
+        seconds = agent_seconds_left(match, self._clock())
+        if seconds <= 0:
+            return AgentApproval(AgentApprovalOutcome.EXPIRED)
+        return AgentApproval(
+            AgentApprovalOutcome.APPROVED,
+            _valid_until_ms(match),
+        )
+
     async def validate_credentials(self, session: AdapterSession) -> CredentialCheck:
         """Check that the session agent is approved and unexpired.
 
         An agent key cannot withdraw, so withdrawal_permission_detected is None.
         Messages never include the agent address, the key, or a raw reply.
         """
-        self._session(session)
-        if not self._trading:
-            raise NotSupported("validate_credentials")
-        failed = self._credential_result(False, _AGENT_BAD)
-        secret = session.secrets.get(AGENT_SECRET_NAME)
-        if not isinstance(secret, SecretStr):
-            return failed
-        try:
-            agent_address = _agent_address(secret)
-        except ValidationFailed:
-            return failed
-        try:
-            await self._require_unified_account()
-        except ValidationFailed as exc:
-            if exc.message == _ACCOUNT_MODE_MESSAGE:
-                return self._credential_result(False, _ACCOUNT_MODE_MESSAGE)
-            raise
-        agents = self._parse(
-            "extraAgents",
-            parse_extra_agents,
-            await self._post("extraAgents", user=self._master_address),
-        )
-        match = next(
-            (item for item in agents if item.address.lower() == agent_address.lower()),
-            None,
-        )
-        if match is None:
+        approval = await self.check_agent_approval(session)
+        if approval.outcome is AgentApprovalOutcome.KEY_UNUSABLE:
+            return self._credential_result(False, _AGENT_BAD)
+        if approval.outcome is AgentApprovalOutcome.ACCOUNT_MODE_UNSUPPORTED:
+            return self._credential_result(False, _ACCOUNT_MODE_MESSAGE)
+        if approval.outcome is AgentApprovalOutcome.NO_EXPIRY_INFO:
+            raise ValidationFailed(_EXTRA_AGENTS_UNREADABLE)
+        if approval.outcome is AgentApprovalOutcome.NOT_LISTED:
             return self._credential_result(False, _AGENT_MISSING)
-        seconds = agent_seconds_left(match, self._clock())
-        if seconds <= 0:
+        if approval.outcome is AgentApprovalOutcome.EXPIRED:
             return self._credential_result(False, _AGENT_EXPIRED)
+        if approval.valid_until_ms is None:
+            raise ValidationFailed(_EXTRA_AGENTS_UNREADABLE)
+        until = _EPOCH + timedelta(milliseconds=approval.valid_until_ms)
+        seconds = math.floor((until - self._clock()).total_seconds())
         days = seconds // _DAY_SECONDS
         if days < _WARN_DAYS:
             return self._credential_result(
@@ -2196,6 +2247,23 @@ def _agent_address(secret: SecretStr) -> str:
         return Account.from_key(secret.get_secret_value()).address
     except Exception:
         raise ValidationFailed("signing key is invalid") from None
+
+
+def _valid_until_ms(agent: ExtraAgent) -> int:
+    delta = agent.valid_until - _EPOCH
+    return (delta.days * 86_400_000) + (delta.seconds * 1000) + (delta.microseconds // 1000)
+
+
+def _agent_missing_valid_until(raw: object, agent_address: str) -> bool:
+    if not isinstance(raw, list):
+        return False
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        address = item.get("address")
+        if isinstance(address, str) and address.lower() == agent_address.lower():
+            return "validUntil" not in item or item.get("validUntil") is None
+    return False
 
 
 def _is_ioc(intent: OrderIntent) -> bool:

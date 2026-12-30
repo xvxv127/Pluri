@@ -9,6 +9,7 @@ from pluri_api.credentials.memory_store import InMemoryCredentialStore
 from pluri_api.credentials.store_errors import (
     AmbiguousActiveCredential,
     CredentialUnavailable,
+    InjectedAuditFailure,
     InvalidCredentialTransition,
 )
 from pluri_api.domain.enums import ExchangeEnvironment
@@ -80,3 +81,68 @@ async def test_memory_live_refusal_writes_no_session_open() -> None:
     after = [row.action for row in store.audit_rows()]
     assert after == before
     assert "SESSION_OPEN" not in after
+
+
+async def test_memory_get_pending_writes_session_open() -> None:
+    store = InMemoryCredentialStore()
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.TESTNET, None, NOW
+    )
+    record_id = uuid4()
+    blob = sealed()
+    await store.put(USER, account_id, record_id, blob, SCHEMA, NOW)
+    pending = await store.get_pending(record_id)
+    assert pending.record_id == record_id
+    opens = [row for row in store.audit_rows() if row.action == "SESSION_OPEN"]
+    assert len(opens) == 1
+    row = opens[0]
+    assert row.actor_kind == "WORKER"
+    assert row.actor_id is None
+    assert row.user_id == USER
+    assert row.account_id == account_id
+    assert row.credential_id == record_id
+    assert row.detail_code is None
+    assert row.occurred_ms >= 0
+    rendered = " ".join(
+        str(item)
+        for item in (
+            row.id,
+            row.occurred_ms,
+            row.actor_kind,
+            row.actor_id,
+            row.action,
+            row.user_id,
+            row.account_id,
+            row.credential_id,
+            row.detail_code,
+        )
+    )
+    for secret in (
+        blob.ciphertext.hex(),
+        blob.nonce.hex(),
+        blob.wrapped_dek.hex(),
+        "venue-1",
+    ):
+        assert secret not in rendered
+    await store.get_pending(record_id)
+    opens_again = [item for item in store.audit_rows() if item.action == "SESSION_OPEN"]
+    assert len(opens_again) == 2
+
+
+async def test_memory_get_pending_audit_failure_returns_nothing() -> None:
+    store = InMemoryCredentialStore()
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.TESTNET, None, NOW
+    )
+    record_id = uuid4()
+    await store.put(USER, account_id, record_id, sealed(), SCHEMA, NOW)
+    before = list(store.audit_rows())
+    store.arm_audit_failure()
+    with pytest.raises(InjectedAuditFailure):
+        await store.get_pending(record_id)
+    assert store.audit_rows() == before
+    stored = store.credential_row(record_id)
+    assert stored is not None
+    assert stored.status == "PENDING"
+    pending = await store.get_pending(record_id)
+    assert pending.record_id == record_id
