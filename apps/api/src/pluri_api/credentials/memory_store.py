@@ -14,9 +14,11 @@ from uuid import UUID, uuid4
 
 from pluri_api.credentials.envelope import SealedSecret
 from pluri_api.credentials.store import (
+    ActiveExpiry,
     CredentialMetadata,
     RevocationExport,
     StoredCredentialForSession,
+    check_list_limit,
 )
 from pluri_api.credentials.store_errors import (
     AccountAlreadyConnected,
@@ -408,6 +410,40 @@ class InMemoryCredentialStore:
                 account.updated_ms = now_ms
                 count += 1
             return count
+
+    async def list_pending_ids(self, limit: int) -> list[UUID]:
+        check_list_limit(limit)
+        async with self._lock:
+            rows = [
+                row
+                for row in self._credentials.values()
+                if row.status == "PENDING" and row.wrapped_dek is not None
+            ]
+            rows.sort(key=lambda item: (item.created_ms, str(item.id)))
+            return [row.id for row in rows[:limit]]
+
+    async def list_active_expiries(self, limit: int) -> list[ActiveExpiry]:
+        check_list_limit(limit)
+        async with self._lock:
+            rows = [
+                row for row in self._credentials.values() if row.status == "ACTIVE"
+            ]
+            rows.sort(
+                key=lambda item: (
+                    item.agent_valid_until_ms is None,
+                    item.agent_valid_until_ms or 0,
+                    str(item.id),
+                )
+            )
+            return [
+                ActiveExpiry(
+                    credential_id=row.id,
+                    account_id=row.account_id,
+                    user_id=row.user_id,
+                    agent_valid_until_ms=row.agent_valid_until_ms,
+                )
+                for row in rows[:limit]
+            ]
 
     async def open_for_session(
         self,

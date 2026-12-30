@@ -413,6 +413,44 @@ async def test_postgres_live_refusal_writes_no_session_open(
         conn.close()
 
 
+async def test_postgres_list_methods_write_no_audit(
+    credentials_database_url: str,
+) -> None:
+    store = _store(credentials_database_url)
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.TESTNET, None, NOW
+    )
+    record_id = uuid4()
+    blob = sealed()
+    await store.put(USER, account_id, record_id, blob, SCHEMA, NOW)
+    await store.activate(record_id, NOW + 10_000, NOW + 1)
+    pending_account = await store.create_account(
+        USER, "acct-2", "hyperliquid", "venue-2", ExchangeEnvironment.TESTNET, None, NOW + 2
+    )
+    await store.put(USER, pending_account, uuid4(), sealed(), SCHEMA, NOW + 2)
+    psycopg = psycopg_module()
+    conn = psycopg.connect(credentials_database_url)
+    try:
+        before = conn.execute("SELECT COUNT(*) FROM credential_audit").fetchone()
+        pending_ids = await store.list_pending_ids(10)
+        expiries = await store.list_active_expiries(10)
+        after = conn.execute("SELECT COUNT(*) FROM credential_audit").fetchone()
+        assert before is not None and after is not None
+        assert before[0] == after[0]
+        assert pending_ids
+        assert expiries
+        for item in expiries:
+            assert repr(item) == "ActiveExpiry()"
+            assert str(item) == "ActiveExpiry()"
+            assert not hasattr(item, "ciphertext")
+            assert not hasattr(item, "wrapped_dek")
+            rendered = repr(item) + str(item)
+            assert blob.ciphertext.hex() not in rendered
+            assert blob.wrapped_dek.hex() not in rendered
+    finally:
+        conn.close()
+
+
 async def test_postgres_get_pending_writes_session_open(
     credentials_database_url: str,
 ) -> None:
