@@ -16,14 +16,17 @@ addresses into chat.
 3. The testnet agent must already be approved for the master account, and
    the account must use unified account mode.
 4. Stop if the last line is not `all stages as expected: yes`.
-5. Paste text only. Do not send screenshots of the terminal.
+5. Cropped screenshots of the printed output lines are fine, but never
+   screenshot or paste the `.env.local` file.
 
 ## Open the terminal
 
-In Cursor, press **Ctrl+`** to open the terminal. Then go to the API folder:
+In Cursor, choose **Terminal > New Terminal** from the menu. If the terminal
+still has the API server running from an earlier test, open a new terminal
+tab for this check. Then go to the API folder:
 
 ```
-cd apps\api
+cd C:\Users\VGm\Projects\Pluri\Pluri\apps\api
 ```
 
 ## Commands
@@ -96,10 +99,11 @@ first, then connect, then activate, then the duplicate connect.
 
 ## What to paste back
 
-Paste only the printed lines from the script.
+Paste only the printed lines from the script. Cropped screenshots of those
+printed lines are fine.
 
 Never paste:
 
 - anything from `apps/api/.env.local`
 - keys, addresses, or fingerprints
-- screenshots of the terminal
+- a screenshot of the `.env.local` file

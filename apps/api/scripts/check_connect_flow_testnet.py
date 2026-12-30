@@ -210,9 +210,11 @@ async def run_stages(
     expected = True
 
     # Stage D runs first. A second user cannot connect a master address that
-    # the first user already holds as ACTIVE. Stage D uses a different user
-    # and a brand-new random key, then activation should invalidate it.
-    # After that invalidate the venue slot is free for stage A.
+    # the first user already holds as ACTIVE or PENDING. Stage D uses a
+    # different user and a brand-new random key, then activation should
+    # invalidate it. After that invalidate the venue slot is free for stage A.
+    # A temporary D failure leaves the record PENDING, so this one-shot check
+    # drops that in-memory record and still runs the later stages.
     throwaway = _fresh_key()
     try:
         pending_d = await connect.connect(
@@ -232,6 +234,10 @@ async def run_stages(
         else:
             _emit(output, f"D not-approved: {outcome_d.value}")
             expected = False
+            if outcome_d is ActivationOutcome.RETRY_LATER:
+                await store.invalidate(
+                    pending_d.credential_id, "RETRY_LATER", now_ms()
+                )
 
     try:
         pending_a = await connect.connect(

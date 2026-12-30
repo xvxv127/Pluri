@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import re
 import socket
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
@@ -13,7 +15,20 @@ import pytest
 from eth_account import Account
 from pydantic import SecretStr
 
+from pluri_api.domain.enums import ExchangeEnvironment
+from pluri_api.domain.errors import ExchangeDown
+from pluri_api.exchanges.hyperliquid.adapter import (
+    AGENT_SECRET_NAME,
+    AgentApproval,
+    AgentApprovalOutcome,
+)
+from pluri_api.exchanges.session import AdapterSession
 from pluri_api.settings import HyperliquidTestnetSecrets
+
+_OX_HEX = re.compile(r"(?i)0x[0-9a-f]+")
+_NOW = 1_700_000_000_000
+_DAY_MS = 86_400_000
+_UNTIL = _NOW + 20 * _DAY_MS
 
 _API_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPT = _API_ROOT / "scripts" / "check_connect_flow_testnet.py"
@@ -29,16 +44,82 @@ def _script():
     return module
 
 
+def _fresh_key() -> tuple[str, str]:
+    account = Account.create()
+    key = "0x" + account.key.hex().removeprefix("0x")
+    return key, account.address
+
+
 def _settings() -> HyperliquidTestnetSecrets:
-    agent = Account.create()
-    master = Account.create()
-    key = "0x" + agent.key.hex().removeprefix("0x")
+    key, agent = _fresh_key()
+    _master_key, master = _fresh_key()
     return HyperliquidTestnetSecrets(
         _env_file=None,
-        hl_testnet_master_address=master.address,
-        hl_testnet_agent_address=agent.address,
+        hl_testnet_master_address=master,
+        hl_testnet_agent_address=agent,
         hl_testnet_agent_private_key=SecretStr(key),
     )
+
+
+def _assert_clean(text: str, settings: HyperliquidTestnetSecrets) -> None:
+    key = settings.hl_testnet_agent_private_key.get_secret_value()
+    assert key not in text
+    assert key.removeprefix("0x") not in text
+    assert settings.hl_testnet_master_address not in text
+    assert settings.hl_testnet_agent_address not in text
+    assert _OX_HEX.search(text) is None
+
+
+@dataclass
+class StubAdapter:
+    approved_address: str
+    valid_until_ms: int = _UNTIL
+    listed: bool = True
+    error: BaseException | None = None
+    calls: int = 0
+
+    async def check_agent_approval(self, session: AdapterSession) -> AgentApproval:
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        secret = session.secrets.get(AGENT_SECRET_NAME)
+        if not isinstance(secret, SecretStr):
+            return AgentApproval(AgentApprovalOutcome.KEY_UNUSABLE)
+        derived = Account.from_key(secret.get_secret_value()).address
+        if self.listed and derived.lower() == self.approved_address.lower():
+            return AgentApproval(AgentApprovalOutcome.APPROVED, self.valid_until_ms)
+        return AgentApproval(AgentApprovalOutcome.NOT_LISTED)
+
+
+@dataclass
+class StubRuntime:
+    adapter: StubAdapter
+    closed: int = 0
+
+    async def aclose(self) -> None:
+        self.closed += 1
+
+
+@dataclass
+class StubFactory:
+    adapter: StubAdapter
+    runtimes: list[StubRuntime] = field(default_factory=list)
+
+    async def build(
+        self,
+        exchange_code: str,
+        environment: ExchangeEnvironment,
+        external_account_ref: str,
+    ) -> StubRuntime:
+        del exchange_code, environment, external_account_ref
+        runtime = StubRuntime(self.adapter)
+        self.runtimes.append(runtime)
+        return runtime
+
+
+def _assert_closed(factory: StubFactory) -> None:
+    assert factory.runtimes
+    assert all(runtime.closed == 1 for runtime in factory.runtimes)
 
 
 def test_sanitizer_masks_key_shaped_text() -> None:
@@ -132,3 +213,94 @@ def test_script_module_is_not_imported_by_the_application() -> None:
 def test_script_source_has_no_private_key() -> None:
     text = _SCRIPT.read_text(encoding="utf-8")
     assert "0x" + ("ab" * 32) not in text
+
+
+@pytest.mark.asyncio
+async def test_full_success_prints_the_runbook_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _script()
+    monkeypatch.setattr(module, "now_ms", lambda: _NOW)
+    settings = _settings()
+    factory = StubFactory(
+        StubAdapter(approved_address=settings.hl_testnet_agent_address)
+    )
+    lines: list[str] = []
+    code = await module.run_check(
+        ["check_connect_flow_testnet.py", "--run"],
+        output=lines.append,
+        settings=settings,
+        factory=factory,
+    )
+    assert code == 0
+    assert lines == [
+        "connect flow testnet check",
+        "settings loaded: yes",
+        "D not-approved: INVALIDATED AGENT_NOT_APPROVED",
+        "A connect: PENDING",
+        "A fingerprint length 8: yes",
+        "B activate: ACTIVATED",
+        "agent days left: 20",
+        "agent valid until set: yes",
+        "C duplicate: account_unavailable",
+        "all stages as expected: yes",
+    ]
+    _assert_closed(factory)
+    _assert_clean("\n".join(lines), settings)
+
+
+@pytest.mark.asyncio
+async def test_nothing_listed_invalidates_stage_b(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _script()
+    monkeypatch.setattr(module, "now_ms", lambda: _NOW)
+    settings = _settings()
+    factory = StubFactory(
+        StubAdapter(
+            approved_address=settings.hl_testnet_agent_address,
+            listed=False,
+        )
+    )
+    lines: list[str] = []
+    code = await module.run_check(
+        ["check_connect_flow_testnet.py", "--run"],
+        output=lines.append,
+        settings=settings,
+        factory=factory,
+    )
+    text = "\n".join(lines)
+    assert code == 1
+    assert "B activate: INVALIDATED AGENT_NOT_APPROVED" in lines
+    assert lines[-1] == "all stages as expected: no"
+    _assert_closed(factory)
+    _assert_clean(text, settings)
+
+
+@pytest.mark.asyncio
+async def test_transient_adapter_error_retries_without_leaking_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _script()
+    monkeypatch.setattr(module, "now_ms", lambda: _NOW)
+    settings = _settings()
+    factory = StubFactory(
+        StubAdapter(
+            approved_address=settings.hl_testnet_agent_address,
+            error=ExchangeDown("hyperliquid is unavailable"),
+        )
+    )
+    lines: list[str] = []
+    code = await module.run_check(
+        ["check_connect_flow_testnet.py", "--run"],
+        output=lines.append,
+        settings=settings,
+        factory=factory,
+    )
+    text = "\n".join(lines)
+    assert code == 1
+    assert "D not-approved: RETRY_LATER" in lines
+    assert "B activate: RETRY_LATER" in lines
+    assert lines[-1] == "all stages as expected: no"
+    _assert_closed(factory)
+    _assert_clean(text, settings)
