@@ -17,20 +17,22 @@ class SlidingWindowLimiter:
         self._hits: dict[str, list[int]] = {}
 
     def hit(self, key: str, limit: int, window_s: int) -> int | None:
-        """Record one attempt. Return Retry-After seconds when over the limit."""
+        """Record an accepted attempt. Over-limit hits are not stored."""
         now_s = self._clock()
         with self._lock:
             self._drop_idle(now_s, window_s)
             stamps = [stamp for stamp in self._hits.get(key, []) if now_s - stamp < window_s]
+            if len(stamps) >= limit:
+                if stamps:
+                    self._hits[key] = stamps
+                oldest = stamps[0]
+                retry_after = window_s - (now_s - oldest)
+                if retry_after < 1:
+                    return 1
+                return retry_after
             stamps.append(now_s)
             self._hits[key] = stamps
-            if len(stamps) <= limit:
-                return None
-            oldest = stamps[0]
-            retry_after = window_s - (now_s - oldest)
-            if retry_after < 1:
-                return 1
-            return retry_after
+            return None
 
     def _drop_idle(self, now_s: int, window_s: int) -> None:
         stale = [

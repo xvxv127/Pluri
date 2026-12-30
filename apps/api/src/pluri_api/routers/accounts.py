@@ -55,7 +55,13 @@ def connect_router(
         try:
             payload = json.loads(body.decode("utf-8"))
             connect_request = ConnectRequest.model_validate(payload)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError):
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValidationError,
+            ValueError,
+            RecursionError,
+        ):
             return _answer(400, {"error": "key_not_accepted"})
 
         try:

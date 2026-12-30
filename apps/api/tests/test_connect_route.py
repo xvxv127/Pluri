@@ -254,6 +254,26 @@ def test_body_shape_refusals(kind: str, caplog: pytest.LogCaptureFixture) -> Non
 
 
 @pytest.mark.parametrize(
+    "body",
+    [
+        b"[" * 4000,
+        b'{"a":' * 600 + b"1" + b"}" * 600,
+    ],
+)
+def test_deeply_nested_json_is_refused(
+    body: bytes, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    client, ec_key, _store = _client()
+    assert len(body) <= 4096
+    response = _post(client, _token(ec_key), content=body)
+    assert response.status_code == 400
+    assert response.json() == {"error": "key_not_accepted"}
+    assert response.headers["cache-control"] == "no-store"
+    assert "RecursionError" not in caplog.text + response.text
+
+
+@pytest.mark.parametrize(
     "overrides",
     [
         {"extra": "nope"},
