@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import time
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
@@ -316,6 +317,16 @@ class InMemoryCredentialStore:
             row = self._credentials.get(credential_id)
             if row is None or row.status != "PENDING" or row.wrapped_dek is None:
                 raise CredentialNotFound()
+            self._write_audit(
+                _now_ms(),
+                "WORKER",
+                None,
+                "SESSION_OPEN",
+                row.user_id,
+                row.account_id,
+                credential_id,
+                None,
+            )
             return self._session_view(row)
 
     async def activate(
@@ -616,3 +627,7 @@ class InMemoryCredentialStore:
             credential_version=row.credential_version,
             agent_valid_until_ms=row.agent_valid_until_ms,
         )
+
+
+def _now_ms() -> int:
+    return time.time_ns() // 1_000_000

@@ -23,6 +23,7 @@ from tests.engine.postgres_db import (
 from pluri_api.credentials.postgres_store import PostgresCredentialStore
 from pluri_api.credentials.store_errors import (
     AmbiguousActiveCredential,
+    CredentialIntegrityError,
     CredentialUnavailable,
     CredentialVersionMismatch,
     InvalidCredentialTransition,
@@ -408,6 +409,94 @@ async def test_postgres_live_refusal_writes_no_session_open(
         assert before is not None and after is not None
         assert before[0] == 0
         assert after[0] == 0
+    finally:
+        conn.close()
+
+
+async def test_postgres_get_pending_writes_session_open(
+    credentials_database_url: str,
+) -> None:
+    store = _store(credentials_database_url)
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.TESTNET, None, NOW
+    )
+    record_id = uuid4()
+    blob = sealed()
+    await store.put(USER, account_id, record_id, blob, SCHEMA, NOW)
+    pending = await store.get_pending(record_id)
+    assert pending.record_id == record_id
+    psycopg = psycopg_module()
+    conn = psycopg.connect(credentials_database_url)
+    try:
+        rows = conn.execute(
+            "SELECT occurred_ms, actor_kind, actor_id, action, user_id, account_id, "
+            "credential_id, detail_code FROM credential_audit WHERE action = 'SESSION_OPEN'"
+        ).fetchall()
+        assert len(rows) == 1
+        occurred_ms, actor_kind, actor_id, action, user_id, got_account, got_cred, detail = (
+            rows[0]
+        )
+        assert occurred_ms >= 0
+        assert actor_kind == "WORKER"
+        assert actor_id is None
+        assert action == "SESSION_OPEN"
+        assert user_id == USER
+        assert got_account == account_id
+        assert got_cred == record_id
+        assert detail is None
+        rendered = " ".join("" if item is None else str(item) for item in rows[0])
+        for secret in (
+            blob.ciphertext.hex(),
+            blob.nonce.hex(),
+            blob.wrapped_dek.hex(),
+            "venue-1",
+        ):
+            assert secret not in rendered
+    finally:
+        conn.close()
+
+
+async def test_postgres_get_pending_audit_failure_rolls_back(
+    credentials_database_url: str,
+) -> None:
+    store = _store(credentials_database_url)
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.TESTNET, None, NOW
+    )
+    record_id = uuid4()
+    await store.put(USER, account_id, record_id, sealed(), SCHEMA, NOW)
+    psycopg = psycopg_module()
+    conn = psycopg.connect(credentials_database_url)
+    try:
+        conn.execute(
+            """
+            CREATE FUNCTION cred_audit_fail() RETURNS trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+              RAISE EXCEPTION 'audit write failed';
+            END;
+            $$
+            """
+        )
+        conn.execute(
+            """
+            CREATE TRIGGER cred_audit_fail
+            BEFORE INSERT ON credential_audit
+            FOR EACH ROW
+            EXECUTE PROCEDURE cred_audit_fail()
+            """
+        )
+        conn.commit()
+        with pytest.raises(CredentialIntegrityError):
+            await store.get_pending(record_id)
+        opens = conn.execute(
+            "SELECT COUNT(*) FROM credential_audit WHERE action = 'SESSION_OPEN'"
+        ).fetchone()
+        status = conn.execute(
+            "SELECT status FROM exchange_credentials WHERE id = %s", (record_id,)
+        ).fetchone()
+        assert opens is not None and opens[0] == 0
+        assert status is not None and status[0] == "PENDING"
     finally:
         conn.close()
 

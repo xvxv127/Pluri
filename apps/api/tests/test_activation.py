@@ -418,6 +418,22 @@ async def test_key_service_timeout_and_denied_leave_pending() -> None:
     assert row.status == "PENDING"
 
 
+async def test_audit_failure_retries_without_opening_secret() -> None:
+    store, _keys, opener, credential_id, _account_id, _key, _master = (
+        await _pending_via_connect()
+    )
+    counter = CountingOpener(opener)
+    store.arm_audit_failure()
+    factory = StubFactory(StubAdapter())
+    outcome = await _activator(store, counter, factory).activate_pending(credential_id)
+    assert outcome is ActivationOutcome.RETRY_LATER
+    assert counter.opens == 0
+    assert factory.builds == 0
+    row = store.credential_row(credential_id)
+    assert row is not None
+    assert row.status == "PENDING"
+
+
 async def test_missing_credential_is_nothing_to_do() -> None:
     store = InMemoryCredentialStore()
     _keys, _cipher, opener = pair()
