@@ -21,8 +21,10 @@ terminal only**, then start the API on port 8000:
 cd apps\api
 $env:PLURI_SUPABASE_ISSUER = "https://<project-ref>.supabase.co/auth/v1"
 $env:PLURI_SUPABASE_JWKS_URL = "https://<project-ref>.supabase.co/auth/v1/.well-known/jwks.json"
-.\.venv\Scripts\python.exe -m uvicorn pluri_api.main:app --port 8000
+.\.venv\Scripts\python.exe -m uvicorn --app-dir src pluri_api.main:app --port 8000
 ```
+
+The --app-dir src part makes Python load the code from the src folder; without it an older installed copy can be loaded and /v1/session answers 404.
 
 Leave this window open.
 
