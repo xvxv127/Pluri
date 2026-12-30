@@ -15,7 +15,16 @@ _UUID = re.compile(
 
 @pytest.fixture
 def app():
-    return create_app(Settings(app_version="0.1.0", cors_origins="http://localhost:3000"))
+    return create_app(
+        Settings(
+            app_version="0.1.0",
+            cors_origins="http://localhost:3000",
+            pluri_supabase_issuer="https://example.supabase.co/auth/v1",
+            pluri_supabase_jwks_url=(
+                "https://example.supabase.co/auth/v1/.well-known/jwks.json"
+            ),
+        )
+    )
 
 
 @pytest.fixture
