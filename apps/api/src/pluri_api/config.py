@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     # Supabase JWT issuer and JWKS URL. Both must be https. Audience is fixed.
     pluri_supabase_issuer: str = ""
     pluri_supabase_jwks_url: str = ""
+    # false by default; the connect route does not exist unless true.
+    pluri_connect_enabled: bool = False
 
     @property
     def allowed_origins(self) -> list[str]:
