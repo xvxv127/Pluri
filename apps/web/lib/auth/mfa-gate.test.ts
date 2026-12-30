@@ -252,6 +252,7 @@ describe("path helpers", () => {
   it("recognises protected and mfa paths", () => {
     expect(isProtectedPath("/dashboard")).toBe(true);
     expect(isProtectedPath("/settings/security")).toBe(true);
+    expect(isProtectedPath("/api-check")).toBe(true);
     expect(isProtectedPath("/reset-password")).toBe(true);
     expect(isProtectedPath("/mfa/verify")).toBe(false);
     expect(isProtectedPath("/login")).toBe(false);

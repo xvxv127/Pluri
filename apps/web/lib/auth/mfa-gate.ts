@@ -30,6 +30,7 @@ const PROTECTED_PREFIXES = [
   "/analytics",
   "/accounts",
   "/settings",
+  "/api-check",
 ];
 
 export function isProtectedPath(pathname: string): boolean {
