@@ -34,3 +34,10 @@ def test_security_outbox_migration_text_guards() -> None:
     assert "REVOKE ALL ON TABLE security_outbox FROM anon" in text
     assert "REVOKE ALL ON TABLE security_outbox FROM authenticated" in text
     assert _OX64.search(text) is None
+    guard = text.split("CREATE FUNCTION security_outbox_guard_update()")[1].split(
+        "CREATE TRIGGER security_outbox_guard_update"
+    )[0]
+    assert (
+        "IF OLD.status = 'SENT' THEN" in guard
+        and "RAISE EXCEPTION 'security_outbox sent rows are immutable'" in guard
+    )

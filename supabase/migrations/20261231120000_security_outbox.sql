@@ -150,13 +150,17 @@ $$;
 
 -- Only status, attempts, next_attempt_ms, and sent_ms may change.
 -- Allowed status moves: PENDING to SENT, PENDING to FAILED,
--- FAILED to PENDING (a retry), FAILED to SENT. SENT is final.
+-- FAILED to PENDING (a retry), FAILED to SENT. SENT rows are fully
+-- immutable: a SENT row cannot be changed at all.
 CREATE FUNCTION security_outbox_guard_update()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = public, pg_temp
 AS $$
 BEGIN
+    IF OLD.status = 'SENT' THEN
+        RAISE EXCEPTION 'security_outbox sent rows are immutable';
+    END IF;
     IF NEW.id IS DISTINCT FROM OLD.id
        OR NEW.kind IS DISTINCT FROM OLD.kind
        OR NEW.dedupe_key IS DISTINCT FROM OLD.dedupe_key
