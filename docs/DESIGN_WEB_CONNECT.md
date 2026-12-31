@@ -11,9 +11,19 @@ sends them straight to the Pluri API. The Next.js server never sees
 the key. After every submit, success or failure, the form is cleared
 and the key is not kept.
 
-A successful reply means the key was saved and is being checked. The
-page does not list accounts yet. Account status will appear once
-account listing exists.
+A successful reply means the key was saved and is being checked.
+
+## Account list
+
+When the connect form is on, the accounts page also loads the signed-in
+user's accounts from `GET /v1/accounts`. The list shows the label,
+exchange, network, status, agent-key expiry, and a key fingerprint when
+one is present. Disconnected accounts stay hidden by the API. A Refresh
+button reloads the list, and a successful connect reloads it too.
+
+The list request uses the login token and never puts that token, the
+API address, or raw reply text on the page. The form stays off until
+the owner turns it on.
 
 ## Settings
 
@@ -23,7 +33,7 @@ not store those values.
 | Setting | Meaning |
 | --- | --- |
 | `NEXT_PUBLIC_PLURI_API_URL` | API base URL. HTTPS is required, except HTTP on localhost or 127.0.0.1 |
-| `NEXT_PUBLIC_CONNECT_FORM_ENABLED` | Show the form only when this is exactly `true`. Default is off |
+| `NEXT_PUBLIC_CONNECT_FORM_ENABLED` | Show the form and account list only when this is exactly `true`. Default is off |
 
 ## Safety
 

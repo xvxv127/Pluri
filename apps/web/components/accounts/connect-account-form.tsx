@@ -18,10 +18,11 @@ const ERROR_SENTENCES: Record<ConnectErrorCode, string> = {
   LABEL_TOO_LONG: "The label is too long.",
 };
 
-const LISTING_LINE =
-  "The account status will appear here once account listing exists.";
-
-export function ConnectAccountForm() {
+export function ConnectAccountForm({
+  onConnected,
+}: {
+  onConnected?: () => void;
+}) {
   const [form, setForm] = useState<ConnectFormInput>(scrubSecrets());
   const [errors, setErrors] = useState<ConnectErrorCode[]>([]);
   const [message, setMessage] = useState<string | null>(null);
@@ -67,6 +68,7 @@ export function ConnectAccountForm() {
     setMessage(result.message);
     if (result.kind === "CONNECTED") {
       setConnected(true);
+      onConnected?.();
     }
   }
 
@@ -76,7 +78,6 @@ export function ConnectAccountForm() {
         <p role="status" className="text-[13px] text-foreground">
           {message}
         </p>
-        <p className="text-[13px] text-muted-foreground">{LISTING_LINE}</p>
       </div>
     );
   }
