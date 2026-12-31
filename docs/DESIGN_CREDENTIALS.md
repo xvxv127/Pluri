@@ -1122,6 +1122,23 @@ and a real database. When Sentry is added to the API or the worker,
 include_local_variables must be set to false and a test must enforce
 it.
 
+### Security outbox
+
+Notices and alerts that still need to be sent are stored in
+`security_outbox` before anything leaves the server. Each row has a
+unique `dedupe_key`, so the same notice can never be stored twice.
+`user_id` is the Pluri user, or `SYSTEM` for a system alert. `kind` is
+`NOTICE` or `ALERT`. Alerts carry `severity` `LOW`, `MEDIUM`, or `HIGH`.
+Status is `PENDING`, `SENT`, or `FAILED`. `sent_ms` is set if and only
+if status is `SENT`.
+
+`detail` is a small JSON object. It may hold only the allowlisted keys
+`days_left`, `window_s`, and `count`. It never holds keys, addresses,
+ids of exchange accounts, tokens, emails, or error texts.
+
+The table is not wired into application code yet. The migration is
+drafted and is not applied.
+
 ### Key-service audit logs
 
 Review wrap, unwrap, and permission-change events. VERIFY the vendor's
