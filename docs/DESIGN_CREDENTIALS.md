@@ -1111,6 +1111,17 @@ unwrapped. If the audit write fails, the session does not open.
   money.
 - CloudTrail alert on KMS key policy changes. VERIFY.
 
+**Status.** Built as a library only, not scheduled: decrypt from a
+process that is not a trading worker, ambiguous ACTIVE credentials,
+high decrypt volume, repeated invalidation, and a connect burst. Not
+built yet: key-service denied or disabled, and credential-endpoint
+failure spikes, need metrics and belong with the observability and
+wiring task. Unusual order patterns belong to G1 and M1. The
+CloudTrail policy-change alert and the restore drill need real AWS
+and a real database. When Sentry is added to the API or the worker,
+include_local_variables must be set to false and a test must enforce
+it.
+
 ### Key-service audit logs
 
 Review wrap, unwrap, and permission-change events. VERIFY the vendor's

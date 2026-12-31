@@ -660,3 +660,41 @@ async def test_postgres_restore_drill(credentials_database_url: str) -> None:
     finally:
         admin.close()
         drop_database(clone)
+
+
+async def test_postgres_zero_active_is_listed_as_ambiguous(
+    credentials_database_url: str,
+) -> None:
+    store = _store(credentials_database_url)
+    account_id = await store.create_account(
+        USER, "acct-1", "hyperliquid", "venue-1", ExchangeEnvironment.TESTNET, None, NOW
+    )
+    record_id = uuid4()
+    await store.put(USER, account_id, record_id, sealed(), SCHEMA, NOW)
+    await store.activate(record_id, None, NOW + 1)
+    assert await store.list_ambiguous_accounts(10) == []
+    psycopg = psycopg_module()
+    conn = psycopg.connect(credentials_database_url)
+    try:
+        conn.execute(
+            "UPDATE exchange_credentials SET status = 'INVALID', wrapped_dek = NULL, "
+            "updated_ms = 3 WHERE id = %s",
+            (record_id,),
+        )
+        conn.execute(
+            "INSERT INTO credential_audit (occurred_ms, actor_kind, action, user_id, "
+            "account_id, credential_id, detail_code) "
+            "VALUES (3, 'WORKER', 'INVALIDATE', %s, %s, %s, 'GATE_FAILED')",
+            (USER, account_id, record_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    found = await store.list_ambiguous_accounts(10)
+    assert len(found) == 1
+    assert found[0].account_id == account_id
+    assert found[0].user_id == USER
+    assert found[0].active_credential_count == 0
+    assert repr(found[0]) == "AmbiguousAccount()"
+    assert not hasattr(found[0], "ciphertext")
+    assert not hasattr(found[0], "wrapped_dek")

@@ -367,6 +367,58 @@ async def check_list_rejects_bad_limits(store) -> None:
             await store.list_active_expiries(bad)
 
 
+async def check_audit_counts_groups_and_hides_secrets(store) -> None:
+    with pytest.raises(ValueError):
+        await store.audit_counts(-1)
+    assert await store.audit_counts(NOW + 10_000) == []
+    account_id = await _account(store)
+    blob = sealed()
+    record_id = uuid4()
+    await store.put(USER, account_id, record_id, blob, SCHEMA, NOW)
+    rows = await store.audit_counts(0)
+    actions = {(item.actor_kind, item.action, item.account_id, item.user_id) for item in rows}
+    assert ("USER", "CREATE_ACCOUNT", account_id, USER) in actions
+    assert ("USER", "CREATE", account_id, USER) in actions
+    rendered = repr(rows) + str(rows)
+    for item in rows:
+        rendered += repr(item) + str(item)
+        assert repr(item) == "AuditCount()"
+        assert str(item) == "AuditCount()"
+        assert not hasattr(item, "detail_code")
+        assert not hasattr(item, "actor_id")
+        assert not hasattr(item, "credential_id")
+        assert not hasattr(item, "ciphertext")
+        assert not hasattr(item, "wrapped_dek")
+        assert set(item.__dataclass_fields__) == {
+            "actor_kind",
+            "action",
+            "account_id",
+            "user_id",
+            "count",
+        }
+        assert type(item.count) is int
+    assert blob.ciphertext.hex() not in rendered
+    assert blob.nonce.hex() not in rendered
+    assert blob.wrapped_dek.hex() not in rendered
+    assert "venue-1" not in rendered
+    later = await store.audit_counts(NOW + 1)
+    assert later == []
+
+
+async def check_ambiguous_accounts_and_limits(store) -> None:
+    with pytest.raises(ValueError):
+        await store.list_ambiguous_accounts(0)
+    with pytest.raises(ValueError):
+        await store.list_ambiguous_accounts(501)
+    assert await store.list_ambiguous_accounts(1) == []
+    account_id = await _account(store)
+    record_id = uuid4()
+    await store.put(USER, account_id, record_id, sealed(), SCHEMA, NOW)
+    assert await store.list_ambiguous_accounts(10) == []
+    await store.activate(record_id, None, NOW + 1)
+    assert await store.list_ambiguous_accounts(10) == []
+
+
 async def check_memory_audit_failure(store) -> None:
     account_id = await _account(store)
     record_id = uuid4()
@@ -417,6 +469,8 @@ MEMORY_CHECKS = [
     check_list_pending_order_limit_and_status,
     check_list_active_expiry_order_and_status,
     check_list_rejects_bad_limits,
+    check_audit_counts_groups_and_hides_secrets,
+    check_ambiguous_accounts_and_limits,
     check_memory_audit_failure,
     check_memory_restore_drill,
 ]
@@ -440,4 +494,6 @@ SHARED_CHECKS = [
     check_list_pending_order_limit_and_status,
     check_list_active_expiry_order_and_status,
     check_list_rejects_bad_limits,
+    check_audit_counts_groups_and_hides_secrets,
+    check_ambiguous_accounts_and_limits,
 ]

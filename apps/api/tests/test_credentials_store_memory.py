@@ -44,6 +44,11 @@ async def test_memory_ambiguous_zero_active() -> None:
     await store.put(USER, account_id, record_id, sealed(), SCHEMA, NOW)
     await store.activate(record_id, None, NOW + 1)
     store.force_zero_active_for_test(account_id)
+    found = await store.list_ambiguous_accounts(10)
+    assert len(found) == 1
+    assert found[0].account_id == account_id
+    assert found[0].active_credential_count == 0
+    assert repr(found[0]) == "AmbiguousAccount()"
     with pytest.raises(AmbiguousActiveCredential):
         await store.open_for_session(
             USER, "acct-1", "hyperliquid", NOW + 2, frozenset({ExchangeEnvironment.TESTNET})
@@ -59,6 +64,9 @@ async def test_memory_ambiguous_two_active() -> None:
     await store.put(USER, account_id, record_id, sealed(), SCHEMA, NOW)
     await store.activate(record_id, None, NOW + 1)
     store.force_two_active_for_test(account_id)
+    found = await store.list_ambiguous_accounts(10)
+    assert len(found) == 1
+    assert found[0].active_credential_count == 2
     with pytest.raises(AmbiguousActiveCredential):
         await store.open_for_session(
             USER, "acct-1", "hyperliquid", NOW + 2, frozenset({ExchangeEnvironment.TESTNET})

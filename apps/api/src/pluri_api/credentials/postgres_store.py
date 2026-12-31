@@ -25,11 +25,15 @@ from psycopg.rows import dict_row
 
 from pluri_api.credentials.envelope import SealedSecret
 from pluri_api.credentials.store import (
+    AUDIT_COUNT_CAP,
     ActiveExpiry,
+    AmbiguousAccount,
+    AuditCount,
     CredentialMetadata,
     RevocationExport,
     StoredCredentialForSession,
     check_list_limit,
+    check_since_ms,
 )
 from pluri_api.credentials.store_errors import (
     AccountAlreadyConnected,
@@ -441,6 +445,65 @@ class PostgresCredentialStore:
                     account_id=row["account_id"],
                     user_id=row["user_id"],
                     agent_valid_until_ms=row["agent_valid_until_ms"],
+                )
+                for row in await result.fetchall()
+            ]
+
+        return await self._run(_list)
+
+    async def audit_counts(self, since_ms: int) -> list[AuditCount]:
+        check_since_ms(since_ms)
+
+        async def _counts(conn: AsyncConnection) -> list[AuditCount]:
+            result = await conn.execute(
+                """
+                SELECT actor_kind, action, account_id, user_id, COUNT(*) AS count
+                  FROM credential_audit
+                 WHERE occurred_ms >= %s
+                 GROUP BY actor_kind, action, account_id, user_id
+                 ORDER BY actor_kind, action, account_id, user_id
+                 LIMIT %s
+                """,
+                (since_ms, AUDIT_COUNT_CAP),
+            )
+            return [
+                AuditCount(
+                    actor_kind=row["actor_kind"],
+                    action=row["action"],
+                    account_id=row["account_id"],
+                    user_id=row["user_id"],
+                    count=int(row["count"]),
+                )
+                for row in await result.fetchall()
+            ]
+
+        return await self._run(_counts)
+
+    async def list_ambiguous_accounts(self, limit: int) -> list[AmbiguousAccount]:
+        check_list_limit(limit)
+
+        async def _list(conn: AsyncConnection) -> list[AmbiguousAccount]:
+            result = await conn.execute(
+                """
+                SELECT a.account_id, a.user_id,
+                       COUNT(c.id) FILTER (WHERE c.status = 'ACTIVE')
+                           AS active_credential_count
+                  FROM exchange_accounts AS a
+                  LEFT JOIN exchange_credentials AS c
+                    ON c.account_id = a.account_id
+                 WHERE a.status = 'ACTIVE'
+                 GROUP BY a.account_id, a.user_id
+                HAVING COUNT(c.id) FILTER (WHERE c.status = 'ACTIVE') <> 1
+                 ORDER BY a.account_id
+                 LIMIT %s
+                """,
+                (limit,),
+            )
+            return [
+                AmbiguousAccount(
+                    account_id=row["account_id"],
+                    user_id=row["user_id"],
+                    active_credential_count=int(row["active_credential_count"]),
                 )
                 for row in await result.fetchall()
             ]
