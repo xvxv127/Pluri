@@ -18,7 +18,12 @@ from pluri_api.request_context import (
     RequestContextMiddleware,
     resolve_request_id,
 )
-from pluri_api.routers.accounts import ConnectServiceLike, connect_router
+from pluri_api.routers.accounts import (
+    AccountListReaderLike,
+    ConnectServiceLike,
+    accounts_list_router,
+    connect_router,
+)
 from pluri_api.routers.health import health_router
 from pluri_api.routers.session import session_router
 
@@ -44,6 +49,7 @@ def create_app(
     jwks_transport: httpx.BaseTransport | None = None,
     clock: Callable[[], int] | None = None,
     connect_service: ConnectServiceLike | None = None,
+    account_list_reader: AccountListReaderLike | None = None,
 ) -> FastAPI:
     configure_logging()
     settings = settings or Settings()
@@ -101,6 +107,8 @@ def create_app(
     app.include_router(session_router(deps))
     if connect_mounted and connect_service is not None:
         app.include_router(connect_router(deps, connect_service, SlidingWindowLimiter(now)))
+    if account_list_reader is not None:
+        app.include_router(accounts_list_router(deps, account_list_reader))
     return app
 
 
