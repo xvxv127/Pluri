@@ -96,6 +96,47 @@ class ActiveExpiry:
         return "ActiveExpiry()"
 
 
+AUDIT_COUNT_CAP = 5000
+
+
+def check_since_ms(since_ms: int) -> None:
+    """Reject a negative audit window start. The message never carries a value."""
+    if isinstance(since_ms, bool) or not isinstance(since_ms, int) or since_ms < 0:
+        raise ValueError("since_ms must be a non-negative whole number")
+
+
+@dataclass(frozen=True)
+class AuditCount:
+    """One audit aggregate. Counts only. Repr and str never show ids."""
+
+    actor_kind: str
+    action: str
+    account_id: UUID
+    user_id: str
+    count: int
+
+    def __repr__(self) -> str:
+        return "AuditCount()"
+
+    def __str__(self) -> str:
+        return "AuditCount()"
+
+
+@dataclass(frozen=True)
+class AmbiguousAccount:
+    """An ACTIVE account whose ACTIVE credential count is not one."""
+
+    account_id: UUID
+    user_id: str
+    active_credential_count: int
+
+    def __repr__(self) -> str:
+        return "AmbiguousAccount()"
+
+    def __str__(self) -> str:
+        return "AmbiguousAccount()"
+
+
 class CredentialWriterStore(Protocol):
     """What the public API may use. No session open and no activate."""
 
@@ -152,6 +193,10 @@ class CredentialWorkerStore(Protocol):
     async def list_pending_ids(self, limit: int) -> list[UUID]: ...
 
     async def list_active_expiries(self, limit: int) -> list[ActiveExpiry]: ...
+
+    async def audit_counts(self, since_ms: int) -> list[AuditCount]: ...
+
+    async def list_ambiguous_accounts(self, limit: int) -> list[AmbiguousAccount]: ...
 
     async def open_for_session(
         self,

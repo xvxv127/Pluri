@@ -14,11 +14,15 @@ from uuid import UUID, uuid4
 
 from pluri_api.credentials.envelope import SealedSecret
 from pluri_api.credentials.store import (
+    AUDIT_COUNT_CAP,
     ActiveExpiry,
+    AmbiguousAccount,
+    AuditCount,
     CredentialMetadata,
     RevocationExport,
     StoredCredentialForSession,
     check_list_limit,
+    check_since_ms,
 )
 from pluri_api.credentials.store_errors import (
     AccountAlreadyConnected,
@@ -444,6 +448,59 @@ class InMemoryCredentialStore:
                 )
                 for row in rows[:limit]
             ]
+
+    async def audit_counts(self, since_ms: int) -> list[AuditCount]:
+        check_since_ms(since_ms)
+        async with self._lock:
+            grouped: dict[tuple[str, str, UUID, str], int] = {}
+            for row in self._audit:
+                if row.occurred_ms < since_ms:
+                    continue
+                key = (row.actor_kind, row.action, row.account_id, row.user_id)
+                grouped[key] = grouped.get(key, 0) + 1
+            items = [
+                AuditCount(
+                    actor_kind=actor_kind,
+                    action=action,
+                    account_id=account_id,
+                    user_id=user_id,
+                    count=count,
+                )
+                for (actor_kind, action, account_id, user_id), count in grouped.items()
+            ]
+            items.sort(
+                key=lambda item: (
+                    item.actor_kind,
+                    item.action,
+                    str(item.account_id),
+                    item.user_id,
+                )
+            )
+            return items[:AUDIT_COUNT_CAP]
+
+    async def list_ambiguous_accounts(self, limit: int) -> list[AmbiguousAccount]:
+        check_list_limit(limit)
+        async with self._lock:
+            found: list[AmbiguousAccount] = []
+            for account in self._accounts.values():
+                if account.status is not AccountStatus.ACTIVE:
+                    continue
+                active = sum(
+                    1
+                    for row in self._credentials.values()
+                    if row.account_id == account.account_id and row.status == "ACTIVE"
+                )
+                if active == 1:
+                    continue
+                found.append(
+                    AmbiguousAccount(
+                        account_id=account.account_id,
+                        user_id=account.user_id,
+                        active_credential_count=active,
+                    )
+                )
+            found.sort(key=lambda item: str(item.account_id))
+            return found[:limit]
 
     async def open_for_session(
         self,
