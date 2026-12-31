@@ -16,6 +16,8 @@ from pluri_api.credentials.connect_service import (
     ConnectRequest,
     ConnectResult,
 )
+from pluri_api.credentials.store import CredentialMetadata
+from pluri_api.domain.enums import AccountStatus
 from pluri_api.rate_limit import SlidingWindowLimiter
 
 _BODY_CAP = 4096
@@ -27,6 +29,13 @@ _NO_STORE = {"Cache-Control": "no-store"}
 
 class ConnectServiceLike(Protocol):
     async def connect(self, user_id: str, request: ConnectRequest) -> ConnectResult: ...
+
+
+class AccountListReaderLike(Protocol):
+    async def list_metadata(self, user_id: str) -> list[CredentialMetadata]: ...
+
+
+_LIST_CAP = 100
 
 
 def connect_router(
@@ -84,6 +93,54 @@ def connect_router(
         )
 
     return router
+
+
+def accounts_list_router(
+    deps: AuthDependencies,
+    reader: AccountListReaderLike,
+) -> APIRouter:
+    router = APIRouter()
+
+    @router.get("/v1/accounts")
+    async def list_accounts(
+        user: AuthenticatedUser = Depends(deps.aal2_user),
+    ) -> JSONResponse:
+        try:
+            rows = await reader.list_metadata(user.user_id)
+        except Exception:
+            return JSONResponse(
+                status_code=503,
+                content={"error": "temporarily_unavailable"},
+                headers=dict(_NO_STORE),
+            )
+        visible = [row for row in rows if row.account_status is not AccountStatus.DISCONNECTED]
+        visible.sort(key=_list_sort_key)
+        accounts = [_public_account(row) for row in visible[:_LIST_CAP]]
+        return JSONResponse(
+            status_code=200,
+            content={"accounts": accounts},
+            headers=dict(_NO_STORE),
+        )
+
+    return router
+
+
+def _list_sort_key(row: CredentialMetadata) -> tuple[bool, str, str]:
+    label = row.label
+    return (label is None, "" if label is None else label.casefold(), str(row.account_id))
+
+
+def _public_account(row: CredentialMetadata) -> dict[str, object]:
+    return {
+        "account_id": str(row.account_id),
+        "label": row.label,
+        "exchange_code": row.exchange_code,
+        "environment": row.environment.value,
+        "account_status": row.account_status.value,
+        "credential_status": row.credential_status,
+        "fingerprint": row.fingerprint,
+        "agent_valid_until_ms": row.agent_valid_until_ms,
+    }
 
 
 def _rate_limited(

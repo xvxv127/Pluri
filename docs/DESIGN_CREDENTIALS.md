@@ -1251,6 +1251,10 @@ Names and responsibilities only. No code in this task.
   the same transaction.
 - `list_metadata`: fingerprints and status only.
 
+**Status.** The read-only `GET /v1/accounts` route is built. It is
+mounted only when a reader is passed in. Production does not wire a
+reader yet.
+
 ### KeyService port
 
 - `wrap`: wrap a data key with the master key.
