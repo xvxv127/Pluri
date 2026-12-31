@@ -1136,8 +1136,9 @@ if status is `SENT`.
 `days_left`, `window_s`, and `count`. It never holds keys, addresses,
 ids of exchange accounts, tokens, emails, or error texts.
 
-The table is not wired into application code yet. The migration is
-drafted and is not applied.
+**Status.** The outbox store and the notice and alert sinks are built.
+They are not wired into the app, the jobs, or the monitor. There is no
+sender yet.
 
 ### Key-service audit logs
 

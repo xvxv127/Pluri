@@ -14,6 +14,7 @@ def test_credential_test_files_have_no_0x_64_hex_literal() -> None:
         *sorted(_TESTS.glob("test_credentials_*.py")),
         *sorted((_TESTS / "credentials").glob("*.py")),
         _TESTS / "credentials_db.py",
+        _TESTS / "credentials_outbox_db.py",
         *sorted(_SRC.glob("*.py")),
     ]
     for path in paths:
