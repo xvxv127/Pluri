@@ -199,4 +199,18 @@ describe("submitConnect", () => {
     expect(result.kind).toBe("TEMPORARY");
     expect(fetch.calls).toHaveLength(1);
   });
+
+  it("calls fetch with no object as this", async () => {
+    async function strictFetch(this: unknown) {
+      if (this !== undefined) {
+        throw new TypeError("Illegal invocation");
+      }
+      return jsonResponse(201, { status: "PENDING" });
+    }
+
+    const { result } = await run({
+      fetch: strictFetch as unknown as SessionCheckFetch,
+    });
+    expect(result.kind).toBe("CONNECTED");
+  });
 });

@@ -34,6 +34,9 @@ export function ConnectAccountForm() {
     setErrors([]);
     setMessage(null);
 
+    const input = form;
+    setForm(scrubSecrets());
+
     const supabase = createClient();
     const { data } = await supabase.auth.getSession();
     const accessToken =
@@ -47,13 +50,17 @@ export function ConnectAccountForm() {
         accessToken,
         fetch,
       },
-      form,
+      input,
     );
 
-    setForm(scrubSecrets());
     setPending(false);
 
     if (result.kind === "INVALID") {
+      setForm({
+        masterAddress: input.masterAddress,
+        label: input.label,
+        agentKey: "",
+      });
       setErrors(result.errors);
       return;
     }

@@ -54,13 +54,14 @@ export async function submitConnect(
     }
 
     const request = buildConnectRequest(checked.value);
+    const send = deps.fetch;
     const controller = new AbortController();
     const timer = setTimeout(() => {
       controller.abort();
     }, TIMEOUT_MS);
 
     try {
-      const response = (await deps.fetch(`${baseUrl}${request.url}`, {
+      const response = (await send(`${baseUrl}${request.url}`, {
         method: request.method,
         headers: {
           ...request.headers,
