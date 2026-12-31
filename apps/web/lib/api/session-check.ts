@@ -58,7 +58,7 @@ export async function checkApiSession(
   }
 }
 
-function allowedApiBaseUrl(raw: string): string | null {
+export function allowedApiBaseUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
     return null;
