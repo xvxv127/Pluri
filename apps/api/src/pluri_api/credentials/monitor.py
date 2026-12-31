@@ -32,6 +32,7 @@ class SecurityAlertKind(StrEnum):
     DECRYPT_VOLUME_HIGH = "DECRYPT_VOLUME_HIGH"
     REPEATED_INVALIDATION = "REPEATED_INVALIDATION"
     CONNECT_BURST = "CONNECT_BURST"
+    MONITOR_BLIND = "MONITOR_BLIND"
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,7 @@ class MonitorCounts:
     alerts_sent: int
     alerts_failed: int
     suppressed: int
+    errors: int
 
     def __repr__(self) -> str:
         return "MonitorCounts()"
@@ -112,12 +114,15 @@ class CredentialMonitor:
         self._sink = sink
         self._clock_ms = clock_ms
         self._sent: OrderedDict[str, None] = OrderedDict()
+        self._blind_streak = 0
 
     async def run_once(self) -> MonitorCounts:
         now = self._clock_ms()
         sent = 0
         failed = 0
         suppressed = 0
+        errors = 0
+        read_failed = False
         short: list[AuditCount] = []
         long: list[AuditCount] = []
         try:
@@ -126,13 +131,19 @@ class CredentialMonitor:
             raise
         except Exception:
             short = []
+            errors += 1
+            read_failed = True
         try:
             long = await self._store.audit_counts(_since(now, INVALIDATION_WINDOW_S))
         except asyncio.CancelledError:
             raise
         except Exception:
             long = []
-        for alert in self._non_worker(short, now):
+            errors += 1
+            read_failed = True
+        found, detector_errors = self._non_worker(short, now)
+        errors += detector_errors
+        for alert in found:
             sent, failed, suppressed = await self._emit(
                 alert, sent, failed, suppressed
             )
@@ -142,6 +153,8 @@ class CredentialMonitor:
             raise
         except Exception:
             ambiguous = []
+            errors += 1
+            read_failed = True
         for item in ambiguous:
             alert = _alert(
                 SecurityAlertKind.AMBIGUOUS_ACTIVE,
@@ -155,23 +168,51 @@ class CredentialMonitor:
             sent, failed, suppressed = await self._emit(
                 alert, sent, failed, suppressed
             )
-        for alert in self._volume(short, now):
+        found, detector_errors = self._volume(short, now)
+        errors += detector_errors
+        for alert in found:
             sent, failed, suppressed = await self._emit(
                 alert, sent, failed, suppressed
             )
-        for alert in self._invalidations(long, now):
+        found, detector_errors = self._invalidations(long, now)
+        errors += detector_errors
+        for alert in found:
             sent, failed, suppressed = await self._emit(
                 alert, sent, failed, suppressed
             )
-        for alert in self._connects(long, now):
+        found, detector_errors = self._connects(long, now)
+        errors += detector_errors
+        for alert in found:
+            sent, failed, suppressed = await self._emit(
+                alert, sent, failed, suppressed
+            )
+        if read_failed:
+            self._blind_streak += 1
+        else:
+            self._blind_streak = 0
+        if self._blind_streak >= 3:
+            alert = _alert(
+                SecurityAlertKind.MONITOR_BLIND,
+                Severity.HIGH,
+                "SYSTEM",
+                None,
+                self._blind_streak,
+                3600,
+                now,
+            )
             sent, failed, suppressed = await self._emit(
                 alert, sent, failed, suppressed
             )
         return MonitorCounts(
-            alerts_sent=sent, alerts_failed=failed, suppressed=suppressed
+            alerts_sent=sent,
+            alerts_failed=failed,
+            suppressed=suppressed,
+            errors=errors,
         )
 
-    def _non_worker(self, rows: list[AuditCount], now: int) -> list[SecurityAlert]:
+    def _non_worker(
+        self, rows: list[AuditCount], now: int
+    ) -> tuple[list[SecurityAlert], int]:
         found: list[SecurityAlert] = []
         try:
             for row in rows:
@@ -193,10 +234,12 @@ class CredentialMonitor:
         except asyncio.CancelledError:
             raise
         except Exception:
-            return []
-        return found
+            return [], 1
+        return found, 0
 
-    def _volume(self, rows: list[AuditCount], now: int) -> list[SecurityAlert]:
+    def _volume(
+        self, rows: list[AuditCount], now: int
+    ) -> tuple[list[SecurityAlert], int]:
         totals: dict[tuple[UUID, str], int] = {}
         try:
             for row in rows:
@@ -219,13 +262,15 @@ class CredentialMonitor:
                         now,
                     )
                 )
-            return found
+            return found, 0
         except asyncio.CancelledError:
             raise
         except Exception:
-            return []
+            return [], 1
 
-    def _invalidations(self, rows: list[AuditCount], now: int) -> list[SecurityAlert]:
+    def _invalidations(
+        self, rows: list[AuditCount], now: int
+    ) -> tuple[list[SecurityAlert], int]:
         totals: dict[tuple[UUID, str], int] = {}
         try:
             for row in rows:
@@ -248,13 +293,15 @@ class CredentialMonitor:
                         now,
                     )
                 )
-            return found
+            return found, 0
         except asyncio.CancelledError:
             raise
         except Exception:
-            return []
+            return [], 1
 
-    def _connects(self, rows: list[AuditCount], now: int) -> list[SecurityAlert]:
+    def _connects(
+        self, rows: list[AuditCount], now: int
+    ) -> tuple[list[SecurityAlert], int]:
         totals: dict[str, int] = {}
         try:
             for row in rows:
@@ -276,11 +323,11 @@ class CredentialMonitor:
                         now,
                     )
                 )
-            return found
+            return found, 0
         except asyncio.CancelledError:
             raise
         except Exception:
-            return []
+            return [], 1
 
     async def _emit(
         self,

@@ -48,6 +48,47 @@ class FailingAmbiguousStore:
         return getattr(self.inner, name)
 
 
+class FailingAuditStore:
+    def __init__(self, inner: InMemoryCredentialStore) -> None:
+        self.inner = inner
+        self.fail = True
+
+    async def audit_counts(self, since_ms: int) -> list[object]:
+        if self.fail:
+            raise RuntimeError("audit read failed")
+        return await self.inner.audit_counts(since_ms)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.inner, name)
+
+
+class BrokenCountStore:
+    def __init__(self, inner: InMemoryCredentialStore) -> None:
+        self.inner = inner
+
+    async def audit_counts(self, since_ms: int) -> list[object]:
+        del since_ms
+        return [object()]
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.inner, name)
+
+
+class ShortReadFailsStore:
+    def __init__(self, inner: InMemoryCredentialStore) -> None:
+        self.inner = inner
+        self.calls = 0
+
+    async def audit_counts(self, since_ms: int) -> list[object]:
+        self.calls += 1
+        if self.calls % 2 == 1:
+            raise RuntimeError("short audit read failed")
+        return await self.inner.audit_counts(since_ms)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.inner, name)
+
+
 def _hidden(blob: str, *values: str) -> None:
     for value in values:
         if value:
@@ -241,3 +282,103 @@ def test_alert_and_sink_reprs_show_nothing() -> None:
     sink = InMemorySecurityAlertSink()
     rendered = repr(sink) + str(sink)
     assert "InMemorySecurityAlertSink()" in rendered
+
+
+async def test_monitor_blind_after_three_failed_reads() -> None:
+    store = InMemoryCredentialStore()
+    clock = Clock()
+    failing = FailingAuditStore(store)
+    sink = InMemorySecurityAlertSink()
+    monitor = _monitor(failing, sink, clock)
+    first = await monitor.run_once()
+    second = await monitor.run_once()
+    assert first.alerts_sent == 0
+    assert second.alerts_sent == 0
+    assert sink.alerts == []
+    assert first.errors == 2
+    third = await monitor.run_once()
+    assert third.alerts_sent == 1
+    assert len(sink.alerts) == 1
+    blind = sink.alerts[0]
+    assert blind.kind is SecurityAlertKind.MONITOR_BLIND
+    assert blind.severity is Severity.HIGH
+    assert blind.user_id == "SYSTEM"
+    assert blind.account_id is None
+    assert blind.count == 3
+    assert blind.window_s == 3600
+    fourth = await monitor.run_once()
+    assert fourth.alerts_sent == 0
+    assert fourth.suppressed == 1
+    assert len(sink.alerts) == 1
+    clock.now += 3600 * 1000
+    fifth = await monitor.run_once()
+    assert fifth.alerts_sent == 1
+    assert sink.alerts[-1].kind is SecurityAlertKind.MONITOR_BLIND
+    assert sink.alerts[-1].count == 5
+    _assert_int_counts(third)
+    _hidden(repr(blind) + str(blind) + repr(third) + str(third), "SYSTEM")
+
+
+async def test_successful_run_resets_blind_streak() -> None:
+    store = InMemoryCredentialStore()
+    clock = Clock()
+    failing = FailingAuditStore(store)
+    sink = InMemorySecurityAlertSink()
+    monitor = _monitor(failing, sink, clock)
+    await monitor.run_once()
+    await monitor.run_once()
+    failing.fail = False
+    reset = await monitor.run_once()
+    assert reset.errors == 0
+    failing.fail = True
+    await monitor.run_once()
+    again = await monitor.run_once()
+    assert again.alerts_sent == 0
+    assert all(item.kind is not SecurityAlertKind.MONITOR_BLIND for item in sink.alerts)
+
+
+async def test_failing_sink_retries_monitor_blind() -> None:
+    store = InMemoryCredentialStore()
+    clock = Clock()
+    failing = FailingAuditStore(store)
+    sink = InMemorySecurityAlertSink()
+    sink.arm_failure()
+    monitor = _monitor(failing, sink, clock)
+    await monitor.run_once()
+    await monitor.run_once()
+    third = await monitor.run_once()
+    assert third.alerts_failed == 1
+    assert third.alerts_sent == 0
+    assert sink.alerts == []
+    sink.clear_failure()
+    fourth = await monitor.run_once()
+    assert fourth.alerts_sent == 1
+    assert sink.alerts[0].kind is SecurityAlertKind.MONITOR_BLIND
+    assert sink.alerts[0].count == 4
+
+
+async def test_detector_failure_counts_errors() -> None:
+    store = InMemoryCredentialStore()
+    clock = Clock()
+    sink = InMemorySecurityAlertSink()
+    monitor = _monitor(BrokenCountStore(store), sink, clock)
+    counts = await monitor.run_once()
+    assert counts.errors == 4
+    assert counts.alerts_sent == 0
+    _assert_int_counts(counts)
+
+
+async def test_one_failed_read_still_runs_other_detectors() -> None:
+    store = InMemoryCredentialStore()
+    clock = Clock()
+    account_id = await _account(store)
+    for version in range(1, INVALIDATION_LIMIT + 1):
+        record_id = uuid4()
+        await store.put(USER, account_id, record_id, sealed(version), SCHEMA, clock.now)
+        await store.invalidate(record_id, "GATE_FAILED", clock.now)
+    sink = InMemorySecurityAlertSink()
+    monitor = _monitor(ShortReadFailsStore(store), sink, clock)
+    counts = await monitor.run_once()
+    assert counts.errors == 1
+    assert any(item.kind is SecurityAlertKind.REPEATED_INVALIDATION for item in sink.alerts)
+    _hidden(repr(counts) + str(counts) + "".join(repr(item) for item in sink.alerts))
