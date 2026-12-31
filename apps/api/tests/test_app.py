@@ -116,3 +116,38 @@ async def test_cors_rejects_unlisted_origin(client) -> None:
     allowed = await client.get("/health", headers={"Origin": "http://localhost:3000"})
     assert allowed.headers["access-control-allow-origin"] == "http://localhost:3000"
     assert allowed.headers["access-control-allow-origin"] != "*"
+
+
+async def test_cors_exposes_retry_after_for_allowed_origin(client) -> None:
+    response = await client.get("/health", headers={"Origin": "http://localhost:3000"})
+    exposed = response.headers.get("access-control-expose-headers", "")
+    names = {part.strip().lower() for part in exposed.split(",") if part.strip()}
+    assert "retry-after" in names
+    assert response.headers["access-control-allow-origin"] == "http://localhost:3000"
+    assert response.headers.get("access-control-allow-credentials") is None
+
+
+async def test_cors_disallowed_origin_gets_no_cors_headers(client) -> None:
+    response = await client.get("/health", headers={"Origin": "https://evil.example"})
+    assert response.headers.get("access-control-allow-origin") is None
+    assert response.headers.get("access-control-allow-credentials") is None
+
+    preflight = await client.options(
+        "/health",
+        headers={
+            "Origin": "https://evil.example",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert preflight.headers.get("access-control-allow-origin") is None
+    assert preflight.headers.get("access-control-allow-credentials") is None
+
+
+async def test_cors_never_accepts_wildcard_or_credentials(client) -> None:
+    allowed = await client.get("/health", headers={"Origin": "http://localhost:3000"})
+    assert allowed.headers.get("access-control-allow-origin") != "*"
+    assert allowed.headers.get("access-control-allow-credentials") is None
+
+    wildcard = await client.get("/health", headers={"Origin": "*"})
+    assert wildcard.headers.get("access-control-allow-origin") is None
+    assert wildcard.headers.get("access-control-allow-credentials") is None

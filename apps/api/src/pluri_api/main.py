@@ -77,6 +77,7 @@ def create_app(
         allow_credentials=False,
         allow_methods=allow_methods,
         allow_headers=["Accept", "Authorization", "Content-Type", "X-Request-ID"],
+        expose_headers=["Retry-After", REQUEST_ID_HEADER],
     )
 
     install_auth_handlers(app)
