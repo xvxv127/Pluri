@@ -56,3 +56,18 @@ Check codes:
 The preview is not a promise. Prices move, and submit will plan again
 from a fresh snapshot. A successful preview does not reserve size, lock
 a price, or place an order.
+
+## Runner
+
+A stored OPEN order is picked up by a runner. The runner is a library
+only. It is not wired into the API or any process yet.
+
+An order older than 60 seconds is expired. Expired orders are closed
+without being sent. They are never sent late.
+
+One runner process handles one action at a time. Sending twice is
+prevented by the executor's write-ahead record, not by the runner.
+
+For now, only one runner process should run. A second runner is safe
+against a double send because of that write-ahead, but the work is not
+yet load balanced.

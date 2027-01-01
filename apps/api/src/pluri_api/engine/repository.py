@@ -10,6 +10,7 @@ from pluri_api.engine.records import (
     EventRecord,
     InflightOpenLeg,
     OpenAttempt,
+    PendingActionRef,
     TrackedLeg,
 )
 from pluri_api.engine.specs import LegSpec, OrderSpec
@@ -148,6 +149,13 @@ class EngineRepository(Protocol):
         """Return every stored spec for this user's action, keyed by leg_id.
 
         Another user's request_id, or a missing action, is NotFound.
+        """
+
+    async def list_pending_open_actions(self, limit: int) -> list[PendingActionRef]:
+        """OPEN actions that still have at least one PENDING leg, oldest first.
+
+        System-level, all users. limit must be between 1 and 200. An index for
+        this read will be added later by a reviewed migration.
         """
 
     async def list_open_attempts_for_recovery(self) -> list[OpenAttempt]:

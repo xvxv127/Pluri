@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Callable
 from decimal import Decimal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from hypothesis import given, settings
@@ -1043,6 +1043,78 @@ async def check_get_order_spec_refuses_a_non_order_spec(repo: EngineRepository) 
     assert await repo.get_leg_spec(USER, LEG_ID) == leverage_spec()
 
 
+async def _store_action(
+    repo: EngineRepository,
+    *,
+    user: str,
+    request_id: UUID,
+    leg_id: UUID,
+    now_ms: int,
+    kind: RequestType = RequestType.OPEN,
+) -> None:
+    action = Action(
+        request_id=request_id,
+        legs=(pending_leg(request_id=request_id, leg_id=leg_id),),
+    )
+    spec = close_spec() if kind is RequestType.CLOSE else None
+    await repo.create_action(
+        user,
+        action,
+        kind,
+        FINGERPRINT,
+        now_ms,
+        specs_for_action(action, spec),
+    )
+
+
+async def check_pending_open_actions(repo: EngineRepository) -> None:
+    older = UUID("00000000-0000-4000-8000-000000000001")
+    newer = UUID("00000000-0000-4000-8000-000000000002")
+    same_time = UUID("00000000-0000-4000-8000-000000000003")
+    closed = UUID("00000000-0000-4000-8000-000000000004")
+    other_kind = UUID("00000000-0000-4000-8000-000000000005")
+    other_user = UUID("00000000-0000-4000-8000-000000000006")
+    await _store_action(
+        repo, user=USER, request_id=newer, leg_id=uuid4(), now_ms=2_000
+    )
+    await _store_action(
+        repo, user=USER, request_id=older, leg_id=uuid4(), now_ms=1_000
+    )
+    await _store_action(
+        repo, user=USER, request_id=same_time, leg_id=uuid4(), now_ms=1_000
+    )
+    await _store_action(
+        repo, user=USER, request_id=closed, leg_id=OTHER_LEG_ID, now_ms=500
+    )
+    await repo.apply_event(
+        OTHER_LEG_ID, PreflightFailed(sequence=1, reason="bad"), NOW
+    )
+    await _store_action(
+        repo,
+        user=USER,
+        request_id=other_kind,
+        leg_id=uuid4(),
+        now_ms=100,
+        kind=RequestType.CLOSE,
+    )
+    await _store_action(
+        repo, user=OTHER_USER, request_id=other_user, leg_id=uuid4(), now_ms=1_500
+    )
+
+    listed = await repo.list_pending_open_actions(10)
+    assert [item.request_id for item in listed] == [older, same_time, other_user, newer]
+    assert [item.user_id for item in listed] == [USER, USER, OTHER_USER, USER]
+    assert listed[0].created_ms == 1_000
+    assert repr(listed[0]) == "PendingActionRef()"
+    assert str(listed[0]) == "PendingActionRef()"
+    limited = await repo.list_pending_open_actions(2)
+    assert [item.request_id for item in limited] == [older, same_time]
+    with pytest.raises(ValueError, match="^limit is invalid$"):
+        await repo.list_pending_open_actions(0)
+    with pytest.raises(ValueError, match="^limit is invalid$"):
+        await repo.list_pending_open_actions(201)
+
+
 CONTRACT_CHECKS = (
     check_create_new_repeat_and_conflict,
     check_same_request_id_for_two_users,
@@ -1082,6 +1154,7 @@ CONTRACT_CHECKS = (
     check_create_stores_and_reads_typed_specs,
     check_leg_spec_user_scoping,
     check_get_order_spec_refuses_a_non_order_spec,
+    check_pending_open_actions,
 )
 
 

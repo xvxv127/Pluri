@@ -25,6 +25,7 @@ from pluri_api.engine.records import (
     EventRecord,
     InflightOpenLeg,
     OpenAttempt,
+    PendingActionRef,
     TrackedLeg,
 )
 from pluri_api.engine.repository import (
@@ -388,6 +389,41 @@ class PostgresEngineRepository:
 
         return await self._run(_get)
 
+    async def list_pending_open_actions(self, limit: int) -> list[PendingActionRef]:
+        _check_pending_limit(limit)
+
+        async def _list(conn: AsyncConnection) -> list[PendingActionRef]:
+            # An index for this read will be added later by a reviewed migration.
+            result = await conn.execute(
+                """
+                SELECT a.user_id, a.request_id, a.created_ms
+                FROM engine_actions AS a
+                WHERE a.kind = 'OPEN'
+                  AND EXISTS (
+                    SELECT 1
+                    FROM engine_legs AS l
+                    WHERE l.user_id = a.user_id
+                      AND l.request_id = a.request_id
+                      AND l.status = 'PENDING'
+                  )
+                ORDER BY a.created_ms, a.request_id
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            found: list[PendingActionRef] = []
+            for row in await result.fetchall():
+                found.append(
+                    PendingActionRef(
+                        user_id=row["user_id"],
+                        request_id=UUID(str(row["request_id"])),
+                        created_ms=int(row["created_ms"]),
+                    )
+                )
+            return found
+
+        return await self._run(_list)
+
     async def list_open_attempts_for_recovery(self) -> list[OpenAttempt]:
         async def _list(conn: AsyncConnection) -> list[OpenAttempt]:
             result = await conn.execute(
@@ -540,6 +576,20 @@ class PostgresEngineRepository:
         if not legs:
             raise NotFound("action was not found")
         return Action(request_id=request_id, legs=legs)
+
+
+_PENDING_LIST_MAX = 200
+_PENDING_LIMIT_INVALID = "limit is invalid"
+
+
+def _check_pending_limit(limit: int) -> None:
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit < 1
+        or limit > _PENDING_LIST_MAX
+    ):
+        raise ValueError(_PENDING_LIMIT_INVALID)
 
 
 def _action_record(row: dict[str, Any]) -> ActionRecord:
