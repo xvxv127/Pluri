@@ -106,7 +106,13 @@ class PreviewRequest(BaseModel):
             time_in_force=time_in_force,
             max_slippage_bps=default_slippage_bps(self.order_type, self.max_slippage_bps),
             account_ids=tuple(self.account_ids),
+            exchange_code=self.exchange_code,
+            environment=self.environment,
         )
+
+
+class SubmitRequest(PreviewRequest):
+    request_id: UUID
 
 
 def _decimal_string(value: object) -> Decimal:

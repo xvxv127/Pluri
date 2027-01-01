@@ -43,13 +43,14 @@ from pluri_api.credentials.jobs import CredentialJobs, PeriodicRunner  # noqa: E
 from pluri_api.credentials.memory_store import InMemoryCredentialStore  # noqa: E402
 from pluri_api.credentials.notices import InMemoryNoticeSink  # noqa: E402
 from pluri_api.credentials.session_provider import HyperliquidRuntimeFactory  # noqa: E402
+from pluri_api.engine.memory_repository import InMemoryEngineRepository  # noqa: E402
 from pluri_api.exchanges.hyperliquid.info_client import (  # noqa: E402
     HyperliquidInfoClient,
     HyperliquidNetwork,
 )
 from pluri_api.main import ConnectRouteConfigError, create_app  # noqa: E402
 from pluri_api.markets.service import MarketDataService  # noqa: E402
-from pluri_api.orders.service import OrderPlanner  # noqa: E402
+from pluri_api.orders.service import OrderPlanner, OrderSubmitter  # noqa: E402
 
 Output = Callable[[object], None]
 HOST = "127.0.0.1"
@@ -192,6 +193,9 @@ def build_composition(
         HyperliquidInfoClient(HyperliquidNetwork.TESTNET, info_http)
     )
     order_planner = OrderPlanner(market_data, store, now_ms)
+    order_submitter = OrderSubmitter(
+        order_planner, InMemoryEngineRepository(), now_ms, uuid4
+    )
     app = create_app(
         loaded,
         connect_service=connect,
@@ -199,6 +203,7 @@ def build_composition(
         account_disconnector=disconnector,
         market_data=market_data,
         order_planner=order_planner,
+        order_submitter=order_submitter,
     )
     return DevComposition(
         app=app,

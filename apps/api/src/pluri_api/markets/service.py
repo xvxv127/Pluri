@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 
+from pluri_api.domain.models import Instrument
 from pluri_api.exchanges.hyperliquid.info_client import (
     HyperliquidInfoClient,
     HyperliquidNetwork,
@@ -53,6 +54,14 @@ class MarketRow:
 class MarketSnapshot:
     fetched_at_ms: int
     markets: tuple[MarketRow, ...]
+    instruments: tuple[Instrument, ...] = ()
+
+    def instrument_for(self, symbol: str) -> Instrument | None:
+        """Internal lookup. Instrument objects are never serialized."""
+        for instrument in self.instruments:
+            if instrument.venue_symbol == symbol:
+                return instrument
+        return None
 
 
 class MarketDataService:
@@ -151,4 +160,8 @@ class MarketDataService:
             for item in rows
         )
         fetched_at_ms = int(self._clock() * 1000)
-        return MarketSnapshot(fetched_at_ms=fetched_at_ms, markets=markets)
+        return MarketSnapshot(
+            fetched_at_ms=fetched_at_ms,
+            markets=markets,
+            instruments=tuple(item.instrument for item in rows),
+        )

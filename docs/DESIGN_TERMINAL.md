@@ -57,6 +57,26 @@ The preview is not a promise. Prices move, and submit will plan again
 from a fresh snapshot. A successful preview does not reserve size, lock
 a price, or place an order.
 
+## Order submit and status
+
+`POST /v1/orders` stores one OPEN request for the signed-in user. It
+does not send anything to an exchange. A later runner (T3) executes
+stored actions. `GET /v1/orders/{request_id}` reads the stored status.
+
+The rule is all-or-nothing. Submit plans again from a fresh snapshot.
+If any requested account has a check code, the answer is not allowed
+and nothing is stored.
+
+The rule is idempotent. The caller supplies a `request_id`. The same
+user, the same `request_id`, and the same request fields return the
+already stored action. A moved market price does not change that match,
+because the fingerprint is built from the request fields only. The same
+`request_id` with a different body is a conflict. Two different users
+may use the same `request_id`; those are independent actions.
+
+Submit and status need a signed-in session at aal2. They do not need a
+fresh login.
+
 ## Runner
 
 A stored OPEN order is picked up by a runner. The runner is a library
