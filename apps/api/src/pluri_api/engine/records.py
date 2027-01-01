@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
@@ -67,6 +68,21 @@ class EventRecord(DomainModel):
     def payload_has_no_floats(cls, value: dict[str, Any]) -> dict[str, Any]:
         _reject_floats(value)
         return value
+
+
+@dataclass(frozen=True)
+class PendingActionRef:
+    """One stored OPEN action that still has a PENDING leg. Repr hides ids."""
+
+    user_id: str
+    request_id: UUID
+    created_ms: int
+
+    def __repr__(self) -> str:
+        return "PendingActionRef()"
+
+    def __str__(self) -> str:
+        return "PendingActionRef()"
 
 
 class OpenAttempt(DomainModel):

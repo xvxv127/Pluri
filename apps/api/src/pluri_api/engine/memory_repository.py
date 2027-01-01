@@ -13,6 +13,7 @@ from pluri_api.engine.records import (
     EventRecord,
     InflightOpenLeg,
     OpenAttempt,
+    PendingActionRef,
     TrackedLeg,
 )
 from pluri_api.engine.repository import (
@@ -245,6 +246,25 @@ class InMemoryEngineRepository:
             leg_id: _copy_spec(self._specs[leg_id]) for leg_id in self._action_legs[key]
         }
 
+    async def list_pending_open_actions(self, limit: int) -> list[PendingActionRef]:
+        _check_pending_limit(limit)
+        found: list[PendingActionRef] = []
+        for key, record in self._actions.items():
+            if record.kind is not RequestType.OPEN:
+                continue
+            legs = self._action_legs[key]
+            if not any(self._legs[leg_id].status is LegStatus.PENDING for leg_id in legs):
+                continue
+            found.append(
+                PendingActionRef(
+                    user_id=record.user_id,
+                    request_id=record.request_id,
+                    created_ms=record.created_ms,
+                )
+            )
+        found.sort(key=lambda item: (item.created_ms, item.request_id))
+        return found[:limit]
+
     async def list_open_attempts_for_recovery(self) -> list[OpenAttempt]:
         found: list[OpenAttempt] = []
         for leg_id, leg in self._legs.items():
@@ -318,6 +338,20 @@ class InMemoryEngineRepository:
             if item.sequence == sequence:
                 return item
         return None
+
+
+_PENDING_LIST_MAX = 200
+_PENDING_LIMIT_INVALID = "limit is invalid"
+
+
+def _check_pending_limit(limit: int) -> None:
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or limit < 1
+        or limit > _PENDING_LIST_MAX
+    ):
+        raise ValueError(_PENDING_LIMIT_INVALID)
 
 
 def _copy_leg(leg: Leg) -> Leg:
