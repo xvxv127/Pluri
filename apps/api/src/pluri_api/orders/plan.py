@@ -58,6 +58,8 @@ class OrderRequestDraft:
     time_in_force: TimeInForce
     max_slippage_bps: int | None
     account_ids: tuple[UUID, ...]
+    exchange_code: str = "hyperliquid"
+    environment: str = "testnet"
 
 
 @dataclass(frozen=True)

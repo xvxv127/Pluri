@@ -28,7 +28,12 @@ from pluri_api.routers.accounts import (
 )
 from pluri_api.routers.health import health_router
 from pluri_api.routers.markets import MarketDataLike, markets_router
-from pluri_api.routers.orders import OrderPlannerLike, orders_preview_router
+from pluri_api.routers.orders import (
+    OrderPlannerLike,
+    OrderSubmitterLike,
+    orders_preview_router,
+    orders_submit_router,
+)
 from pluri_api.routers.session import session_router
 
 _AUDIENCE = "authenticated"
@@ -57,6 +62,7 @@ def create_app(
     account_disconnector: AccountDisconnectorLike | None = None,
     market_data: MarketDataLike | None = None,
     order_planner: OrderPlannerLike | None = None,
+    order_submitter: OrderSubmitterLike | None = None,
 ) -> FastAPI:
     configure_logging()
     settings = settings or Settings()
@@ -80,7 +86,7 @@ def create_app(
     )
     connect_mounted = settings.pluri_connect_enabled and connect_service is not None
     disconnect_mounted = account_disconnector is not None
-    orders_mounted = order_planner is not None
+    orders_mounted = order_planner is not None or order_submitter is not None
     app = FastAPI(title="Pluri API", version=settings.app_version, debug=False)
     app.add_middleware(RequestContextMiddleware)
     allow_methods = ["GET", "OPTIONS"]
@@ -129,6 +135,10 @@ def create_app(
     if order_planner is not None:
         app.include_router(
             orders_preview_router(deps, order_planner, SlidingWindowLimiter(now))
+        )
+    if order_submitter is not None:
+        app.include_router(
+            orders_submit_router(deps, order_submitter, SlidingWindowLimiter(now))
         )
     return app
 

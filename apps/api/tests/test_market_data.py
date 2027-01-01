@@ -96,6 +96,10 @@ async def test_snapshot_reads_universe_mid_and_oracle() -> None:
     assert btc.tradable is True
     old = snapshot.markets[1]
     assert old.tradable is False
+    btc_instrument = snapshot.instrument_for("BTC")
+    assert btc_instrument is not None
+    assert btc_instrument.venue_symbol == "BTC"
+    assert snapshot.instrument_for("MISSING") is None
     assert all("/exchange" not in url for url in transport.urls)
     assert all(url.endswith("/info") for url in transport.urls)
     assert transport.types == ["metaAndAssetCtxs", "allMids"]
