@@ -9,8 +9,11 @@ import {
   type ConnectErrorCode,
   type ConnectFormInput,
 } from "@/lib/accounts/connect-form";
+import { describeConnectResponse } from "@/lib/accounts/connect-result";
 import { submitConnect } from "@/lib/accounts/connect-submit";
 import { createClient } from "@/lib/supabase/client";
+
+const CONNECT_SUCCESS = describeConnectResponse(201, null).message;
 
 const ERROR_SENTENCES: Record<ConnectErrorCode, string> = {
   MASTER_ADDRESS_INVALID: "The master wallet address is not valid.",
@@ -20,13 +23,14 @@ const ERROR_SENTENCES: Record<ConnectErrorCode, string> = {
 
 export function ConnectAccountForm({
   onConnected,
+  showConnectSuccess = false,
 }: {
   onConnected?: () => void;
+  showConnectSuccess?: boolean;
 }) {
   const [form, setForm] = useState<ConnectFormInput>(scrubSecrets());
   const [errors, setErrors] = useState<ConnectErrorCode[]>([]);
   const [message, setMessage] = useState<string | null>(null);
-  const [connected, setConnected] = useState(false);
   const [pending, setPending] = useState(false);
 
   async function onSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -65,21 +69,11 @@ export function ConnectAccountForm({
       setErrors(result.errors);
       return;
     }
-    setMessage(result.message);
     if (result.kind === "CONNECTED") {
-      setConnected(true);
       onConnected?.();
+      return;
     }
-  }
-
-  if (connected && message) {
-    return (
-      <div className="flex flex-col gap-2">
-        <p role="status" className="text-[13px] text-foreground">
-          {message}
-        </p>
-      </div>
-    );
+    setMessage(result.message);
   }
 
   return (
@@ -151,7 +145,11 @@ export function ConnectAccountForm({
           ))}
         </ul>
       ) : null}
-      {message ? (
+      {showConnectSuccess ? (
+        <p role="status" className="text-[13px] text-foreground">
+          {CONNECT_SUCCESS}
+        </p>
+      ) : message ? (
         <p role="status" className="text-[13px] text-foreground">
           {message}
         </p>

@@ -32,6 +32,7 @@ export function AccountsPanel() {
   const [error, setError] = useState<string | null>(null);
   const [reloadToken, setReloadToken] = useState(0);
   const [nowMs, setNowMs] = useState(0);
+  const [justConnected, setJustConnected] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -54,6 +55,9 @@ export function AccountsPanel() {
         return;
       }
       applyResult(result, setAccounts, setError);
+      if (result.kind === "OK" && !hasConnectingAccount(result.accounts)) {
+        setJustConnected(false);
+      }
       setNowMs(Date.now());
       setLoading(false);
     }
@@ -66,6 +70,11 @@ export function AccountsPanel() {
 
   function reload() {
     setReloadToken((current) => current + 1);
+  }
+
+  function onConnected() {
+    setJustConnected(true);
+    reload();
   }
 
   return (
@@ -83,9 +92,16 @@ export function AccountsPanel() {
       {!loading && !error && accounts.length > 0 ? (
         <AccountsTable accounts={accounts} nowMs={nowMs} />
       ) : null}
-      <ConnectAccountForm onConnected={reload} />
+      <ConnectAccountForm
+        onConnected={onConnected}
+        showConnectSuccess={justConnected}
+      />
     </div>
   );
+}
+
+function hasConnectingAccount(accounts: ListedAccount[]): boolean {
+  return accounts.some((account) => account.account_status === "CONNECTING");
 }
 
 function applyResult(

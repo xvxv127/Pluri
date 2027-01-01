@@ -16,6 +16,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from uuid import uuid4
 
 _API_ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +53,7 @@ _CHECK_OK = "dev composition ok"
 _REFUSE_COMPOSITION = "dev composition is not enabled"
 _REFUSE_PRODUCTION = "refusing to run in production"
 _REFUSE_AUTH = "supabase settings are missing"
+_REFUSE_PLACEHOLDER = "supabase settings look like placeholders"
 _REFUSE_HOST = "refusing to bind a host that is not 127.0.0.1"
 _FAILED = "dev api failed"
 
@@ -104,6 +106,19 @@ def require_ready(environ: Mapping[str, str]) -> None:
     jwks = environ.get("PLURI_SUPABASE_JWKS_URL", "")
     if issuer.strip() == "" or jwks.strip() == "":
         raise SystemExit(_REFUSE_AUTH)
+    if not _usable_supabase_url(issuer) or not _usable_supabase_url(jwks):
+        raise SystemExit(_REFUSE_PLACEHOLDER)
+
+
+def _usable_supabase_url(value: str) -> bool:
+    lowered = value.lower()
+    if "your-project-ref" in lowered or "placeholder" in lowered:
+        return False
+    parsed = urlparse(value)
+    if parsed.scheme != "https":
+        return False
+    host = parsed.hostname
+    return isinstance(host, str) and host != ""
 
 
 def require_bind_host(host: str) -> None:

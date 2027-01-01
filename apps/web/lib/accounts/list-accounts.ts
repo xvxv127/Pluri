@@ -230,5 +230,6 @@ function expiryLabel(untilMs: number | null, nowMs: number): string | null {
     return "Agent key valid for less than a day";
   }
   const days = Math.floor(remainingMs / DAY_MS);
-  return `Agent key valid for ${days} more days`;
+  const unit = days === 1 ? "day" : "days";
+  return `Agent key valid for ${days} more ${unit}`;
 }

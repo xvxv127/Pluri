@@ -76,6 +76,51 @@ def test_refuses_without_dev_composition_flag() -> None:
     assert lines == ["dev composition is not enabled"]
 
 
+def _assert_placeholder_refusal(env: dict[str, str]) -> None:
+    code, lines = _run(["run_dev_api.py", "--check"], env)
+    text = "\n".join(lines)
+    assert code == 1
+    assert lines == ["supabase settings look like placeholders"]
+    for value in env.values():
+        if value not in {"true", "test"}:
+            assert value not in text
+
+
+def test_refuses_http_supabase_urls() -> None:
+    suffix = "example.supabase.co"
+    env = _fake_env(
+        PLURI_SUPABASE_ISSUER=f"http://{suffix}/auth/v1",
+        PLURI_SUPABASE_JWKS_URL=f"http://{suffix}/auth/v1/.well-known/jwks.json",
+    )
+    _assert_placeholder_refusal(env)
+
+
+def test_refuses_placeholder_text_in_issuer() -> None:
+    marker = "YOUR-PROJECT-REF"
+    env = _fake_env(
+        PLURI_SUPABASE_ISSUER=f"https://{marker}.supabase.co/auth/v1",
+    )
+    _assert_placeholder_refusal(env)
+
+
+def test_refuses_placeholder_text_in_jwks_url() -> None:
+    marker = "placeholder"
+    env = _fake_env(
+        PLURI_SUPABASE_JWKS_URL=(
+            f"https://example.supabase.co/{marker}/jwks.json"
+        ),
+    )
+    _assert_placeholder_refusal(env)
+
+
+def test_refuses_supabase_url_with_empty_host() -> None:
+    env = _fake_env(
+        PLURI_SUPABASE_ISSUER="https:///auth/v1",
+        PLURI_SUPABASE_JWKS_URL="https:///auth/v1/.well-known/jwks.json",
+    )
+    _assert_placeholder_refusal(env)
+
+
 def test_refuses_when_environment_is_production() -> None:
     env = _fake_env(ENVIRONMENT="production")
     code, lines = _run(["run_dev_api.py", "--check"], env)
