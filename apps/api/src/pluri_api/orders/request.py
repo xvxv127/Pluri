@@ -13,7 +13,9 @@ from pluri_api.domain.enums import OrderSide, OrderType, TimeInForce
 from pluri_api.orders.plan import OrderRequestDraft, default_slippage_bps
 
 _SYMBOL = re.compile(r"^[A-Za-z0-9-]{1,32}$")
+_PLAIN_DECIMAL = re.compile(r"^[0-9]+(\.[0-9]+)?$")
 _MAX_NOTIONAL = Decimal("1000000")
+_MAX_LIMIT_PRICE = Decimal("1000000000")
 
 
 class PreviewRequest(BaseModel):
@@ -57,7 +59,9 @@ class PreviewRequest(BaseModel):
         if value is None:
             return None
         number = _decimal_string(value)
-        if number <= 0:
+        if number <= 0 or number > _MAX_LIMIT_PRICE:
+            raise ValueError("limit price is invalid")
+        if _decimal_places(number) > 10:
             raise ValueError("limit price is invalid")
         return number
 
@@ -106,7 +110,7 @@ class PreviewRequest(BaseModel):
 
 
 def _decimal_string(value: object) -> Decimal:
-    if not isinstance(value, str) or value.strip() == "" or value != value.strip():
+    if not isinstance(value, str) or _PLAIN_DECIMAL.fullmatch(value) is None:
         raise ValueError("decimal string required")
     try:
         number = Decimal(value)

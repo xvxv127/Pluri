@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from uuid import UUID, uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from tests.test_auth import _NOW, _claims, _Ec, _sign_es256
 from tests.test_auth_wiring import _JWKS_URL, _Clock, _JwksState
@@ -286,3 +287,49 @@ def test_invalid_json_is_fixed_422() -> None:
     assert response.status_code == 422
     assert response.json() == {"error": "invalid_request"}
     assert "not-json" not in response.text
+
+
+_BAD_DECIMALS = (
+    "1e-999999999",
+    "1E+3",
+    "-5",
+    "+5",
+    "5.",
+    ".5",
+    "1000000001",
+    "0.00000000001",
+)
+
+
+@pytest.mark.parametrize("value", _BAD_DECIMALS)
+def test_limit_price_rejects_unbounded_or_non_plain_decimals(value: str) -> None:
+    client, ec_key = _client(_planner())
+    response = _post(
+        client,
+        _token(ec_key),
+        _body(order_type="LIMIT", time_in_force="GTC", limit_price=value),
+    )
+    assert response.status_code == 422
+    assert response.json() == {"error": "invalid_request"}
+
+
+@pytest.mark.parametrize("value", _BAD_DECIMALS)
+def test_notional_usd_rejects_unbounded_or_non_plain_decimals(value: str) -> None:
+    client, ec_key = _client(_planner())
+    payload = _body()
+    payload["notional_usd"] = value
+    response = _post(client, _token(ec_key), payload)
+    assert response.status_code == 422
+    assert response.json() == {"error": "invalid_request"}
+
+
+@pytest.mark.parametrize("value", ("100", "0.0000000001", "1000000000"))
+def test_limit_price_accepts_plain_decimals_within_bounds(value: str) -> None:
+    client, ec_key = _client(_planner())
+    response = _post(
+        client,
+        _token(ec_key),
+        _body(order_type="LIMIT", time_in_force="GTC", limit_price=value),
+    )
+    assert response.status_code == 200
+    assert response.json()["ok"] in (True, False)
