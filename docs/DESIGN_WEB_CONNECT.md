@@ -25,6 +25,16 @@ The list request uses the login token and never puts that token, the
 API address, or raw reply text on the page. The form stays off until
 the owner turns it on.
 
+## Disconnect
+
+Each listed account has a Disconnect button. A confirmation dialog
+warns that Pluri will delete its copy of the agent key and stop using
+the account. Pluri cannot remove the agent on Hyperliquid. The user
+must also remove the agent (API wallet) on the Hyperliquid site. After
+a successful disconnect, the list is reloaded and the account no
+longer appears. The page never shows account ids in the disconnect
+text.
+
 ## Settings
 
 The owner edits `apps/web/.env.local` by hand. This repository does
