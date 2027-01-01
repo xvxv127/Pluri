@@ -1,4 +1,5 @@
 import { PageHeader } from "@/components/shell/page-header";
+import { OrderTicket } from "@/components/terminal/order-ticket";
 import { Panel } from "@/components/terminal/panel";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
@@ -12,6 +13,9 @@ const bottomTabs = [
 ] as const;
 
 export default function TerminalPage() {
+  const ticketEnabled =
+    process.env.NEXT_PUBLIC_ORDER_TICKET_ENABLED === "true";
+
   return (
     <div className="flex h-full min-h-0 flex-col md:overflow-hidden">
       <PageHeader title="Terminal" />
@@ -24,7 +28,13 @@ export default function TerminalPage() {
           >
             {EMPTY}
           </Panel>
-          <div className="flex w-full shrink-0 flex-col gap-2 md:w-60">
+          <div
+            className={
+              ticketEnabled
+                ? "flex w-full shrink-0 flex-col gap-2 md:w-80"
+                : "flex w-full shrink-0 flex-col gap-2 md:w-60"
+            }
+          >
             <Panel
               title="Order book"
               className="flex min-h-32 flex-col md:flex-1"
@@ -35,9 +45,13 @@ export default function TerminalPage() {
             <Panel
               title="Order ticket"
               className="flex min-h-32 flex-col md:flex-1"
-              bodyClassName="text-muted-foreground"
+              bodyClassName={
+                ticketEnabled
+                  ? "min-h-0 overflow-auto"
+                  : "text-muted-foreground"
+              }
             >
-              {EMPTY}
+              {ticketEnabled ? <OrderTicket /> : EMPTY}
             </Panel>
           </div>
         </div>

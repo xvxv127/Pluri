@@ -91,3 +91,13 @@ prevented by the executor's write-ahead record, not by the runner.
 For now, only one runner process should run. A second runner is safe
 against a double send because of that write-ahead, but the work is not
 yet load balanced.
+
+## Order ticket (web)
+
+The Terminal page can show an order ticket. It stays hidden unless
+`NEXT_PUBLIC_ORDER_TICKET_ENABLED` is exactly `true`. The ticket is
+testnet only. It uses the existing preview, submit, and status APIs.
+A successful preview is required before Place order. The same request
+id is reused if a submit is retried with the same form, so a retry
+cannot place a second order. After a submit, the page watches each
+leg for up to 120 seconds.
