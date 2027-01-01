@@ -66,7 +66,7 @@ Interface:
 
 Error taxonomy: ValidationError, InsufficientMargin, RateLimited, AuthFailed, ExchangeRejected(code), UnknownOutcome, ExchangeDown, NotSupported. NotSupported means the adapter does not implement that operation. UnknownOutcome.conclusive_after_ms is the absolute local epoch time in milliseconds after which a lookup by client id is conclusive. The adapter sets it to the signed expiresAfter plus 10 seconds, and refuses to place when the local clock differs from the exchange clock by more than 2 seconds, so a plain comparison with the local clock is safe. The exchange Date header clock source was CONFIRMED on testnet on 2026-12-18 by one live probe. Mainnet is still unverified.
 
-A read-only adapter declares `read_only` and raises NotSupported from every write method and from the private stream. The trading engine must never send orders to a read-only adapter. The engine does not exist yet; this is the rule it has to follow.
+A read-only adapter declares `read_only` and raises NotSupported from every write method and from the private stream. The trading engine must never send orders to a read-only adapter. The engine lives in `pluri_api.engine` and is not wired into the public API yet.
 
 ### Scaling risk
 
@@ -233,7 +233,7 @@ Conventions: UUID keys, UTC timestamps, `numeric` for money and quantities, RLS 
 - Identity and billing: profiles, user_settings, plans, subscriptions, billing_events (unique event ID), trial_claims (keyed hashes, survives account deletion).
 - Accounts: exchanges, exchange_accounts, exchange_credentials (ciphertext only, never readable by the browser role), account_snapshots.
 - Instruments: instruments, exchange_instruments.
-- Execution: execution_requests, execution_legs, orders, order_events (append-only), fills.
+- Execution: engine_actions, engine_legs, engine_events, engine_leg_orders, orders, order_events (append-only), fills.
 - Positions and PnL: positions_current, position_cycles, funding_payments, equity_snapshots_user.
 - Platform: notifications, audit_log (append-only), risk_events, system_flags (kill switches).
 
