@@ -109,6 +109,10 @@ class PreviewRequest(BaseModel):
         )
 
 
+class SubmitRequest(PreviewRequest):
+    request_id: UUID
+
+
 def _decimal_string(value: object) -> Decimal:
     if not isinstance(value, str) or _PLAIN_DECIMAL.fullmatch(value) is None:
         raise ValueError("decimal string required")
