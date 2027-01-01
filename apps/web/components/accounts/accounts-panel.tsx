@@ -4,6 +4,14 @@ import { useEffect, useState } from "react";
 import { ConnectAccountForm } from "@/components/accounts/connect-account-form";
 import { Button } from "@/components/ui/button";
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   Table,
   TableBody,
   TableCell,
@@ -11,6 +19,10 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import {
+  disconnectAccount,
+  disconnectMessage,
+} from "@/lib/accounts/disconnect-account";
 import {
   describeAccount,
   loadAccounts,
@@ -26,6 +38,9 @@ const ERROR_SENTENCES = {
   FAILED: "The account list could not be loaded.",
 } as const;
 
+const DISCONNECT_CONFIRM =
+  "Disconnect this account? Pluri will delete its copy of the agent key and stop using this account. This does not remove the agent key on Hyperliquid. To finish, remove the agent (API wallet) on the Hyperliquid site too.";
+
 export function AccountsPanel() {
   const [loading, setLoading] = useState(true);
   const [accounts, setAccounts] = useState<ListedAccount[]>([]);
@@ -33,6 +48,9 @@ export function AccountsPanel() {
   const [reloadToken, setReloadToken] = useState(0);
   const [nowMs, setNowMs] = useState(0);
   const [justConnected, setJustConnected] = useState(false);
+  const [disconnectTarget, setDisconnectTarget] = useState<string | null>(null);
+  const [disconnecting, setDisconnecting] = useState(false);
+  const [disconnectStatus, setDisconnectStatus] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -77,6 +95,41 @@ export function AccountsPanel() {
     reload();
   }
 
+  function openDisconnect(accountId: string) {
+    if (disconnecting) {
+      return;
+    }
+    setDisconnectTarget(accountId);
+  }
+
+  async function confirmDisconnect() {
+    if (disconnectTarget === null || disconnecting) {
+      return;
+    }
+    const accountId = disconnectTarget;
+    setDisconnecting(true);
+    setDisconnectTarget(null);
+    const supabase = createClient();
+    const { data } = await supabase.auth.getSession();
+    const accessToken =
+      typeof data.session?.access_token === "string"
+        ? data.session.access_token
+        : null;
+    const result = await disconnectAccount(
+      {
+        apiBaseUrl: process.env.NEXT_PUBLIC_PLURI_API_URL ?? "",
+        accessToken,
+        fetch,
+      },
+      accountId,
+    );
+    setDisconnectStatus(disconnectMessage(result));
+    setDisconnecting(false);
+    if (result.kind === "DISCONNECTED" || result.kind === "NOT_FOUND") {
+      reload();
+    }
+  }
+
   return (
     <div className="flex w-full flex-col items-start gap-3">
       <div className="flex items-center gap-2">
@@ -86,12 +139,53 @@ export function AccountsPanel() {
       </div>
       {loading ? <p>Loading accounts...</p> : null}
       {!loading && error ? <p role="status">{error}</p> : null}
+      {disconnectStatus ? <p role="status">{disconnectStatus}</p> : null}
       {!loading && !error && accounts.length === 0 ? (
         <p>No exchange accounts connected yet.</p>
       ) : null}
       {!loading && !error && accounts.length > 0 ? (
-        <AccountsTable accounts={accounts} nowMs={nowMs} />
+        <AccountsTable
+          accounts={accounts}
+          nowMs={nowMs}
+          disconnecting={disconnecting}
+          onDisconnect={openDisconnect}
+        />
       ) : null}
+      <Dialog
+        open={disconnectTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !disconnecting) {
+            setDisconnectTarget(null);
+          }
+        }}
+      >
+        <DialogContent showCloseButton={false}>
+          <DialogHeader>
+            <DialogTitle>Disconnect account</DialogTitle>
+            <DialogDescription>{DISCONNECT_CONFIRM}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={disconnecting}
+              onClick={() => setDisconnectTarget(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={disconnecting}
+              onClick={() => {
+                void confirmDisconnect();
+              }}
+            >
+              Disconnect
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <ConnectAccountForm
         onConnected={onConnected}
         showConnectSuccess={justConnected}
@@ -121,9 +215,13 @@ function applyResult(
 function AccountsTable({
   accounts,
   nowMs,
+  disconnecting,
+  onDisconnect,
 }: {
   accounts: ListedAccount[];
   nowMs: number;
+  disconnecting: boolean;
+  onDisconnect: (accountId: string) => void;
 }) {
   return (
     <Table>
@@ -134,6 +232,7 @@ function AccountsTable({
           <TableHead>Network</TableHead>
           <TableHead>Status</TableHead>
           <TableHead>Agent key</TableHead>
+          <TableHead>Disconnect</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -150,6 +249,16 @@ function AccountsTable({
               <TableCell>{view.networkLabel}</TableCell>
               <TableCell>{view.statusLabel}</TableCell>
               <TableCell>{view.expiryLabel ?? ""}</TableCell>
+              <TableCell>
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={disconnecting}
+                  onClick={() => onDisconnect(account.account_id)}
+                >
+                  Disconnect
+                </Button>
+              </TableCell>
             </TableRow>
           );
         })}
