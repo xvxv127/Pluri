@@ -259,7 +259,7 @@ describe("describeAccount", () => {
     }
   });
 
-  it("describes null, past, under a day, 1 day, and 40 days", () => {
+  it("describes null, past, under a day, 1 day, 2 days, and 40 days", () => {
     expect(
       describeAccount(fakeAccount({ agent_valid_until_ms: null }), NOW_MS)
         .expiryLabel,
@@ -281,7 +281,13 @@ describe("describeAccount", () => {
         fakeAccount({ agent_valid_until_ms: NOW_MS + 86_400_000 }),
         NOW_MS,
       ).expiryLabel,
-    ).toBe("Agent key valid for 1 more days");
+    ).toBe("Agent key valid for 1 more day");
+    expect(
+      describeAccount(
+        fakeAccount({ agent_valid_until_ms: NOW_MS + 2 * 86_400_000 }),
+        NOW_MS,
+      ).expiryLabel,
+    ).toBe("Agent key valid for 2 more days");
     expect(
       describeAccount(
         fakeAccount({ agent_valid_until_ms: NOW_MS + 40 * 86_400_000 }),

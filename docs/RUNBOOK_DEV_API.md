@@ -24,8 +24,8 @@ API:
     $env:PLURI_DEV_COMPOSITION = "true"
     .\.venv\Scripts\python.exe scripts\run_dev_api.py
 
-Replace YOUR-PROJECT-REF with your Supabase project ref. Leave this
-window open. You should see:
+Replace YOUR-PROJECT-REF with your Supabase project ref. The script
+refuses placeholder addresses. Leave this window open. You should see:
 
     DEV API (testnet only, in-memory, vanishes on stop)
     http://127.0.0.1:8000
