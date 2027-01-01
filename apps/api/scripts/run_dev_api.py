@@ -43,7 +43,12 @@ from pluri_api.credentials.jobs import CredentialJobs, PeriodicRunner  # noqa: E
 from pluri_api.credentials.memory_store import InMemoryCredentialStore  # noqa: E402
 from pluri_api.credentials.notices import InMemoryNoticeSink  # noqa: E402
 from pluri_api.credentials.session_provider import HyperliquidRuntimeFactory  # noqa: E402
+from pluri_api.exchanges.hyperliquid.info_client import (  # noqa: E402
+    HyperliquidInfoClient,
+    HyperliquidNetwork,
+)
 from pluri_api.main import ConnectRouteConfigError, create_app  # noqa: E402
+from pluri_api.markets.service import MarketDataService  # noqa: E402
 
 Output = Callable[[object], None]
 HOST = "127.0.0.1"
@@ -177,11 +182,20 @@ def build_composition(
     )
     activator = PendingCredentialActivator(store, opener, factory, now_ms)
     jobs = CredentialJobs(store, activator, InMemoryNoticeSink(), now_ms)
+    info_http = httpx.AsyncClient(
+        timeout=10.0,
+        follow_redirects=False,
+        transport=info,
+    )
+    market_data = MarketDataService(
+        HyperliquidInfoClient(HyperliquidNetwork.TESTNET, info_http)
+    )
     app = create_app(
         loaded,
         connect_service=connect,
         account_list_reader=store,
         account_disconnector=disconnector,
+        market_data=market_data,
     )
     return DevComposition(
         app=app,

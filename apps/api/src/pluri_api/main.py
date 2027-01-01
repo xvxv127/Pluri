@@ -27,6 +27,7 @@ from pluri_api.routers.accounts import (
     connect_router,
 )
 from pluri_api.routers.health import health_router
+from pluri_api.routers.markets import MarketDataLike, markets_router
 from pluri_api.routers.session import session_router
 
 _AUDIENCE = "authenticated"
@@ -53,6 +54,7 @@ def create_app(
     connect_service: ConnectServiceLike | None = None,
     account_list_reader: AccountListReaderLike | None = None,
     account_disconnector: AccountDisconnectorLike | None = None,
+    market_data: MarketDataLike | None = None,
 ) -> FastAPI:
     configure_logging()
     settings = settings or Settings()
@@ -119,6 +121,8 @@ def create_app(
                 deps, account_disconnector, SlidingWindowLimiter(now)
             )
         )
+    if market_data is not None:
+        app.include_router(markets_router(deps, market_data, SlidingWindowLimiter(now)))
     return app
 
 
