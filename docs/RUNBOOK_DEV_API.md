@@ -91,6 +91,22 @@ No exchange accounts connected yet. means the list is empty.
 In the API window, press Ctrl+C. The API stops. The in-memory accounts
 and keys vanish. They are not written to disk.
 
+## Testnet trading (only when told)
+
+Do this only when you are told to. Add one extra switch in the same
+API window, before you start the script:
+
+    $env:PLURI_DEV_TRADING = "true"
+
+You should then see one extra line:
+
+    TESTNET TRADING ENABLED (real testnet orders, no real money)
+
+That line means the local API will send real TESTNET orders. No real
+money is used. Orders older than 60 seconds are expired and are not
+sent. When you press Ctrl+C, the API stops and everything in memory
+vanishes. The web order screen comes later.
+
 ## 6. After the test
 
 Turn the two web lines off. In apps\web\.env.local, set
