@@ -49,6 +49,7 @@ from pluri_api.exchanges.hyperliquid.info_client import (  # noqa: E402
 )
 from pluri_api.main import ConnectRouteConfigError, create_app  # noqa: E402
 from pluri_api.markets.service import MarketDataService  # noqa: E402
+from pluri_api.orders.service import OrderPlanner  # noqa: E402
 
 Output = Callable[[object], None]
 HOST = "127.0.0.1"
@@ -190,12 +191,14 @@ def build_composition(
     market_data = MarketDataService(
         HyperliquidInfoClient(HyperliquidNetwork.TESTNET, info_http)
     )
+    order_planner = OrderPlanner(market_data, store, now_ms)
     app = create_app(
         loaded,
         connect_service=connect,
         account_list_reader=store,
         account_disconnector=disconnector,
         market_data=market_data,
+        order_planner=order_planner,
     )
     return DevComposition(
         app=app,

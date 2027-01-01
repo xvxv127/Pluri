@@ -22,3 +22,37 @@ refresh fails and the last good snapshot is younger than 60 seconds, the
 route returns that snapshot; `fetched_at_ms` still shows when it was
 fetched. An older snapshot is not used. The reply is not stored by the
 browser (`Cache-Control: no-store`).
+
+## Order preview
+
+`POST /v1/orders/preview` sizes one order for one to twenty of the
+signed-in user's accounts. The size is a USD notional **per account**,
+not a size shared across accounts. The preview stores nothing and sends
+nothing to an exchange.
+
+The reply lists each account with a quantity, an estimated notional, and
+a list of check codes. An empty check list means that account may
+proceed. `ok` is true only when every account has an empty check list.
+
+Check codes:
+
+- `INSTRUMENT_NOT_TRADABLE`: the symbol is missing from the snapshot or
+  the market is marked not tradable.
+- `PRICE_UNAVAILABLE`: the snapshot has no usable mid price.
+- `ACCOUNT_NOT_FOUND`: the account id is not one of this user's
+  accounts. The same code is used for another user's id, so ownership
+  is not revealed.
+- `ACCOUNT_NOT_ACTIVE`: the account or its credential is not active.
+- `AGENT_EXPIRED`: the stored agent expiry is already past.
+- `ENVIRONMENT_NOT_ALLOWED`: the account is not on testnet.
+- `BELOW_MIN_SIZE`: the sized quantity rounds down to zero.
+- `ABOVE_MAX_ORDER_NOTIONAL`: the requested notional is above the
+  order cap.
+- `BELOW_MIN_NOTIONAL`: the estimated notional is below the minimum.
+  That minimum is marked VERIFY against Hyperliquid docs.
+- `LIMIT_TOO_FAR`: a limit price is farther from the mid than the
+  allowed distance.
+
+The preview is not a promise. Prices move, and submit will plan again
+from a fresh snapshot. A successful preview does not reserve size, lock
+a price, or place an order.
