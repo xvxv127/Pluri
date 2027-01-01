@@ -42,12 +42,15 @@ class _Transport:
         self.started = asyncio.Event()
         self.release: asyncio.Event | None = None
 
-    def handler(self, request: httpx.Request) -> httpx.Response:
+    async def handler(self, request: httpx.Request) -> httpx.Response:
         self.urls.append(str(request.url))
         payload = json.loads(request.content.decode("utf-8"))
         request_type = payload.get("type")
         self.types.append(str(request_type))
         if self.fail:
+            self.started.set()
+            if self.release is not None:
+                await self.release.wait()
             raise httpx.ConnectError("info down")
         if request_type == "metaAndAssetCtxs":
             self.started.set()
@@ -184,6 +187,118 @@ async def test_first_fetch_failure_is_unavailable_without_detail() -> None:
     finally:
         await http.aclose()
     assert str(caught.value) == ""
+
+
+@pytest.mark.asyncio
+async def test_backoff_returns_stale_snapshot_without_another_fetch() -> None:
+    transport = _Transport()
+    clock = _Clock()
+    http, service = _service(transport, clock)
+    try:
+        first = await service.snapshot()
+        transport.fail = True
+        clock.now = 1_030.0
+        stale = await service.snapshot()
+        calls_after_failure = len(transport.urls)
+        clock.now = 1_039.9
+        again = await service.snapshot()
+    finally:
+        await http.aclose()
+    assert stale is first
+    assert again is first
+    assert len(transport.urls) == calls_after_failure
+
+
+@pytest.mark.asyncio
+async def test_backoff_without_snapshot_raises_without_another_fetch() -> None:
+    transport = _Transport()
+    transport.fail = True
+    clock = _Clock()
+    http, service = _service(transport, clock)
+    try:
+        with pytest.raises(MarketDataUnavailable):
+            await service.snapshot()
+        calls_after_failure = len(transport.urls)
+        clock.now = 1_009.9
+        with pytest.raises(MarketDataUnavailable):
+            await service.snapshot()
+    finally:
+        await http.aclose()
+    assert calls_after_failure > 0
+    assert len(transport.urls) == calls_after_failure
+
+
+@pytest.mark.asyncio
+async def test_fetch_is_attempted_again_after_backoff() -> None:
+    transport = _Transport()
+    transport.fail = True
+    clock = _Clock()
+    http, service = _service(transport, clock)
+    try:
+        with pytest.raises(MarketDataUnavailable):
+            await service.snapshot()
+        calls_after_failure = len(transport.urls)
+        clock.now = 1_010.0
+        with pytest.raises(MarketDataUnavailable):
+            await service.snapshot()
+    finally:
+        await http.aclose()
+    assert len(transport.urls) > calls_after_failure
+
+
+@pytest.mark.asyncio
+async def test_success_clears_the_failure_backoff() -> None:
+    transport = _Transport()
+    transport.fail = True
+    clock = _Clock()
+    http, service = _service(transport, clock)
+    try:
+        with pytest.raises(MarketDataUnavailable):
+            await service.snapshot()
+        clock.now = 1_010.0
+        transport.fail = False
+        snapshot = await service.snapshot()
+        assert service._failed_at is None
+        transport.fail = True
+        clock.now = 1_016.0
+        stale = await service.snapshot()
+        calls_after_second_failure = len(transport.urls)
+        clock.now = 1_020.0
+        again = await service.snapshot()
+    finally:
+        await http.aclose()
+    assert stale is snapshot
+    assert again is snapshot
+    assert len(transport.urls) == calls_after_second_failure
+
+
+@pytest.mark.asyncio
+async def test_concurrent_callers_during_failure_share_one_attempt() -> None:
+    solo = _Transport()
+    solo.fail = True
+    solo_http, solo_service = _service(solo, _Clock())
+    try:
+        with pytest.raises(MarketDataUnavailable):
+            await solo_service.snapshot()
+    finally:
+        await solo_http.aclose()
+    solo_calls = len(solo.urls)
+
+    transport = _Transport()
+    transport.fail = True
+    transport.release = asyncio.Event()
+    http, service = _service(transport, _Clock())
+    try:
+        first = asyncio.create_task(service.snapshot())
+        await transport.started.wait()
+        second = asyncio.create_task(service.snapshot())
+        await asyncio.sleep(0)
+        transport.release.set()
+        results = await asyncio.gather(first, second, return_exceptions=True)
+    finally:
+        await http.aclose()
+    assert all(isinstance(item, MarketDataUnavailable) for item in results)
+    assert len(transport.urls) == solo_calls
 
 
 def test_mainnet_client_is_refused() -> None:

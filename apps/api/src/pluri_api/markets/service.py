@@ -3,7 +3,8 @@
 Universe rows come from parse_universe. Oracle and mid reuse the reference-price
 parsers. One process-wide snapshot is cached for 5 seconds. Concurrent callers
 share one fetch. A failed refresh may return the last good snapshot when it is
-younger than 60 seconds.
+younger than 60 seconds. After a failure, upstream is not called again for
+10 seconds.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from pluri_api.exchanges.hyperliquid.reference_price import _mid_price, _oracle_
 Clock = Callable[[], float]
 _CACHE_TTL_S = 5.0
 _STALE_TTL_S = 60.0
+_FAILURE_BACKOFF_S = 10.0
 _EXCHANGE_CODE = "hyperliquid"
 _ENVIRONMENT = "TESTNET"
 
@@ -63,6 +65,7 @@ class MarketDataService:
         clock: Clock | None = None,
         cache_ttl_s: float = _CACHE_TTL_S,
         stale_ttl_s: float = _STALE_TTL_S,
+        failure_backoff_s: float = _FAILURE_BACKOFF_S,
     ) -> None:
         if info.network is not HyperliquidNetwork.TESTNET:
             raise ValueError("market data is testnet only")
@@ -70,9 +73,11 @@ class MarketDataService:
         self._clock = clock if clock is not None else time.time
         self._cache_ttl_s = cache_ttl_s
         self._stale_ttl_s = stale_ttl_s
+        self._failure_backoff_s = failure_backoff_s
         self._lock = asyncio.Lock()
         self._snapshot: MarketSnapshot | None = None
         self._fetched_at: float | None = None
+        self._failed_at: float | None = None
 
     async def snapshot(self) -> MarketSnapshot:
         cached = self._fresh_enough()
@@ -82,18 +87,31 @@ class MarketDataService:
             cached = self._fresh_enough()
             if cached is not None:
                 return cached
+            if self._in_backoff():
+                return self._stale_or_unavailable()
             try:
                 fresh = await self._fetch()
             except asyncio.CancelledError:
                 raise
             except Exception:
-                stale = self._stale_enough()
-                if stale is not None:
-                    return stale
-                raise MarketDataUnavailable() from None
+                self._failed_at = self._clock()
+                return self._stale_or_unavailable()
             self._snapshot = fresh
             self._fetched_at = self._clock()
+            self._failed_at = None
             return fresh
+
+    def _in_backoff(self) -> bool:
+        failed_at = self._failed_at
+        if failed_at is None:
+            return False
+        return self._clock() - failed_at < self._failure_backoff_s
+
+    def _stale_or_unavailable(self) -> MarketSnapshot:
+        stale = self._stale_enough()
+        if stale is not None:
+            return stale
+        raise MarketDataUnavailable()
 
     def _fresh_enough(self) -> MarketSnapshot | None:
         return self._aged_snapshot(self._cache_ttl_s)
