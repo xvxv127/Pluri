@@ -31,6 +31,7 @@ from fastapi import FastAPI  # noqa: E402
 
 from pluri_api.auth.settings import AuthSettingsError  # noqa: E402
 from pluri_api.config import Settings  # noqa: E402
+from pluri_api.credentials.account_service import AccountDisconnector  # noqa: E402
 from pluri_api.credentials.activation import PendingCredentialActivator  # noqa: E402
 from pluri_api.credentials.connect_service import ConnectService  # noqa: E402
 from pluri_api.credentials.envelope import EnvelopeCipher, EnvelopeOpener  # noqa: E402
@@ -169,6 +170,7 @@ def build_composition(
     cipher = EnvelopeCipher(keys.handle(KeyServiceRole.API))
     opener = EnvelopeOpener(keys.handle(KeyServiceRole.WORKER))
     connect = ConnectService(store, cipher, now_ms, uuid4)
+    disconnector = AccountDisconnector(store, now_ms)
     factory, info, exchange = build_runtime_factory(
         info_inner=info_inner,
         exchange_inner=exchange_inner,
@@ -179,6 +181,7 @@ def build_composition(
         loaded,
         connect_service=connect,
         account_list_reader=store,
+        account_disconnector=disconnector,
     )
     return DevComposition(
         app=app,

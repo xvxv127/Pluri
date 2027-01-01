@@ -173,11 +173,20 @@ def test_built_app_has_connect_and_list_routes() -> None:
     paths = composition.app.openapi()["paths"]
     assert "post" in paths["/v1/accounts/connect"]
     assert "get" in paths["/v1/accounts"]
+    disconnect_paths = [
+        path for path in paths if path.endswith("/disconnect")
+    ]
+    assert disconnect_paths
+    assert "post" in paths[disconnect_paths[0]]
     client = TestClient(composition.app)
     connect = client.post("/v1/accounts/connect")
     listing = client.get("/v1/accounts")
+    disconnect = client.post(
+        "/v1/accounts/00000000-0000-4000-8000-000000000001/disconnect"
+    )
     assert connect.status_code == 401
     assert listing.status_code == 401
+    assert disconnect.status_code == 401
 
 
 @pytest.mark.asyncio
