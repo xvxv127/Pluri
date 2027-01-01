@@ -6,6 +6,7 @@ import {
   placeOrderEnabled,
   pollIntervalMs,
   previewMatchesForm,
+  pollStopMessage,
   shouldStopPolling,
   type TicketForm,
 } from "./ticket-state";
@@ -128,6 +129,26 @@ describe("ticket-state", () => {
         legs: [{ status: "PENDING" }],
       }),
     ).toBe(false);
+  });
+
+  it("returns a poll-stop sentence for every result kind", () => {
+    expect(pollStopMessage("OK", false, false)).toBe(null);
+    expect(pollStopMessage("OK", false, true)).toBe(null);
+    expect(pollStopMessage("NEEDS_RELOGIN", false)).toBe(
+      "A fresh login with the second authenticator is needed.",
+    );
+    expect(pollStopMessage("NOT_FOUND", false)).toBe(
+      "The order could not be found. Reload to check again.",
+    );
+    expect(pollStopMessage("MISCONFIGURED", false)).toBe(
+      "The API address is not set up.",
+    );
+    expect(pollStopMessage("RATE_LIMITED", false)).toBe(null);
+    expect(pollStopMessage("TEMPORARY", false)).toBe(null);
+    expect(pollStopMessage("FAILED", false)).toBe(null);
+    expect(pollStopMessage("OK", true, false)).toBe(
+      "Stopped watching. Reload to check again.",
+    );
   });
 
   it("never polls faster than 2000 ms", () => {
