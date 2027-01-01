@@ -105,15 +105,15 @@ You should then see one extra line:
 That line means the local API will send real TESTNET orders. No real
 money is used. Orders older than 60 seconds are expired and are not
 sent. When you press Ctrl+C, the API stops and everything in memory
-vanishes. The web order screen comes later.
+vanishes. The order ticket on the Terminal page is described in the
+section below.
 
 ## Placing a testnet order from the browser (only when told)
 
 Do this only when you are told to.
 
-1. Start the API with PLURI_DEV_COMPOSITION, PLURI_CONNECT_ENABLED, and
-   PLURI_DEV_TRADING set to true, plus the two Supabase lines from
-   section 1.
+1. Start the API with PLURI_DEV_COMPOSITION and PLURI_DEV_TRADING set
+   to true, plus the two Supabase lines from section 1.
 2. In apps\web\.env.local set NEXT_PUBLIC_ORDER_TICKET_ENABLED=true.
    Also set the two connect lines from section 2.
 3. Connect the testnet account first and wait until the list shows

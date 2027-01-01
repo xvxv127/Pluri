@@ -43,6 +43,7 @@ import {
 } from "@/lib/orders/order-form";
 import {
   describeLegStatus,
+  isFinalStatus,
   loadOrderStatus,
   type OrderStatusLeg,
 } from "@/lib/orders/order-status";
@@ -57,7 +58,9 @@ import {
   nextRequestId,
   orderReference,
   placeOrderEnabled,
+  POLL_LIMIT_MS,
   pollIntervalMs,
+  pollStopMessage,
   shouldKeepPolling,
   shouldStopPolling,
   TICKET_ERRORS,
@@ -70,7 +73,6 @@ const BANNER = "TESTNET ONLY. Orders go to Hyperliquid testnet. No real money.";
 const SIZE_NOTE =
   "Size is rounded down to the market step. Each account gets this USD amount.";
 const PRICE_NOTE = "Price moves; the real fill can differ.";
-const STOPPED = "Stopped watching. Reload to check again.";
 
 const EMPTY_FORM: TicketForm = {
   symbol: "",
@@ -104,7 +106,6 @@ export function OrderTicket() {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [legs, setLegs] = useState<OrderStatusLeg[]>([]);
   const [watchId, setWatchId] = useState<string | null>(null);
-  const [stoppedWatching, setStoppedWatching] = useState(false);
   const [nowMs] = useState(() => Date.now());
   const legsRef = useRef<OrderStatusLeg[]>([]);
 
@@ -191,26 +192,23 @@ export function OrderTicket() {
       if (result.kind === "OK") {
         setLegs(result.legs);
       }
-      if (result.kind === "NEEDS_RELOGIN") {
-        setMessage(TICKET_ERRORS.NEEDS_RELOGIN);
-      }
       const elapsedMs = Date.now() - started;
+      const legsNow = result.kind === "OK" ? result.legs : legsRef.current;
+      const okFinal = result.kind === "OK" && isFinalStatus(result.legs);
       if (
         shouldStopPolling({
           elapsedMs,
           resultKind: result.kind,
-          legs: result.kind === "OK" ? result.legs : legsRef.current,
+          legs: legsNow,
         })
       ) {
-        if (
-          result.kind !== "NEEDS_RELOGIN" &&
-          !(result.kind === "OK" && shouldStopPolling({
-            elapsedMs: 0,
-            resultKind: "OK",
-            legs: result.legs,
-          }))
-        ) {
-          setStoppedWatching(true);
+        const note = pollStopMessage(
+          result.kind,
+          elapsedMs >= POLL_LIMIT_MS,
+          okFinal,
+        );
+        if (note !== null) {
+          setMessage(note);
         }
         return;
       }
@@ -306,7 +304,6 @@ export function OrderTicket() {
     setSubmitting(true);
     setConfirmOpen(false);
     setMessage(null);
-    setStoppedWatching(false);
     setWatchId(null);
     const deps = await ticketDeps();
     const result = await submitOrder(previewBody, id, deps);
@@ -598,7 +595,6 @@ export function OrderTicket() {
           </TableBody>
         </Table>
       ) : null}
-      {stoppedWatching ? <p role="status">{STOPPED}</p> : null}
       <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
         <DialogContent showCloseButton={false}>
           <DialogHeader>

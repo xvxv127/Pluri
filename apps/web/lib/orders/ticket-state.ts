@@ -87,12 +87,20 @@ export function pollIntervalMs(requestedMs: number = POLL_INTERVAL_MS): number {
   return requestedMs;
 }
 
+export const STOPPED_WATCHING = "Stopped watching. Reload to check again.";
+export const ORDER_NOT_FOUND =
+  "The order could not be found. Reload to check again.";
+
 export function shouldStopPolling(input: {
   elapsedMs: number;
   resultKind: string;
   legs: Array<{ status: string }>;
 }): boolean {
-  if (input.resultKind === "NEEDS_RELOGIN") {
+  if (
+    input.resultKind === "NEEDS_RELOGIN" ||
+    input.resultKind === "NOT_FOUND" ||
+    input.resultKind === "MISCONFIGURED"
+  ) {
     return true;
   }
   if (input.elapsedMs >= POLL_LIMIT_MS) {
@@ -102,6 +110,29 @@ export function shouldStopPolling(input: {
     return true;
   }
   return false;
+}
+
+export function pollStopMessage(
+  resultKind: string,
+  timedOut: boolean,
+  okFinal = false,
+): string | null {
+  if (resultKind === "NEEDS_RELOGIN") {
+    return TICKET_ERRORS.NEEDS_RELOGIN;
+  }
+  if (resultKind === "NOT_FOUND") {
+    return ORDER_NOT_FOUND;
+  }
+  if (resultKind === "MISCONFIGURED") {
+    return TICKET_ERRORS.MISCONFIGURED;
+  }
+  if (okFinal) {
+    return null;
+  }
+  if (timedOut) {
+    return STOPPED_WATCHING;
+  }
+  return null;
 }
 
 export function shouldKeepPolling(resultKind: string): boolean {
