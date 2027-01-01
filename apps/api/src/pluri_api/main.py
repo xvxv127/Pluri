@@ -19,8 +19,10 @@ from pluri_api.request_context import (
     resolve_request_id,
 )
 from pluri_api.routers.accounts import (
+    AccountDisconnectorLike,
     AccountListReaderLike,
     ConnectServiceLike,
+    accounts_disconnect_router,
     accounts_list_router,
     connect_router,
 )
@@ -50,6 +52,7 @@ def create_app(
     clock: Callable[[], int] | None = None,
     connect_service: ConnectServiceLike | None = None,
     account_list_reader: AccountListReaderLike | None = None,
+    account_disconnector: AccountDisconnectorLike | None = None,
 ) -> FastAPI:
     configure_logging()
     settings = settings or Settings()
@@ -72,10 +75,11 @@ def create_app(
         now,
     )
     connect_mounted = settings.pluri_connect_enabled and connect_service is not None
+    disconnect_mounted = account_disconnector is not None
     app = FastAPI(title="Pluri API", version=settings.app_version, debug=False)
     app.add_middleware(RequestContextMiddleware)
     allow_methods = ["GET", "OPTIONS"]
-    if connect_mounted:
+    if connect_mounted or disconnect_mounted:
         allow_methods = ["GET", "POST", "OPTIONS"]
     app.add_middleware(
         CORSMiddleware,
@@ -109,6 +113,12 @@ def create_app(
         app.include_router(connect_router(deps, connect_service, SlidingWindowLimiter(now)))
     if account_list_reader is not None:
         app.include_router(accounts_list_router(deps, account_list_reader))
+    if account_disconnector is not None:
+        app.include_router(
+            accounts_disconnect_router(
+                deps, account_disconnector, SlidingWindowLimiter(now)
+            )
+        )
     return app
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Protocol
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 
 from pluri_api.auth.guards import AuthDependencies
 from pluri_api.auth.models import AuthenticatedUser
+from pluri_api.credentials.account_service import DisconnectTemporary
 from pluri_api.credentials.connect_service import (
     ConnectRejected,
     ConnectRequest,
@@ -35,7 +37,13 @@ class AccountListReaderLike(Protocol):
     async def list_metadata(self, user_id: str) -> list[CredentialMetadata]: ...
 
 
+class AccountDisconnectorLike(Protocol):
+    async def disconnect(self, user_id: str, account_id: UUID) -> bool: ...
+
+
 _LIST_CAP = 100
+_DISCONNECT_USER_LIMIT = 10
+_DISCONNECT_WINDOW_S = 600
 
 
 def connect_router(
@@ -123,6 +131,65 @@ def accounts_list_router(
         )
 
     return router
+
+
+def accounts_disconnect_router(
+    deps: AuthDependencies,
+    disconnector: AccountDisconnectorLike,
+    limiter: SlidingWindowLimiter,
+) -> APIRouter:
+    router = APIRouter()
+
+    @router.post("/v1/accounts/{account_id}/disconnect")
+    async def disconnect_account(
+        account_id: str,
+        user: AuthenticatedUser = Depends(deps.sensitive_user),
+    ) -> JSONResponse:
+        limited = _disconnect_rate_limited(user.user_id, limiter)
+        if limited is not None:
+            return limited
+
+        parsed = _parse_account_id(account_id)
+        if parsed is None:
+            return _answer(404, {"error": "not_found"})
+
+        try:
+            found = await disconnector.disconnect(user.user_id, parsed)
+        except DisconnectTemporary:
+            return _answer(503, {"error": "temporarily_unavailable"})
+        except Exception:
+            return _answer(500, {"error": "internal_error"})
+
+        if not found:
+            return _answer(404, {"error": "not_found"})
+        return _answer(200, {"status": "disconnected"})
+
+    return router
+
+
+def _parse_account_id(value: str) -> UUID | None:
+    try:
+        return UUID(value)
+    except ValueError:
+        return None
+
+
+def _disconnect_rate_limited(
+    user_id: str,
+    limiter: SlidingWindowLimiter,
+) -> JSONResponse | None:
+    retry_after = limiter.hit(
+        f"disconnect:{user_id}",
+        _DISCONNECT_USER_LIMIT,
+        _DISCONNECT_WINDOW_S,
+    )
+    if retry_after is None:
+        return None
+    return _answer(
+        429,
+        {"error": "rate_limited"},
+        extra_headers={"Retry-After": str(retry_after)},
+    )
 
 
 def _list_sort_key(row: CredentialMetadata) -> tuple[bool, str, str]:

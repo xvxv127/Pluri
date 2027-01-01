@@ -1255,6 +1255,10 @@ Names and responsibilities only. No code in this task.
 mounted only when a reader is passed in. Production does not wire a
 reader yet.
 
+**Status.** The `POST /v1/accounts/{account_id}/disconnect` route is
+built. It is mounted only when a disconnector is passed in. Production
+does not wire a disconnector yet.
+
 ### KeyService port
 
 - `wrap`: wrap a data key with the master key.
