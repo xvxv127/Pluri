@@ -185,11 +185,14 @@ def test_built_app_has_connect_and_list_routes() -> None:
         "/v1/accounts/00000000-0000-4000-8000-000000000001/disconnect"
     )
     markets = client.get("/v1/markets")
+    preview = client.post("/v1/orders/preview")
     assert connect.status_code == 401
     assert listing.status_code == 401
     assert disconnect.status_code == 401
     assert markets.status_code == 401
+    assert preview.status_code == 401
     assert "get" in paths["/v1/markets"]
+    assert "post" in paths["/v1/orders/preview"]
 
 
 @pytest.mark.asyncio
