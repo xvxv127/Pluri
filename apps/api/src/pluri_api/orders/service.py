@@ -101,8 +101,6 @@ class SubmitResult:
 
 
 class PlannerLike(Protocol):
-    async def preview(self, user_id: str, draft: OrderRequestDraft) -> OrderPlan: ...
-
     async def load(
         self, user_id: str
     ) -> tuple[MarketSnapshot, list[CredentialMetadata]]: ...
@@ -137,7 +135,13 @@ class OrderSubmitter:
             view = await self._view(user_id, action)
             return SubmitResult(created=False, view=view, not_allowed=None)
 
-        plan = await self._planner.preview(user_id, draft)
+        snapshot, accounts = await self._planner.load(user_id)
+        plan = plan_order(
+            draft,
+            snapshot,
+            accounts,
+            PlanConfig(now_ms=self._clock_ms()),
+        )
         if not plan.ok:
             return SubmitResult(
                 created=False,
@@ -145,7 +149,6 @@ class OrderSubmitter:
                 not_allowed=_not_allowed(plan),
             )
 
-        snapshot, accounts = await self._planner.load(user_id)
         instrument = snapshot.instrument_for(draft.symbol)
         if instrument is None:
             raise ValueError("order cannot be stored")

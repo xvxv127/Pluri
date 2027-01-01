@@ -12,6 +12,8 @@ from pluri_api.orders.plan import OrderRequestDraft
 def request_fingerprint(draft: OrderRequestDraft) -> str:
     payload = {
         "account_ids": sorted(str(account_id) for account_id in draft.account_ids),
+        "environment": draft.environment,
+        "exchange_code": draft.exchange_code,
         "limit_price": _plain(draft.limit_price),
         "max_slippage_bps": draft.max_slippage_bps,
         "notional_usd": _plain(draft.notional_usd),

@@ -52,3 +52,9 @@ def test_any_request_field_change_changes_the_fingerprint() -> None:
     fingerprints = [request_fingerprint(item) for item in changed]
     assert all(item != base for item in fingerprints)
     assert len(set(fingerprints)) == len(fingerprints)
+
+
+def test_exchange_code_change_changes_the_fingerprint() -> None:
+    base = request_fingerprint(_draft())
+    other = request_fingerprint(_draft(exchange_code="other"))
+    assert other != base

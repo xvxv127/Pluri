@@ -33,12 +33,16 @@ _HIDDEN_REF_B = "hidden-ref-b"
 class _Market:
     def __init__(self) -> None:
         self.mid = Decimal("100")
+        self.next_mid: Decimal | None = None
         self.urls: list[str] = []
         self.calls = 0
 
     async def snapshot(self) -> MarketSnapshot:
         self.calls += 1
         self.urls.append("memory://snapshot")
+        mid = self.mid
+        if self.next_mid is not None and self.calls > 1:
+            mid = self.next_mid
         return MarketSnapshot(
             fetched_at_ms=_NOW,
             markets=(
@@ -48,8 +52,8 @@ class _Market:
                     symbol="BTC",
                     size_decimals=3,
                     max_leverage=50,
-                    mid=self.mid,
-                    oracle=self.mid,
+                    mid=mid,
+                    oracle=mid,
                     tradable=True,
                 ),
             ),
@@ -61,9 +65,11 @@ class _Reader:
     def __init__(self, rows: list[CredentialMetadata]) -> None:
         self.rows = rows
         self.writes = 0
+        self.list_calls = 0
 
     async def list_metadata(self, user_id: str) -> list[CredentialMetadata]:
         del user_id
+        self.list_calls += 1
         return list(self.rows)
 
     async def put(self, *_args: object, **_kwargs: object) -> None:
@@ -74,11 +80,6 @@ class _Reader:
 class _Planner:
     def __init__(self, inner: OrderPlanner) -> None:
         self.inner = inner
-        self.preview_calls = 0
-
-    async def preview(self, user_id: str, draft: OrderRequestDraft):
-        self.preview_calls += 1
-        return await self.inner.preview(user_id, draft)
 
     async def load(self, user_id: str):
         return await self.inner.load(user_id)
@@ -153,24 +154,24 @@ async def test_submit_happy_path_two_accounts() -> None:
 
 @pytest.mark.asyncio
 async def test_replay_same_request_does_not_replan() -> None:
-    _market, _reader, planner, _repo, submitter, _keys = _setup()
+    _market, _reader, _planner, _repo, submitter, _keys = _setup()
     request_id = uuid4()
     first = await submitter.submit("user-one", request_id, _draft())
     second = await submitter.submit("user-one", request_id, _draft())
     assert first.created is True
     assert second.created is False
-    assert planner.preview_calls == 1
+    assert _market.calls == 1
 
 
 @pytest.mark.asyncio
 async def test_replay_after_price_move_still_matches() -> None:
-    market, _reader, planner, _repo, submitter, _keys = _setup()
+    market, _reader, _planner, _repo, submitter, _keys = _setup()
     request_id = uuid4()
     await submitter.submit("user-one", request_id, _draft())
     market.mid = Decimal("110")
     replay = await submitter.submit("user-one", request_id, _draft())
     assert replay.created is False
-    assert planner.preview_calls == 1
+    assert market.calls == 1
 
 
 @pytest.mark.asyncio
@@ -223,3 +224,19 @@ async def test_concurrent_identical_submits_create_one_action() -> None:
     assert created.count(False) == 1
     _record, action = await repo.get_action("user-one", request_id)
     assert len(action.legs) == 2
+
+
+@pytest.mark.asyncio
+async def test_fresh_submit_loads_market_and_accounts_once() -> None:
+    market, reader, _planner, repo, submitter, _keys = _setup()
+    market.next_mid = Decimal("200")
+    request_id = uuid4()
+    result = await submitter.submit("user-one", request_id, _draft())
+    assert result.created is True
+    assert market.calls == 1
+    # One list_metadata for planning, plus one more for the status view.
+    assert reader.list_calls == 2
+    _record, action = await repo.get_action("user-one", request_id)
+    assert all(leg.quantity == Decimal("1.000") for leg in action.legs)
+    assert result.view is not None
+    assert all(leg.quantity == Decimal("1.000") for leg in result.view.legs)
